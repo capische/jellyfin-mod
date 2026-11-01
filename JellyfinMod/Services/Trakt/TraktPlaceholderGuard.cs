@@ -20,7 +20,7 @@ namespace JellyfinMod.Services.Trakt;
 /// <para>What it loses: the stock plugin's import no longer marks missing episodes and movies watched; the real file is marked by
 /// the import after it arrives.</para>
 /// </remarks>
-public sealed class TraktPlaceholderGuard(TraktPluginState trakt, ITaskManager tasks, ILogger<TraktPlaceholderGuard> logger) : IHostedService
+public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager tasks, ILogger<TraktPlaceholderGuard> logger) : IHostedService
 {
     private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5);
     private CancellationTokenSource? stopping;
@@ -52,7 +52,7 @@ public sealed class TraktPlaceholderGuard(TraktPluginState trakt, ITaskManager t
     // Raised before the task's own code reads its settings.
     private void OnTaskExecuting(object? sender, GenericEventArgs<IScheduledTaskWorker> eventArgs)
     {
-        if (eventArgs.Argument.ScheduledTask?.Key is TraktPluginState.ExportTaskKey or TraktPluginState.SyncTaskKey) Check();
+        if (eventArgs.Argument.ScheduledTask?.Key is TraktStockPlugin.ExportTaskKey or TraktStockPlugin.SyncTaskKey) Check();
     }
 
     private async Task RunAsync(CancellationToken cancellationToken)

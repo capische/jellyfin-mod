@@ -24,8 +24,9 @@ public sealed record TraktImportResult(int Brought, string? Error);
 /// <c>/sync/last_activities</c>, the person's options and library are unchanged since the last import; marks watched here what
 /// Trakt has watched (the higher play count, Trakt's time only when more than 10 minutes newer, a show's rewatch reset
 /// honoured); marks unwatched here what Trakt has no play of only with the Careful switch; sets resume points from Trakt's
-/// paused list when Trakt's pause is newer. Saves with <see cref="UserDataSaveReason.Import"/> (retention reads it as
-/// "watched on another device (Trakt)", and nothing it saves is sent back) and records the Trakt indicator's observation (Q16).
+/// paused list when Trakt's pause is newer. Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
+/// retention reads it as "watched on another device (Trakt)", nothing it saves is sent back, and the Trakt indicator's
+/// listener (Q16) records it.
 /// </summary>
 public sealed class TraktImport(
     TraktClient trakt,
@@ -36,6 +37,17 @@ public sealed class TraktImport(
     ILogger<TraktImport> logger)
 {
     private static readonly TimeSpan Newer = TimeSpan.FromMinutes(10);
+    private static readonly AsyncLocal<bool> Importing = new();
+
+    /// <summary>Gets a value indicating whether the current save is JellyfinMod's Trakt import (the Q16 listener records it).</summary>
+    public static bool IsSaving => Importing.Value;
+
+    /// <summary>Marks the saves made until the result is disposed as JellyfinMod's Trakt import.</summary>
+    public static IDisposable Saving()
+    {
+        Importing.Value = true;
+        return new Scope();
+    }
 
     /// <summary>Runs the person's import; the export follows it in the same sync.</summary>
     public async Task<TraktImportResult> RunAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken)
@@ -79,14 +91,14 @@ public sealed class TraktImport(
                     data.Played = true;
                     data.PlayCount = Math.Max(data.PlayCount, seen.Plays);
                     if (became || later || data.LastPlayedDate is null) data.LastPlayedDate = seen.At;
-                    userData.SaveUserData(user, item, data, UserDataSaveReason.Import, cancellationToken);
+                    Save(user, item, data, cancellationToken);
                     if (became) changed.Add((item, "imported", null, DateTime.UtcNow));
                 }
                 else if (watch is null && account.ImportUnwatched && data.Played)
                 {
                     data.Played = false;
                     data.PlayCount = 0;
-                    userData.SaveUserData(user, item, data, UserDataSaveReason.Import, cancellationToken);
+                    Save(user, item, data, cancellationToken);
                     changed.Add((item, "unwatched", null, DateTime.UtcNow));
                 }
             }
@@ -109,7 +121,7 @@ public sealed class TraktImport(
                 if (Math.Abs(position - data.PlaybackPositionTicks) < TimeSpan.FromSeconds(30).Ticks) continue;
                 data.PlaybackPositionTicks = position;
                 data.LastPlayedDate = pausedAt;
-                userData.SaveUserData(user, item, data, UserDataSaveReason.Import, cancellationToken);
+                Save(user, item, data, cancellationToken);
                 changed.Add((item, "position", (int)TimeSpan.FromTicks(position).TotalMinutes, DateTime.UtcNow));
             }
         }
@@ -124,7 +136,6 @@ public sealed class TraktImport(
             foreach (var change in changed) await activity.SetAsync(account.UserId, change.Item, "from", change.State, change.Detail, change.At).ConfigureAwait(false);
         }
 
-        await ObserveAsync(account.UserId, changed.Where(change => change.State != "unwatched").Select(change => change.Item).ToList(), cancellationToken).ConfigureAwait(false);
         using (var scope = scopes.CreateScope())
         {
             var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
@@ -176,30 +187,13 @@ public sealed class TraktImport(
         node?.GetValueKind() == JsonValueKind.String && DateTime.TryParse(node.GetValue<string>(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var at)
             ? DateTime.SpecifyKind(at, DateTimeKind.Utc) : null;
 
-    /// <summary>The Trakt indicator's rows (Q16): this title's history arrived from Trakt for this person.</summary>
-    private async Task ObserveAsync(Guid userId, IReadOnlyList<BaseItem> items, CancellationToken cancellationToken)
+    private void Save(User user, BaseItem item, MediaBrowser.Controller.Entities.UserItemData data, CancellationToken cancellationToken)
     {
-        if (items.Count == 0) return;
-        using var scope = scopes.CreateScope();
-        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
-        var now = DateTime.UtcNow;
-        foreach (var item in items)
-        {
-            var row = await database.TraktObservations.FirstOrDefaultAsync(entry => entry.UserId == userId && entry.JellyfinItemId == item.Id, cancellationToken).ConfigureAwait(false);
-            var episode = item as Episode;
-            if (row is null)
-            {
-                database.TraktObservations.Add(new TraktObservation
-                {
-                    UserId = userId, JellyfinItemId = item.Id, SeriesId = episode?.SeriesId, SeasonId = episode?.SeasonId, FirstSyncedAt = now, LastSyncedAt = now
-                });
-            }
-            else
-            {
-                row.LastSyncedAt = now;
-            }
-        }
+        using (Saving()) userData.SaveUserData(user, item, data, UserDataSaveReason.Import, cancellationToken);
+    }
 
-        await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    private sealed class Scope : IDisposable
+    {
+        public void Dispose() => Importing.Value = false;
     }
 }

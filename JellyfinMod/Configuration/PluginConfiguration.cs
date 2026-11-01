@@ -49,21 +49,9 @@ public class PluginConfiguration : BasePluginConfiguration
     public string RatingsProviderBaseUrl { get; set; } = string.Empty;
 
     /// <summary>
-    /// Gets or sets a value indicating whether JellyfinMod runs the stock Trakt plugin's export by itself after episodes are
-    /// watched, after a reconnect and once a day (Phase 13). Off until an administrator turns it on (user decision Q3).
-    /// </summary>
-    public bool TraktAutoExport { get; set; }
-
-    /// <summary>
-    /// Gets or sets a value indicating whether JellyfinMod also runs the stock Trakt plugin's import ("Import watched states
-    /// and playback progress from trakt.tv") so the sync goes both ways (Phase 13, user 2026-10-29): before the export on
-    /// Sync Now and after a reconnect, and once a day while the automatic export is on. On by default.
-    /// </summary>
-    public bool TraktImport { get; set; } = true;
-
-    /// <summary>
-    /// Gets or sets a test-only pace for the Trakt export in minutes: when above zero it replaces the 10-minute quiet period
-    /// and is the first retry wait (then doubling, at most 24 times it).
+    /// Gets or sets a test-only pace for JellyfinMod's Trakt sync in minutes (Phase 14): when above zero it replaces the
+    /// 10-minute wait after a watch Trakt missed and the 15-minute first retry (then doubling, at most 24 times it), and every
+    /// retry wait of the Trakt client is a thirtieth.
     /// </summary>
     /// <remarks>Not shown anywhere; set it in the XML of an isolated test instance only.</remarks>
     public int TraktExportTestMinutes { get; set; }

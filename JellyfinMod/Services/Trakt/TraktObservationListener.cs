@@ -14,11 +14,10 @@ using TvSeries = MediaBrowser.Controller.Entities.TV.Series;
 namespace JellyfinMod.Services.Trakt;
 
 /// <summary>
-/// Records which titles received watch history from Trakt (P7.Q16). The stock Trakt plugin's <c>SyncFromTraktTask</c>
-/// writes Trakt's history into Jellyfin through <c>IUserDataManager.SaveUserData</c> with
-/// <see cref="UserDataSaveReason.Import"/>; this listener observes that save while the Trakt plugin is installed and its
-/// import task is running (Jellyfin's NFO parser saves with <c>Import</c> too). Titles synced before JellyfinMod started
-/// observing are recorded the next time a sync touches them.
+/// Records which titles received watch history from Trakt (P7.Q16). JellyfinMod's own import (<see cref="TraktImport"/>,
+/// Phase 14) writes Trakt's history into Jellyfin through <c>IUserDataManager.SaveUserData</c> with
+/// <see cref="UserDataSaveReason.Import"/> inside <see cref="TraktImport.Saving"/>; this listener observes exactly those
+/// saves (Jellyfin's NFO parser saves with <c>Import</c> too, outside it).
 /// </summary>
 /// <remarks>
 /// Separate from <see cref="RetentionEventListener"/> on purpose: the indicator is not retention evidence. The event
@@ -33,7 +32,6 @@ public sealed class TraktObservationListener(
     IUserDataManager userData,
     ILibraryManager library,
     IUserManager users,
-    TraktPluginState trakt,
     DatabaseInitializer readiness,
     IServiceScopeFactory scopeFactory,
     TimeProvider clock,
@@ -120,8 +118,8 @@ public sealed class TraktObservationListener(
         try
         {
             if (eventArgs.SaveReason != UserDataSaveReason.Import || eventArgs.Item is not (Movie or TvEpisode)) return;
-            // Only the Trakt plugin's own import, never an NFO import or anything else that saves with Import.
-            if (!trakt.IsImporting() || !trakt.Describe().Installed) return;
+            // Only JellyfinMod's own Trakt import, never an NFO import or anything else that saves with Import.
+            if (!TraktImport.IsSaving) return;
             var data = eventArgs.UserData;
             // Played or a resume point is history; an import that leaves neither is Trakt reporting the title unwatched
             // (its "unwatched" import clears Played and leaves Jellyfin's own play count alone, so the count proves nothing).

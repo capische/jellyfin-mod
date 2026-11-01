@@ -24,7 +24,6 @@ public sealed class TraktController(
     DatabaseInitializer readiness,
     LibraryAccess access,
     ILibraryManager library,
-    TraktPluginState trakt,
     TraktAccounts accounts) : ControllerBase
 {
     /// <summary>Reports the requesting user's Trakt history state for a visible movie, episode, season or series.</summary>
@@ -41,9 +40,8 @@ public sealed class TraktController(
         // missing one, whether or not anything was recorded for it.
         var item = library.GetItemById<BaseItem>(itemId, user);
         if (item is null) return NotFound();
-        // Trakt is in use for this person through JellyfinMod's own sign-in (Phase 14) or, until it is turned off, the stock plugin.
-        var native = await accounts.GetAsync(user.Id, cancellationToken).ConfigureAwait(false) is not null;
-        if (!native && !trakt.Describe().Installed) return new TraktItemStatusDto(false, false, null);
+        // Trakt is in use for this person when he/she has a Trakt account through JellyfinMod (Phase 14).
+        if (await accounts.GetAsync(user.Id, cancellationToken).ConfigureAwait(false) is null) return new TraktItemStatusDto(false, false, null);
 
         var rows = database.TraktObservations.AsNoTracking().Where(row => row.UserId == user.Id);
         rows = item switch

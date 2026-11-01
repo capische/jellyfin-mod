@@ -58,17 +58,20 @@ public class HealthController : ControllerBase
     });
 
     /// <summary>
-    /// Whether the stock Trakt plugin is installed and active (P7.Q16, PHASE7 §7.1.3). Its version is an administrator's
-    /// detail — which third-party plugin build a server runs — so only an administrator sees it.
+    /// Whether Trakt is in use for the requesting person (P7.Q16, Phase 14): <c>Installed</c> is true when he/she has a Trakt
+    /// account through JellyfinMod, so the detail page asks about Trakt history. Administrators also see the stock Trakt
+    /// plugin's state (<c>active</c>, <c>turned_off</c> or <c>none</c>), never its settings.
     /// </summary>
     private async Task<object?> DescribeTraktAsync()
     {
-        var info = _services.GetService<TraktPluginState>()?.Describe();
-        if (info is null) return null;
+        var accounts = _services.GetService<TraktAccounts>();
+        if (accounts is null) return null;
+        var installed = Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId) && userId != Guid.Empty &&
+            await accounts.GetAsync(userId, HttpContext.RequestAborted).ConfigureAwait(false) is not null;
         var authorization = _services.GetService<IAuthorizationService>();
         var administrator = authorization is not null &&
             (await authorization.AuthorizeAsync(User, Policies.RequiresElevation).ConfigureAwait(false)).Succeeded;
-        return administrator ? new { info.Installed, info.Version } : new { info.Installed };
+        return administrator ? new { Installed = installed, StockPlugin = _services.GetService<TraktStockPlugin>()?.State } : new { Installed = installed };
     }
 
     /// <summary>
@@ -178,8 +181,6 @@ public class HealthController : ControllerBase
         "setup",
         "acquisition.prowlarr",
         "trakt.history",
-        // Missed watches to Trakt: GET/POST /JellyfinMod/Trakt/Export and PUT …/Export/Settings, administrators (Phase 13).
-        "trakt.export",
         // JellyfinMod's own Trakt sign-in: /JellyfinMod/Trakt/Me (any signed-in user, only his/her own), Accounts and
         // StockPlugin (administrators), Phase 14.
         "trakt.native",
