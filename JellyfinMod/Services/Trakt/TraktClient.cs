@@ -15,13 +15,22 @@ public sealed record TraktAnswer(int Status, JsonNode? Body)
 {
     /// <summary>Gets a value indicating whether Trakt answered 2xx.</summary>
     public bool Ok => Status is >= 200 and < 300;
+
+    /// <summary>Gets Trakt's <c>Retry-After</c> on a 429, or null.</summary>
+    public TimeSpan? RetryAfter { get; init; }
+
+    /// <summary>Gets the list's page count (<c>X-Pagination-Page-Count</c>), or null.</summary>
+    public int? PageCount { get; init; }
 }
 
 /// <summary>
 /// JellyfinMod's own Trakt client (Phase 14, D186): <c>https://api.trakt.tv</c> with JellyfinMod's app id and API version 2,
 /// one request at a time for the whole server (as the stock plugin, which keeps inside Trakt's limits). While the stock
-/// Trakt plugin's assembly is loaded only sign-in calls go out (<c>/oauth/*</c> and the profile read), D188. Request and
-/// answer bodies are never logged: they carry tokens.
+/// Trakt plugin's assembly is loaded only sign-in calls go out (<c>/oauth/*</c> and the profile read), D188. A sign-in call's
+/// body is never logged (it carries tokens); other bodies only with the person's detailed logs on (T4).
+/// Retries (the stock rules, T2): 429 after <c>Retry-After</c> (else 1 s doubling); 502, 503, 504 and a connection failure
+/// after 30 s doubling with jitter; 500 only on a read (a write may have applied); three retries at most. Sign-in calls are
+/// never retried here: their callers poll or try again at the next use.
 /// </summary>
 public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock, ILogger<TraktClient> logger)
 {
@@ -34,8 +43,52 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
     /// <param name="body">The JSON body, or null.</param>
     /// <param name="accessToken">The person's access token for a user call, or null.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
+    /// <param name="logBody">True when the person's detailed logs are on: the body is written at Debug (never a sign-in call's).</param>
     /// <exception cref="InvalidOperationException">The stock Trakt plugin is loaded and the call is not a sign-in call.</exception>
-    public async Task<TraktAnswer> SendAsync(HttpMethod method, string path, object? body, string? accessToken, CancellationToken cancellationToken)
+    public async Task<TraktAnswer> SendAsync(HttpMethod method, string path, object? body, string? accessToken, CancellationToken cancellationToken,
+        bool logBody = false)
+    {
+        var signIn = path.StartsWith("/oauth/", StringComparison.Ordinal);
+        for (var attempt = 0; ; attempt++)
+        {
+            var answer = await SendOnceAsync(method, path, body, accessToken, cancellationToken, logBody && !signIn).ConfigureAwait(false);
+            if (signIn || attempt >= 3) return answer;
+            TimeSpan? wait = answer.Status switch
+            {
+                429 => answer.RetryAfter ?? Pace(TimeSpan.FromSeconds(Math.Pow(2, attempt))),
+                0 or 502 or 503 or 504 => Pace(TimeSpan.FromSeconds(30 * Math.Pow(2, attempt) + Random.Shared.Next(0, 5))),
+                500 when method == HttpMethod.Get => Pace(TimeSpan.FromSeconds(30 * Math.Pow(2, attempt))),
+                _ => null
+            };
+            if (wait is null) return answer;
+            logger.LogInformation("Trakt answered {Status} to {Method} {Path}; trying again in {Seconds} s", answer.Status, method.Method, path, (int)wait.Value.TotalSeconds);
+            await Task.Delay(wait.Value, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Reads every page of a list (<c>X-Pagination-Page-Count</c>, 250 per page, 500 pages at most). Null when a page could not
+    /// be read: a partial list is never taken for the whole one.
+    /// </summary>
+    public async Task<List<JsonNode>?> GetAllAsync(string path, string accessToken, CancellationToken cancellationToken, bool logBody = false)
+    {
+        var items = new List<JsonNode>();
+        var separator = path.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        for (var page = 1; page <= 500; page++)
+        {
+            var answer = await SendAsync(HttpMethod.Get, $"{path}{separator}page={page}&limit=250", null, accessToken, cancellationToken, logBody).ConfigureAwait(false);
+            if (!answer.Ok || answer.Body is not JsonArray array) return null;
+            items.AddRange(array.Where(item => item is not null)!);
+            if (page >= (answer.PageCount ?? 1)) break;
+        }
+
+        return items;
+    }
+
+    /// <summary>In the test pace (<c>TraktExportTestMinutes</c> set) every wait is a thirtieth, so a run rides out a 502 in a second.</summary>
+    private static TimeSpan Pace(TimeSpan wait) => (Plugin.Instance?.Configuration.TraktExportTestMinutes ?? 0) > 0 ? wait / 30 : wait;
+
+    private async Task<TraktAnswer> SendOnceAsync(HttpMethod method, string path, object? body, string? accessToken, CancellationToken cancellationToken, bool logBody)
     {
         if (!path.StartsWith("/oauth/", StringComparison.Ordinal) && path != "/users/settings" && stock.IsLoaded)
         {
@@ -47,17 +100,19 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
         request.Headers.Add("trakt-api-key", TraktApp.ClientId);
         request.Headers.UserAgent.ParseAdd("JellyfinMod/" + (typeof(TraktClient).Assembly.GetName().Version?.ToString() ?? "0"));
         if (accessToken is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        var json = body is null ? null : JsonSerializer.Serialize(body);
+        if (json is not null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        if (logBody && json is not null) logger.LogDebug("Trakt {Method} {Path}: {Body}", method.Method, path, json);
 
         await OneAtATime.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             using var response = await http.CreateClient(NamedClient.Default).SendAsync(request, cancellationToken).ConfigureAwait(false);
             var text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            JsonNode? json = null;
+            JsonNode? parsed = null;
             try
             {
-                json = string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
+                parsed = string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
             }
             catch (JsonException)
             {
@@ -69,7 +124,10 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
                 logger.LogDebug("Trakt answered {Status} to {Method} {Path}", (int)response.StatusCode, method.Method, path);
             }
 
-            return new TraktAnswer((int)response.StatusCode, json);
+            var retryAfter = response.Headers.RetryAfter?.Delta;
+            var pages = response.Headers.TryGetValues("X-Pagination-Page-Count", out var values) && int.TryParse(values.FirstOrDefault(), out var count) ? count : (int?)null;
+            if (logBody) logger.LogDebug("Trakt answered {Status} to {Method} {Path}: {Body}", (int)response.StatusCode, method.Method, path, text.Length > 4000 ? text[..4000] : text);
+            return new TraktAnswer((int)response.StatusCode, parsed) { RetryAfter = retryAfter, PageCount = pages };
         }
         catch (HttpRequestException error)
         {

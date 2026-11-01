@@ -19,6 +19,8 @@ namespace JellyfinMod.Api;
 public sealed class TraktAccountController(
     TraktAccounts accounts,
     TraktStockPlugin stock,
+    TraktSyncService sync,
+    TraktActivityLog activity,
     DatabaseInitializer readiness,
     LibraryAccess access,
     IUserManager users,
@@ -47,16 +49,19 @@ public sealed class TraktAccountController(
         var connecting = accounts.Connecting(user.Id);
         var libraries = access.GetLibraries(user, "movie").Concat(access.GetLibraries(user, "series"))
             .Select(folder => new TraktLibraryDto(folder.Id, folder.Name)).ToList();
+        var rows = account is null ? [] : await activity.ReadForAsync(user.Id, 500).ConfigureAwait(false);
         return new TraktMeDto(
             TraktApp.IsBuiltIn,
             admin ? stock.State : null,
             stock.IsLoaded,
             user.Username,
             admin,
-            account is null ? null : ToDto(account),
+            account is null ? null : ToDto(account, sync.IsRunning(user.Id)),
             connecting is null ? null : new TraktConnectingDto(connecting.UserCode, connecting.VerificationUrl, connecting.ExpiresAt),
             accounts.Outcome(user.Id),
-            libraries);
+            libraries,
+            rows.Select(row => new TraktActivityRowDto(Utc(row.At), row.Title, row.Code, row.Kind, row.Direction, row.State, row.Detail)).ToList(),
+            (int)TraktSyncService.Quiet.TotalMinutes);
     }
 
     /// <summary>Starts connecting the signed-in person: asks Trakt for a code, then waits for his/her approval on trakt.tv.</summary>
@@ -128,6 +133,24 @@ public sealed class TraktAccountController(
         return await GetMe(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Sync Now: brings the person's watches from Trakt and sends those Trakt is missing (joins a sync already running).</summary>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <response code="202">Started, or already running.</response>
+    /// <response code="409"><c>error</c>: <c>stock_plugin</c> (the Trakt plugin is loaded), <c>not_connected</c> or <c>reconnect</c>.</response>
+    [HttpPost("Me/Sync")]
+    [ProducesResponseType(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<TraktMeDto>> SyncNow(CancellationToken cancellationToken)
+    {
+        if (!readiness.IsReady) return StatusCode(503);
+        var user = access.GetUser(User);
+        if (user is null) return Unauthorized();
+        var refusal = await sync.SyncNowAsync(user.Id, cancellationToken).ConfigureAwait(false);
+        if (refusal is not null) return Conflict(new { error = refusal });
+        var me = await GetMe(cancellationToken).ConfigureAwait(false);
+        return Accepted(me.Value);
+    }
+
     /// <summary>Disconnects the signed-in person: revokes the sign-in at Trakt and forgets the tokens and his/her Trakt options.</summary>
     /// <response code="204">Disconnected.</response>
     /// <response code="404">The person was not connected.</response>
@@ -187,7 +210,7 @@ public sealed class TraktAccountController(
     private async Task<bool> IsAdminAsync() =>
         (await authorization.AuthorizeAsync(User, Policies.RequiresElevation).ConfigureAwait(false)).Succeeded;
 
-    private static TraktAccountDto ToDto(TraktAccount row) => new(
+    private static TraktAccountDto ToDto(TraktAccount row, bool syncing) => new(
         row.TraktUsername,
         row.AvatarUrl,
         row.State,
@@ -212,7 +235,13 @@ public sealed class TraktAccountController(
             DetailedLogs = row.DetailedLogs,
             ExcludedLibraries = (row.ExcludedLibraryIds ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(id => Guid.TryParse(id, out var guid) ? guid : Guid.Empty).Where(id => id != Guid.Empty).ToList()
-        });
+        },
+        row.LastSyncSent,
+        row.LastSyncBrought,
+        row.LastSyncError,
+        row.NextSyncAt is { } next ? Utc(next) : null,
+        syncing,
+        row.FirstSyncDone);
 
     private static DateTime Utc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
 }

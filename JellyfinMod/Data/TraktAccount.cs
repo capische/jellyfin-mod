@@ -87,4 +87,19 @@ public sealed class TraktAccount
 
     /// <summary>Gets or sets Trakt's <c>/sync/last_activities</c> stamps of the last import (JSON), or null.</summary>
     public string? ImportStamps { get; set; }
+
+    /// <summary>Gets or sets how many titles the last sync sent to Trakt.</summary>
+    public int LastSyncSent { get; set; }
+
+    /// <summary>Gets or sets how many titles the last sync brought from Trakt.</summary>
+    public int LastSyncBrought { get; set; }
+
+    /// <summary>Gets or sets why the last sync did not finish (Trakt's answer), or null when it did.</summary>
+    public string? LastSyncError { get; set; }
+
+    /// <summary>Gets or sets when the next sync runs by itself (after a watch Trakt missed, or a retry), in UTC, or null.</summary>
+    public DateTime? NextSyncAt { get; set; }
+
+    /// <summary>Gets or sets the syncs that failed in a row (the retry waits 15 minutes doubling, up to 6 hours).</summary>
+    public int SyncFailures { get; set; }
 }

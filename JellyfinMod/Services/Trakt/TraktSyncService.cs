@@ -1,0 +1,285 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Jellyfin.Data.Enums;
+using JellyfinMod.Data;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Episode = MediaBrowser.Controller.Entities.TV.Episode;
+using Movie = MediaBrowser.Controller.Entities.Movies.Movie;
+using Series = MediaBrowser.Controller.Entities.TV.Series;
+
+namespace JellyfinMod.Services.Trakt;
+
+/// <summary>
+/// "Sync with Trakt" (Phase 14, T2–T4), per linked person: the import first (T3), then the export diff — the stock
+/// <c>SyncLibraryTask</c> rules: every title played here that Trakt has no play of goes with its last-played time, never a second
+/// play; Trakt plays of titles unwatched here are removed only with the Careful switch — then the collection (T4). It runs on
+/// Sync Now, once a day (<see cref="TraktSyncTask"/>), and 10 minutes after a watch Trakt missed, retrying 15 minutes doubling
+/// up to 6 hours while Trakt fails (Phase 13's pacing). One run at a time per person; Sync Now joins a running one. Before the
+/// person's first Sync Now only watches made since connecting go (D188: older watches only on the first Sync Now).
+/// </summary>
+public sealed class TraktSyncService(
+    TraktAccounts accounts,
+    TraktClient trakt,
+    TraktStockPlugin stock,
+    TraktActivityLog activity,
+    ILibraryManager library,
+    IUserManager users,
+    IUserDataManager userData,
+    ILogger<TraktSyncService> logger) : IHostedService, IDisposable
+{
+    private readonly ConcurrentDictionary<Guid, Task> _runs = new();
+    private readonly CancellationTokenSource _stopping = new();
+    private Task? _loop;
+
+    /// <summary>Gets the minutes of the test pace (<c>TraktExportTestMinutes</c>), or 0 for the real pace.</summary>
+    public static int TestMinutes => Plugin.Instance?.Configuration.TraktExportTestMinutes ?? 0;
+
+    /// <summary>Gets the wait after a watch Trakt missed before the sync sends it: 10 minutes, or the test pace.</summary>
+    public static TimeSpan Quiet => TestMinutes > 0 ? TimeSpan.FromMinutes(TestMinutes) : TimeSpan.FromMinutes(10);
+
+    /// <summary>Gets a value indicating whether a sync runs for this person now.</summary>
+    public bool IsRunning(Guid userId) => _runs.TryGetValue(userId, out var run) && !run.IsCompleted;
+
+    /// <inheritdoc />
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _loop = Task.Run(() => LoopAsync(_stopping.Token), CancellationToken.None);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await _stopping.CancelAsync().ConfigureAwait(false);
+        if (_loop is not null) await Task.WhenAny(_loop, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => _stopping.Dispose();
+
+    /// <summary>Sync Now: starts the person's sync, or joins the one running. Null when started; else why not.</summary>
+    public async Task<string?> SyncNowAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        if (stock.IsLoaded) return "stock_plugin";
+        var account = await accounts.GetAsync(userId, cancellationToken).ConfigureAwait(false);
+        if (account is null) return "not_connected";
+        if (account.State != "linked") return "reconnect";
+        _ = Start(userId, manual: true);
+        return null;
+    }
+
+    /// <summary>Runs every linked person's sync (the daily task).</summary>
+    public async Task RunAllAsync(CancellationToken cancellationToken)
+    {
+        foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (account.State == "linked") await Start(account.UserId, manual: false).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>A watch Trakt missed (or a send that failed): the person's sync runs after the quiet time, unless one is due sooner.</summary>
+    public Task ScheduleAsync(Guid userId) => accounts.UpdateAsync(userId, row =>
+    {
+        var due = DateTime.UtcNow + Quiet;
+        if (row.NextSyncAt is null || row.NextSyncAt > due) row.NextSyncAt = due;
+    }, CancellationToken.None);
+
+    private Task Start(Guid userId, bool manual)
+    {
+        lock (_runs)
+        {
+            if (_runs.TryGetValue(userId, out var running) && !running.IsCompleted) return running;
+            var run = Task.Run(() => RunAsync(userId, manual, _stopping.Token), CancellationToken.None);
+            _runs[userId] = run;
+            return run;
+        }
+    }
+
+    private async Task LoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TestMinutes > 0 ? TimeSpan.FromSeconds(3) : TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+                if (stock.IsLoaded) continue;
+                var now = DateTime.UtcNow;
+                foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    if (account.State == "linked" && account.NextSyncAt is { } due && due <= now) _ = Start(account.UserId, manual: false);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                logger.LogWarning(error, "JellyfinMod's Trakt sync loop failed once; it goes on");
+            }
+        }
+    }
+
+    private async Task RunAsync(Guid userId, bool manual, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (stock.IsLoaded) return;
+            var account = await accounts.GetAsync(userId, cancellationToken).ConfigureAwait(false);
+            var user = users.GetUserById(userId);
+            if (account is null || account.State != "linked" || user is null) return;
+            var token = await accounts.AccessTokenAsync(userId, cancellationToken).ConfigureAwait(false);
+            if (token is null) return;
+            var started = DateTime.UtcNow;
+            var log = account.DetailedLogs;
+            string? error = null;
+            var brought = 0;
+            var sent = 0;
+            // T3 brings the person's watches from Trakt here, before the export.
+
+            if (account.SendWatches && account.SendMissing && error is null)
+            {
+                var result = await ExportAsync(account, user, token, manual || account.FirstSyncDone, started, log, cancellationToken).ConfigureAwait(false);
+                sent = result.Sent;
+                error ??= result.Error;
+            }
+
+            var waiting = await activity.HasWaitingAsync(userId).ConfigureAwait(false);
+            await accounts.UpdateAsync(userId, row =>
+            {
+                row.LastSyncError = error;
+                if (error is null)
+                {
+                    row.LastSyncAt = DateTime.UtcNow;
+                    row.LastSyncSent = sent;
+                    row.LastSyncBrought = brought;
+                    row.SyncFailures = 0;
+                    row.NextSyncAt = waiting ? DateTime.UtcNow + Quiet : null;
+                    if (manual) row.FirstSyncDone = true;
+                }
+                else
+                {
+                    row.SyncFailures++;
+                    var minutes = (TestMinutes > 0 ? TestMinutes : 15) * Math.Pow(2, Math.Min(row.SyncFailures - 1, 10));
+                    row.NextSyncAt = DateTime.UtcNow + TimeSpan.FromMinutes(Math.Min(minutes, TestMinutes > 0 ? 24 * TestMinutes : 360));
+                }
+            }, cancellationToken).ConfigureAwait(false);
+            logger.LogInformation("Trakt sync of user {UserId}: {Sent} sent, {Brought} brought{Error}", userId, sent, brought, error is null ? string.Empty : "; " + error);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "JellyfinMod's Trakt sync of user {UserId} failed", userId);
+            await accounts.UpdateAsync(userId, row =>
+            {
+                row.LastSyncError = "The sync failed: " + error.Message;
+                row.SyncFailures++;
+                row.NextSyncAt = DateTime.UtcNow + TimeSpan.FromMinutes(TestMinutes > 0 ? TestMinutes : 15);
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The titles this person played here that are sent (or removed) by the export diff.</summary>
+    private List<BaseItem> Items(Jellyfin.Database.Implementations.Entities.User user, TraktAccount account, bool played) =>
+        library.GetItemList(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
+            IsPlayed = played,
+            Recursive = true,
+            IsVirtualItem = false
+        }).Where(item => TraktItems.CanSync(item, account, library)).ToList();
+
+    private async Task<(int Sent, string? Error)> ExportAsync(TraktAccount account, Jellyfin.Database.Implementations.Entities.User user, string token, bool all,
+        DateTime started, bool log, CancellationToken cancellationToken)
+    {
+        var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
+        var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
+        if (movies is null || shows is null) return (0, "Trakt could not be reached");
+
+        var send = new List<(BaseItem Item, DateTime? At)>();
+        foreach (var item in Items(user, account, played: true))
+        {
+            var data = userData.GetUserData(user, item);
+            var at = data?.LastPlayedDate is { } last ? DateTime.SpecifyKind(last, DateTimeKind.Utc) : started;
+            // Before the first Sync Now, only watches since connecting (D188).
+            if (!all && at < DateTime.SpecifyKind(account.ConnectedAt, DateTimeKind.Utc)) continue;
+            if (!OnTrakt(item, movies, shows)) send.Add((item, at));
+        }
+
+        var failed = new HashSet<Guid>();
+        if (send.Count > 0)
+        {
+            var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history", TraktItems.Batch(send, library), token, cancellationToken, log).ConfigureAwait(false);
+            if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
+            NotFound(answer.Body, send.Select(pair => pair.Item).ToList(), failed);
+        }
+
+        if (account.RemoveUnwatched)
+        {
+            var remove = Items(user, account, played: false).Where(item => OnTrakt(item, movies, shows)).Select(item => (item, (DateTime?)null)).ToList();
+            if (remove.Count > 0)
+            {
+                var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(remove, library), token, cancellationToken, log).ConfigureAwait(false);
+                if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
+                await activity.SyncedAsync(account.UserId, started, failed, remove.Select(pair => (pair.item, started)).ToList(), "to", "removed").ConfigureAwait(false);
+            }
+        }
+
+        await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList()).ConfigureAwait(false);
+        return (send.Count - failed.Count, null);
+    }
+
+    /// <summary>Whether Trakt has a play of this movie or episode (the watched lists).</summary>
+    public bool OnTrakt(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows)
+    {
+        if (item is Movie) return movies.Any(entry => TraktItems.Same(entry["movie"]?["ids"], item) && (entry["plays"]?.GetValue<int>() ?? 1) > 0);
+        if (item is not Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode || library.GetItemById(episode.SeriesId) is not Series series) return false;
+        foreach (var show in shows.Where(entry => TraktItems.Same(entry["show"]?["ids"], series)))
+        {
+            var resetAt = show["reset_at"]?.GetValueKind() == System.Text.Json.JsonValueKind.String ? DateTime.Parse(show["reset_at"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture).ToUniversalTime() : (DateTime?)null;
+            foreach (var seasonNode in show["seasons"]?.AsArray() ?? [])
+            {
+                if (seasonNode?["number"]?.GetValue<int>() != season) continue;
+                foreach (var entry in seasonNode["episodes"]?.AsArray() ?? [])
+                {
+                    if (entry?["number"]?.GetValue<int>() != number) continue;
+                    // A rewatch reset on Trakt: plays before it no longer count as watched.
+                    if (resetAt is { } reset && entry["last_watched_at"]?.GetValue<string>() is { } last &&
+                        DateTime.Parse(last, System.Globalization.CultureInfo.InvariantCulture).ToUniversalTime() < reset) return false;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The titles of a sync answer's <c>not_found</c>, by their ids, or by season and number within a show.</summary>
+    public void NotFound(JsonNode? body, IReadOnlyList<BaseItem> sent, HashSet<Guid> failed)
+    {
+        var notFound = body?["not_found"];
+        if (notFound is null) return;
+        foreach (var movie in notFound["movies"]?.AsArray() ?? [])
+        {
+            foreach (var item in sent.Where(item => item is Movie && TraktItems.Same(movie?["ids"], item))) failed.Add(item.Id);
+        }
+
+        foreach (var show in notFound["shows"]?.AsArray() ?? [])
+        {
+            foreach (var item in sent.OfType<Episode>().Where(item => library.GetItemById(item.SeriesId) is Series series && TraktItems.Same(show?["ids"], series))) failed.Add(item.Id);
+        }
+
+        foreach (var entry in notFound["episodes"]?.AsArray() ?? [])
+        {
+            var season = entry?["season"]?.GetValue<int>();
+            var number = entry?["number"]?.GetValue<int>();
+            var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && item.IndexNumber == number).ToList();
+            if (matches.Count == 1) failed.Add(matches[0].Id);
+        }
+    }
+}

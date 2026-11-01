@@ -109,6 +109,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<TraktStockPlugin>();
         services.AddSingleton<TraktClient>();
         services.AddSingleton<TraktAccounts>();
+        services.AddSingleton<TraktSyncService>();
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TraktSyncService>());
+        services.AddSingleton<IHostedService, TraktSendService>();
         // Placeholders for missing episodes (P1.FU24, P1.FU30): the item store, and the filter that keeps stock apps from
         // offering or playing them. The filter shapes every stock controller's answers; MVC is configured after this runs.
         services.AddTransient<PlaceholderService>();

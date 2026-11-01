@@ -2305,11 +2305,24 @@ namespace JellyfinMod.Data.Migrations
                     b.Property<DateTime?>("LastSyncAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("LastSyncBrought")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("LastSyncError")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("LastSyncSent")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("MarkUnwatched")
                         .HasColumnType("INTEGER");
 
                     b.Property<bool>("MarkWatched")
                         .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("NextSyncAt")
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTime?>("ProfileReadAt")
                         .HasColumnType("TEXT");
@@ -2336,6 +2349,9 @@ namespace JellyfinMod.Data.Migrations
 
                     b.Property<DateTime>("StateSince")
                         .HasColumnType("TEXT");
+
+                    b.Property<int>("SyncFailures")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("TokenRef")
                         .HasMaxLength(64)

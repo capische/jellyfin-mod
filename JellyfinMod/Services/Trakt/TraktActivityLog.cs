@@ -131,6 +131,72 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILibraryManage
             if (collected > 0) await CountAsync("collection", collected.Value).ConfigureAwait(false);
         });
 
+    /// <summary>One title's latest state in one direction (Phase 14, JellyfinMod's own client): from Trakt's own answer.</summary>
+    public Task SetAsync(Guid userId, BaseItem item, string direction, string state, int? detail, DateTime at) =>
+        UpsertAsync(userId, item, direction, state, detail, at);
+
+    /// <summary>
+    /// The end of a sync (Phase 14): every title of this person still waiting from before it started reads sent, except those
+    /// Trakt answered not found (failed); a burst of more than 50 titles at once is one count row.
+    /// </summary>
+    public Task SyncedAsync(Guid userId, DateTime started, IReadOnlySet<Guid> failed, IReadOnlyList<(BaseItem Item, DateTime At)> sent,
+        string direction = "to", string state = "sent") =>
+        WriteAsync(async database =>
+        {
+            if (direction == "to")
+            {
+                var waiting = await database.TraktActivity
+                    .Where(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting" && entry.At <= started)
+                    .ToListAsync().ConfigureAwait(false);
+                foreach (var row in waiting) row.State = row.ItemId is { } id && failed.Contains(id) ? "failed" : "sent";
+            }
+
+            if (sent.Count > BurstLimit)
+            {
+                database.TraktActivity.Add(new TraktActivityEntry
+                {
+                    UserId = userId, Direction = direction, State = "summary", Detail = sent.Count, Title = string.Empty, Kind = "episode", At = started
+                });
+                return;
+            }
+
+            foreach (var (item, at) in sent) await SetAsync(database, userId, item, direction, failed.Contains(item.Id) ? "failed" : state, null, at).ConfigureAwait(false);
+        });
+
+    /// <summary>A count row (collection adds, Phase 14).</summary>
+    public Task CountAsync(Guid userId, string direction, string state, int count, DateTime at) =>
+        WriteAsync(database =>
+        {
+            database.TraktActivity.Add(new TraktActivityEntry { UserId = userId, Direction = direction, State = state, Detail = count, Title = string.Empty, Kind = "episode", At = at });
+            return Task.CompletedTask;
+        });
+
+    /// <summary>One person's newest rows, at most <paramref name="count"/> (Phase 14).</summary>
+    public async Task<IReadOnlyList<TraktActivityEntry>> ReadForAsync(Guid userId, int count)
+    {
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            var cutoff = DateTime.UtcNow - Kept;
+            return await database.TraktActivity.AsNoTracking().Where(entry => entry.UserId == userId && entry.At >= cutoff).OrderByDescending(entry => entry.At)
+                .Take(count).ToListAsync().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning("JellyfinMod could not read the Trakt activity: {Error}", error.Message);
+            return [];
+        }
+    }
+
+    /// <summary>Whether this person has titles still waiting for Trakt (Phase 14).</summary>
+    public async Task<bool> HasWaitingAsync(Guid userId)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+        return await database.TraktActivity.AnyAsync(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting").ConfigureAwait(false);
+    }
+
     /// <summary>The newest rows, at most <paramref name="count"/>.</summary>
     public async Task<IReadOnlyList<TraktActivityEntry>> ReadAsync(int count)
     {

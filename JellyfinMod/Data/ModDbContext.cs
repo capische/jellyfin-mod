@@ -477,6 +477,7 @@ public class ModDbContext : DbContext
             e.Property(x => x.State).HasMaxLength(16);
             e.Property(x => x.ExcludedLibraryIds).HasMaxLength(2000);
             e.Property(x => x.ImportStamps).HasMaxLength(2000);
+            e.Property(x => x.LastSyncError).HasMaxLength(300);
         });
     }
 }

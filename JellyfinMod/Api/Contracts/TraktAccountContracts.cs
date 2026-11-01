@@ -62,6 +62,12 @@ public sealed class TraktOptionsDto
 /// <param name="ConnectedAt">When the person connected, in UTC.</param>
 /// <param name="LastSyncAt">When the last sync finished, in UTC, or null.</param>
 /// <param name="Options">The person's options.</param>
+/// <param name="LastSyncSent">Titles the last sync sent.</param>
+/// <param name="LastSyncBrought">Titles the last sync brought.</param>
+/// <param name="LastSyncError">Why the last sync did not finish (Trakt's answer), or null.</param>
+/// <param name="NextSyncAt">When the next sync runs by itself (a watch Trakt missed, or a retry), in UTC, or null.</param>
+/// <param name="Syncing">True while a sync runs.</param>
+/// <param name="FirstSyncDone">True once the person pressed Sync Now (older watches go only then).</param>
 public sealed record TraktAccountDto(
     [property: JsonPropertyName("traktUsername")] string? TraktUsername,
     [property: JsonPropertyName("avatarUrl")] string? AvatarUrl,
@@ -69,7 +75,30 @@ public sealed record TraktAccountDto(
     [property: JsonPropertyName("stateSince")] DateTime StateSince,
     [property: JsonPropertyName("connectedAt")] DateTime ConnectedAt,
     [property: JsonPropertyName("lastSyncAt")] DateTime? LastSyncAt,
-    [property: JsonPropertyName("options")] TraktOptionsDto Options);
+    [property: JsonPropertyName("options")] TraktOptionsDto Options,
+    [property: JsonPropertyName("lastSyncSent")] int LastSyncSent = 0,
+    [property: JsonPropertyName("lastSyncBrought")] int LastSyncBrought = 0,
+    [property: JsonPropertyName("lastSyncError")] string? LastSyncError = null,
+    [property: JsonPropertyName("nextSyncAt")] DateTime? NextSyncAt = null,
+    [property: JsonPropertyName("syncing")] bool Syncing = false,
+    [property: JsonPropertyName("firstSyncDone")] bool FirstSyncDone = false);
+
+/// <summary>One title of the person's Trakt activity, the last 30 days (Phase 14; the rows of Phase 13's D125).</summary>
+/// <param name="At">When, in UTC.</param>
+/// <param name="Title">The movie or series name.</param>
+/// <param name="Code">The episode's <c>S02E04</c>, or null.</param>
+/// <param name="Kind"><c>movie</c> or <c>episode</c>.</param>
+/// <param name="Direction"><c>to</c> (sent to Trakt) or <c>from</c> (brought from it).</param>
+/// <param name="State">playing, stopped, scrobbled, waiting, sent, removed, failed, imported, unwatched, position, collection, summary.</param>
+/// <param name="Detail">A percent, minutes or a count, or null.</param>
+public sealed record TraktActivityRowDto(
+    [property: JsonPropertyName("at")] DateTime At,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("code")] string? Code,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("direction")] string Direction,
+    [property: JsonPropertyName("state")] string State,
+    [property: JsonPropertyName("detail")] int? Detail);
 
 /// <summary>A sign-in in progress: the code to enter on trakt.tv (not a credential: it only works with the person's approval there).</summary>
 /// <param name="UserCode">The code.</param>
@@ -97,6 +126,8 @@ public sealed record TraktLibraryDto(
 /// <param name="Connecting">The sign-in in progress, or null.</param>
 /// <param name="Outcome">How the last sign-in ended without linking (<c>denied</c>, <c>used</c>, <c>expired</c>, <c>failed</c>), or null.</param>
 /// <param name="Libraries">The person's movie and TV libraries.</param>
+/// <param name="Activity">The person's titles of the last 30 days, newest first.</param>
+/// <param name="QuietMinutes">The minutes after a watch Trakt missed before the sync sends it (10, or the test pace).</param>
 public sealed record TraktMeDto(
     [property: JsonPropertyName("app")] bool App,
     [property: JsonPropertyName("stock")] string? Stock,
@@ -106,7 +137,9 @@ public sealed record TraktMeDto(
     [property: JsonPropertyName("account")] TraktAccountDto? Account,
     [property: JsonPropertyName("connecting")] TraktConnectingDto? Connecting,
     [property: JsonPropertyName("outcome")] string? Outcome,
-    [property: JsonPropertyName("libraries")] IReadOnlyList<TraktLibraryDto> Libraries);
+    [property: JsonPropertyName("libraries")] IReadOnlyList<TraktLibraryDto> Libraries,
+    [property: JsonPropertyName("activity")] IReadOnlyList<TraktActivityRowDto> Activity,
+    [property: JsonPropertyName("quietMinutes")] int QuietMinutes);
 
 /// <summary>One person on this server with a Trakt account, for administrators (Phase 14). Never a token.</summary>
 /// <param name="UserId">The Jellyfin user's id.</param>
