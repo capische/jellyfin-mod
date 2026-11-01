@@ -109,6 +109,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<TraktStockPlugin>();
         services.AddSingleton<TraktClient>();
         services.AddSingleton<TraktAccounts>();
+        services.AddSingleton<TraktImport>();
         services.AddSingleton<TraktSyncService>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TraktSyncService>());
         services.AddSingleton<IHostedService, TraktSendService>();

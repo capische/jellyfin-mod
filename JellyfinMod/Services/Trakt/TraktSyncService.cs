@@ -25,6 +25,7 @@ public sealed class TraktSyncService(
     TraktClient trakt,
     TraktStockPlugin stock,
     TraktActivityLog activity,
+    TraktImport import,
     ILibraryManager library,
     IUserManager users,
     IUserDataManager userData,
@@ -138,7 +139,13 @@ public sealed class TraktSyncService(
             string? error = null;
             var brought = 0;
             var sent = 0;
-            // T3 brings the person's watches from Trakt here, before the export.
+            // The import first (D109): what Trakt has is marked here before the export diff looks for what Trakt lacks.
+            if (account.BringWatches)
+            {
+                var result = await import.RunAsync(account, user, token, cancellationToken).ConfigureAwait(false);
+                brought = result.Brought;
+                error = result.Error;
+            }
 
             if (account.SendWatches && account.SendMissing && error is null)
             {
