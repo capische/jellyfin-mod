@@ -26,6 +26,7 @@ public sealed class TraktSyncService(
     TraktStockPlugin stock,
     TraktActivityLog activity,
     TraktImport import,
+    TraktCollection collection,
     ILibraryManager library,
     IUserManager users,
     IUserDataManager userData,
@@ -152,6 +153,11 @@ public sealed class TraktSyncService(
                 var result = await ExportAsync(account, user, token, manual || account.FirstSyncDone, started, log, cancellationToken).ConfigureAwait(false);
                 sent = result.Sent;
                 error ??= result.Error;
+            }
+
+            if (account.SendWatches && account.Collection && error is null)
+            {
+                error = await collection.SyncAsync(account, user, token, cancellationToken).ConfigureAwait(false);
             }
 
             var waiting = await activity.HasWaitingAsync(userId).ConfigureAwait(false);

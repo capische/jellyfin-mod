@@ -1,0 +1,202 @@
+using System.Collections.Concurrent;
+using System.Text.Json.Nodes;
+using Jellyfin.Data.Enums;
+using JellyfinMod.Data;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Entities;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Episode = MediaBrowser.Controller.Entities.TV.Episode;
+using Movie = MediaBrowser.Controller.Entities.Movies.Movie;
+using User = Jellyfin.Database.Implementations.Entities.User;
+
+namespace JellyfinMod.Services.Trakt;
+
+/// <summary>
+/// "Add my library to my Trakt collection" (Phase 14, T4; off by default, D188), for each person with it on: library adds,
+/// updates whose file details changed and removals of real movies and episodes, debounced 10 s, go to <c>sync/collection</c>
+/// (a removal only when "Keep titles in my collection" is off), with the file details when "Send file details" is on; the
+/// sync adds whatever the collection lacks and never removes. Placeholders, switched-off libraries and titles Trakt cannot
+/// match are never sent.
+/// </summary>
+public sealed class TraktCollection(
+    ILibraryManager library,
+    IUserManager users,
+    TraktAccounts accounts,
+    TraktClient trakt,
+    TraktStockPlugin stock,
+    TraktActivityLog activity,
+    ILogger<TraktCollection> logger) : IHostedService
+{
+    private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(10);
+    private readonly ConcurrentDictionary<Guid, (BaseItem Item, bool Removed)> _pending = new();
+    private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), string> _sentDetails = new();
+    private readonly object _timerGate = new();
+    private Timer? _timer;
+
+    /// <inheritdoc />
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        library.ItemAdded += OnAdded;
+        library.ItemUpdated += OnUpdated;
+        library.ItemRemoved += OnRemoved;
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        library.ItemAdded -= OnAdded;
+        library.ItemUpdated -= OnUpdated;
+        library.ItemRemoved -= OnRemoved;
+        _timer?.Dispose();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The sync's collection diff: adds every title of the person's libraries the collection lacks. Null when done.</summary>
+    public async Task<string?> SyncAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken)
+    {
+        var movies = await trakt.GetAllAsync("/sync/collection/movies", token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        var shows = movies is null ? null : await trakt.GetAllAsync("/sync/collection/shows?extended=metadata", token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        if (movies is null || shows is null) return "Trakt could not be reached";
+        var items = library.GetItemList(new InternalItemsQuery(user) { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Recursive = true, IsVirtualItem = false })
+            .Where(item => TraktItems.CanSync(item, account, library)).ToList();
+        var missing = items.Where(item => !Collected(item, movies, shows)).ToList();
+        if (missing.Count == 0) return null;
+        var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(missing, account), token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        if (!answer.Ok) return $"Trakt answered {answer.Status}";
+        foreach (var item in missing) _sentDetails[(account.UserId, item.Id)] = Details(item)?.ToJsonString() ?? string.Empty;
+        await activity.CountAsync(account.UserId, "to", "collection", missing.Count, DateTime.UtcNow).ConfigureAwait(false);
+        return null;
+    }
+
+    private void OnAdded(object? sender, ItemChangeEventArgs args)
+    {
+        // An add is always sent (the same path comes back with the same item id after a removal).
+        foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
+        Queue(args.Item, false);
+    }
+
+    private void OnUpdated(object? sender, ItemChangeEventArgs args) => Queue(args.Item, false);
+
+    private void OnRemoved(object? sender, ItemChangeEventArgs args)
+    {
+        foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
+        Queue(args.Item, true);
+    }
+
+    private void Queue(BaseItem? item, bool removed)
+    {
+        if (item is not (Movie or Episode) || item.IsVirtualItem || stock.IsLoaded) return;
+        _pending[item.Id] = (item, removed);
+        lock (_timerGate)
+        {
+            _timer ??= new Timer(_ => _ = FlushAsync(), null, Timeout.Infinite, Timeout.Infinite);
+            _timer.Change(Debounce, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private async Task FlushAsync()
+    {
+        try
+        {
+            var batch = _pending.Values.ToList();
+            foreach (var entry in batch) _pending.TryRemove(entry.Item.Id, out _);
+            if (batch.Count == 0 || stock.IsLoaded) return;
+            foreach (var account in await accounts.ListAsync(CancellationToken.None).ConfigureAwait(false))
+            {
+                if (account is not { State: "linked", SendWatches: true, Collection: true }) continue;
+                var user = users.GetUserById(account.UserId);
+                if (user is null) continue;
+                // Only the person's own libraries, and only what Trakt can match; an update is sent only when its file details changed.
+                var visible = batch.Where(entry => entry.Removed || entry.Item.IsVisible(user)).Where(entry => TraktItems.CanSync(entry.Item, account, library)).ToList();
+                var adds = visible.Where(entry => !entry.Removed).Select(entry => entry.Item)
+                    .Where(item => !_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != (Details(item)?.ToJsonString() ?? string.Empty)).ToList();
+                var removes = account.CollectionKeep ? [] : visible.Where(entry => entry.Removed).Select(entry => entry.Item).ToList();
+                if (adds.Count == 0 && removes.Count == 0) continue;
+                var token = await accounts.AccessTokenAsync(account.UserId, CancellationToken.None).ConfigureAwait(false);
+                if (token is null) continue;
+                if (adds.Count > 0)
+                {
+                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(adds, account), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
+                    if (answer.Ok)
+                    {
+                        foreach (var item in adds) _sentDetails[(account.UserId, item.Id)] = Details(item)?.ToJsonString() ?? string.Empty;
+                        await activity.CountAsync(account.UserId, "to", "collection", adds.Count, DateTime.UtcNow).ConfigureAwait(false);
+                    }
+                }
+
+                if (removes.Count > 0)
+                {
+                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection/remove", TraktItems.Batch(removes.Select(item => (item, (DateTime?)null)), library, "collected_at"),
+                        token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
+                    if (answer.Ok) await activity.CountAsync(account.UserId, "to", "uncollected", removes.Count, DateTime.UtcNow).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not update a Trakt collection");
+        }
+    }
+
+    private JsonObject Body(IReadOnlyList<BaseItem> items, TraktAccount account) =>
+        TraktItems.Batch(items.Select(item => (item, (DateTime?)DateTime.SpecifyKind(item.DateCreated, DateTimeKind.Utc))), library, "collected_at",
+            account.CollectionDetails ? Details : null);
+
+    /// <summary>The file details Trakt's collection takes: resolution, HDR, audio codec and channels, 3D, and "digital".</summary>
+    private static JsonObject? Details(BaseItem item)
+    {
+        var streams = item.GetMediaStreams();
+        var video = streams.FirstOrDefault(stream => stream.Type == MediaStreamType.Video);
+        var audio = streams.Where(stream => stream.Type == MediaStreamType.Audio).OrderByDescending(stream => stream.IsDefault).FirstOrDefault();
+        if (video is null && audio is null) return null;
+        var details = new JsonObject { ["media_type"] = "digital" };
+        if (video?.Width is { } width)
+        {
+            details["resolution"] = width >= 3800 ? "uhd_4k" : width >= 1900 ? "hd_1080p" : width >= 1200 ? "hd_720p" : "sd_480p";
+        }
+
+        var hdr = video?.VideoRangeType.ToString() ?? string.Empty;
+        if (hdr.StartsWith("DOVI", StringComparison.OrdinalIgnoreCase)) details["hdr"] = "dolby_vision";
+        else if (hdr.Contains("HDR10Plus", StringComparison.OrdinalIgnoreCase)) details["hdr"] = "hdr10_plus";
+        else if (hdr.Contains("HDR10", StringComparison.OrdinalIgnoreCase)) details["hdr"] = "hdr10";
+        else if (hdr.Contains("HLG", StringComparison.OrdinalIgnoreCase)) details["hdr"] = "hlg";
+        if (audio?.Codec is { } codec)
+        {
+            details["audio"] = codec.ToLowerInvariant() switch
+            {
+                "ac3" => "dolby_digital",
+                "eac3" => "dolby_digital_plus",
+                "truehd" => "dolby_truehd",
+                "dts" => "dts",
+                "aac" => "aac",
+                "flac" => "flac",
+                "opus" => "ogg_opus",
+                "mp3" => "mp3",
+                _ => codec.ToLowerInvariant()
+            };
+        }
+
+        if (audio?.Channels is { } channels) details["audio_channels"] = channels switch { >= 8 => "7.1", >= 6 => "5.1", 2 => "2.0", 1 => "1.0", _ => $"{channels}.0" };
+        if (item is Movie { Video3DFormat: not null }) details["3d"] = true;
+        return details;
+    }
+
+    private static bool Collected(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows)
+    {
+        if (item is Movie) return movies.Any(entry => TraktItems.Same(entry["movie"]?["ids"], item));
+        if (item is not Episode episode) return false;
+        // A show in the collection with this season and number (when Trakt lists them), else the show itself.
+        foreach (var show in shows.Where(entry => entry["show"]?["ids"] is { } ids && episode.Series is { } series && TraktItems.Same(ids, series)))
+        {
+            var seasons = show["seasons"]?.AsArray();
+            if (seasons is null) return true;
+            if (seasons.Any(season => season is not null && season["number"]?.GetValue<int>() == episode.ParentIndexNumber &&
+                (season["episodes"]?.AsArray() ?? []).Any(entry => entry?["number"]?.GetValue<int>() == episode.IndexNumber))) return true;
+        }
+
+        return false;
+    }
+}
