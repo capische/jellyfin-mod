@@ -42,4 +42,25 @@
     <EmbeddedResource Include="Assets\tv-models.json" LogicalName="JellyfinMod.tv-models.json" />
   </ItemGroup>
 
+  <!-- Phase 14 (D188, option A): JellyfinMod's one Trakt app. Its client id and secret are read at build time from the
+       environment (TRAKT_CLIENT_ID, TRAKT_CLIENT_SECRET) or else from the repository's ignored .env, and built into
+       obj/TraktAppValues.g.cs; they are never committed or printed. Without them the plugin builds, and Settings > Trakt
+       says no Trakt app is built in. -->
+  <Target Name="JfmodTraktApp" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_JfmodEnvFile>$(MSBuildProjectDirectory)/../.env</_JfmodEnvFile>
+      <_JfmodTraktIdValue>$(TRAKT_CLIENT_ID)</_JfmodTraktIdValue>
+      <_JfmodTraktIdValue Condition="'$(_JfmodTraktIdValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_CLIENT_ID=[^\r\n]*').Value.Replace('TRAKT_CLIENT_ID=', '').Trim())</_JfmodTraktIdValue>
+      <_JfmodTraktSecretValue>$(TRAKT_CLIENT_SECRET)</_JfmodTraktSecretValue>
+      <_JfmodTraktSecretValue Condition="'$(_JfmodTraktSecretValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_CLIENT_SECRET=[^\r\n]*').Value.Replace('TRAKT_CLIENT_SECRET=', '').Trim())</_JfmodTraktSecretValue>
+      <_JfmodTraktFile>$(IntermediateOutputPath)TraktAppValues.g.cs</_JfmodTraktFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_JfmodTraktFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
+      Lines="// &lt;auto-generated /&gt; Phase 14: JellyfinMod's Trakt app, from the build environment or the ignored .env.;namespace JellyfinMod.Services.Trakt%3B;internal static partial class TraktApp { internal const string ClientId = &quot;$(_JfmodTraktIdValue)&quot;%3B internal const string ClientSecret = &quot;$(_JfmodTraktSecretValue)&quot;%3B }" />
+    <ItemGroup>
+      <Compile Include="$(_JfmodTraktFile)" />
+      <FileWrites Include="$(_JfmodTraktFile)" />
+    </ItemGroup>
+  </Target>
+
 </Project>

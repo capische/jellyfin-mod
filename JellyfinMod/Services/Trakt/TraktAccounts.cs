@@ -1,0 +1,359 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using JellyfinMod.Data;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace JellyfinMod.Services.Trakt;
+
+/// <summary>A sign-in in progress: the code the person enters on trakt.tv, and until when it works.</summary>
+/// <param name="UserCode">The code to enter.</param>
+/// <param name="VerificationUrl">Where to enter it (trakt.tv/activate).</param>
+/// <param name="ExpiresAt">When the code stops working, in UTC.</param>
+public sealed record TraktConnecting(string UserCode, string VerificationUrl, DateTime ExpiresAt);
+
+/// <summary>
+/// Each person's own Trakt sign-in (Phase 14, T1): the device flow for the signed-in user, the tokens in the secret store,
+/// their refresh, the profile and Disconnect. Refresh rule (fixing the stock plugin's 2026-10-07 incident): refresh when
+/// the saved time is reached, one refresh at a time per account (refresh tokens rotate), never blank the old tokens first;
+/// Trakt not answering keeps both tokens and tries again at the next use; only Trakt refusing the refresh (400/401) moves
+/// the account to <c>reconnect</c>, which pauses only that person.
+/// </summary>
+public sealed class TraktAccounts(
+    IServiceScopeFactory scopes,
+    AcquisitionSecretStore secrets,
+    TraktClient trakt,
+    TraktStockPlugin stock,
+    TimeProvider time,
+    ILogger<TraktAccounts> logger)
+{
+    private const string RedirectUri = "urn:ietf:wg:oauth:2.0:oob";
+    private readonly ConcurrentDictionary<Guid, (TraktConnecting View, CancellationTokenSource Cancel)> _connecting = new();
+    private readonly ConcurrentDictionary<Guid, string> _outcomes = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _locks = new();
+
+    private DateTime Now => time.GetUtcNow().UtcDateTime;
+
+    /// <summary>Gets the person's sign-in in progress, or null.</summary>
+    public TraktConnecting? Connecting(Guid userId) => _connecting.TryGetValue(userId, out var pending) ? pending.View : null;
+
+    /// <summary>
+    /// Gets how the person's last sign-in ended without linking: <c>denied</c> (refused on trakt.tv), <c>used</c> (the code was
+    /// used elsewhere), <c>expired</c>, <c>failed</c> (Trakt answered something else); null when none.
+    /// </summary>
+    public string? Outcome(Guid userId) => _outcomes.GetValueOrDefault(userId);
+
+    /// <summary>Reads the person's account row, or null.</summary>
+    public async Task<TraktAccount?> GetAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        using var scope = scopes.CreateScope();
+        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+        return await database.TraktAccounts.AsNoTracking().FirstOrDefaultAsync(row => row.UserId == userId, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Reads every account row (administrators' list).</summary>
+    public async Task<List<TraktAccount>> ListAsync(CancellationToken cancellationToken)
+    {
+        using var scope = scopes.CreateScope();
+        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+        return await database.TraktAccounts.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Changes the person's options; only the named ones change.</summary>
+    public async Task<bool> UpdateAsync(Guid userId, Action<TraktAccount> change, CancellationToken cancellationToken)
+    {
+        using var scope = scopes.CreateScope();
+        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+        var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+        if (row is null) return false;
+        change(row);
+        await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>
+    /// Asks Trakt for a code and starts waiting for the person's approval in the background (polling at Trakt's interval).
+    /// A sign-in already in progress for this person is replaced.
+    /// </summary>
+    /// <returns>Null when the code is shown; <c>no_app</c> when this build has no Trakt app; <c>unreachable</c> or
+    /// <c>refused</c> when Trakt did not give a code.</returns>
+    public async Task<string?> StartConnectAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        if (!TraktApp.IsBuiltIn) return "no_app";
+        CancelConnect(userId);
+        _outcomes.TryRemove(userId, out _);
+        var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/device/code", new { client_id = TraktApp.ClientId }, null, cancellationToken).ConfigureAwait(false);
+        if (answer.Status == 0) return "unreachable";
+        var deviceCode = answer.Body?["device_code"]?.GetValue<string>();
+        var userCode = answer.Body?["user_code"]?.GetValue<string>();
+        if (!answer.Ok || deviceCode is null || userCode is null) return "refused";
+        var url = answer.Body?["verification_url"]?.GetValue<string>() ?? "https://trakt.tv/activate";
+        var expiresIn = answer.Body?["expires_in"]?.GetValue<int>() ?? 600;
+        var interval = Math.Max(1, answer.Body?["interval"]?.GetValue<int>() ?? 5);
+        var view = new TraktConnecting(userCode, url, Now.AddSeconds(expiresIn));
+        var cancel = new CancellationTokenSource();
+        _connecting[userId] = (view, cancel);
+        _ = Task.Run(() => PollAsync(userId, deviceCode, interval, view, cancel), CancellationToken.None);
+        return null;
+    }
+
+    /// <summary>Stops waiting for the person's approval; the code shown is forgotten.</summary>
+    public void CancelConnect(Guid userId)
+    {
+        if (_connecting.TryRemove(userId, out var pending)) pending.Cancel.Cancel();
+    }
+
+    /// <summary>
+    /// The person's access token for a Trakt call, refreshed first when its time has come. Null when the person is not
+    /// linked or must reconnect.
+    /// </summary>
+    public async Task<string?> AccessTokenAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+            if (row is null || row.State == "reconnect") return null;
+            var tokens = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
+            if (tokens is null) return null;
+            if (Now < row.RefreshAt) return tokens.Value.Access;
+
+            var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/token", new
+            {
+                refresh_token = tokens.Value.Refresh,
+                client_id = TraktApp.ClientId,
+                client_secret = TraktApp.ClientSecret,
+                redirect_uri = RedirectUri,
+                grant_type = "refresh_token"
+            }, null, cancellationToken).ConfigureAwait(false);
+            if (answer.Ok && ParseTokens(answer.Body) is { } fresh)
+            {
+                // The new pair is saved before the old one is removed and before it is used, so a failure in between never
+                // leaves the account without a working refresh token.
+                var oldRef = row.TokenRef;
+                row.TokenRef = await secrets.AddAsync(fresh.Json, cancellationToken).ConfigureAwait(false);
+                row.RefreshAt = fresh.RefreshAt;
+                await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
+                logger.LogInformation("JellyfinMod renewed the Trakt sign-in of user {UserId}", userId);
+                return fresh.Access;
+            }
+
+            if (answer.Status is 400 or 401)
+            {
+                // Trakt refused the refresh token (invalid_grant): only now is the sign-in gone. This person pauses until
+                // he/she connects again; everyone else goes on.
+                var oldRef = row.TokenRef;
+                row.TokenRef = null;
+                row.State = "reconnect";
+                row.StateSince = Now;
+                await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
+                logger.LogWarning("Trakt refused to renew the sign-in of user {UserId}; he/she has to connect again", userId);
+                return null;
+            }
+
+            // Trakt could not be reached or failed: both tokens are kept and the refresh is tried again at the next use.
+            logger.LogInformation("The Trakt sign-in of user {UserId} could not be renewed now (status {Status}); kept, tried again later", userId, answer.Status);
+            return tokens.Value.Access;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>Reads the person's Trakt username and avatar again (renewing the sign-in first when due).</summary>
+    public async Task RefreshProfileAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        if (stock.IsLoaded) return;
+        var token = await AccessTokenAsync(userId, cancellationToken).ConfigureAwait(false);
+        if (token is null) return;
+        var answer = await trakt.SendAsync(HttpMethod.Get, "/users/settings", null, token, cancellationToken).ConfigureAwait(false);
+        if (answer.Status == 0) return;
+        await UpdateAsync(userId, row =>
+        {
+            if (answer.Status == 423)
+            {
+                if (row.State != "locked") (row.State, row.StateSince) = ("locked", Now);
+                return;
+            }
+
+            if (!answer.Ok) return;
+            (row.TraktUsername, row.AvatarUrl) = Profile(answer.Body);
+            row.ProfileReadAt = Now;
+            if (row.State == "locked") (row.State, row.StateSince) = ("linked", Now);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Disconnects the person: revokes the sign-in at Trakt (best effort), deletes the tokens and the account row with the
+    /// person's Trakt options. Nothing changes on Trakt or in Jellyfin otherwise.
+    /// </summary>
+    /// <returns>False when the person had no account.</returns>
+    public async Task<bool> DisconnectAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        CancelConnect(userId);
+        _outcomes.TryRemove(userId, out _);
+        var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+            if (row is null) return false;
+            var tokens = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
+            if (tokens is not null)
+            {
+                var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/revoke",
+                    new { token = tokens.Value.Access, client_id = TraktApp.ClientId, client_secret = TraktApp.ClientSecret }, null, cancellationToken).ConfigureAwait(false);
+                if (!answer.Ok) logger.LogInformation("Trakt did not confirm revoking the sign-in of user {UserId} (status {Status})", userId, answer.Status);
+            }
+
+            database.TraktAccounts.Remove(row);
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await secrets.RemoveAsync(row.TokenRef, cancellationToken).ConfigureAwait(false);
+            logger.LogInformation("JellyfinMod disconnected Trakt for user {UserId}", userId);
+            return true;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task PollAsync(Guid userId, string deviceCode, int interval, TraktConnecting view, CancellationTokenSource cancel)
+    {
+        var token = cancel.Token;
+        string? outcome = null;
+        try
+        {
+            while (outcome is null)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(interval), time, token).ConfigureAwait(false);
+                if (Now >= view.ExpiresAt)
+                {
+                    outcome = "expired";
+                    break;
+                }
+
+                var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/device/token",
+                    new { code = deviceCode, client_id = TraktApp.ClientId, client_secret = TraktApp.ClientSecret }, null, token).ConfigureAwait(false);
+                switch (answer.Status)
+                {
+                    case 200 when ParseTokens(answer.Body) is { } tokens:
+                        await LinkAsync(userId, tokens, token).ConfigureAwait(false);
+                        outcome = "linked";
+                        break;
+                    case 400: break; // pending: the person has not approved yet
+                    case 429: interval++; break; // slow down
+                    case 404 or 410: outcome = "expired"; break;
+                    case 409: outcome = "used"; break;
+                    case 418: outcome = "denied"; break;
+                    case 0 or >= 500: break; // Trakt not answering now: keep waiting until the code expires
+                    default: outcome = "failed"; break;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception error) when (error is DbUpdateException or IOException or InvalidOperationException or JsonException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not finish the Trakt sign-in of user {UserId}", userId);
+            outcome = "failed";
+        }
+
+        // Only this sign-in's own entry is removed: a newer Connect may have replaced it meanwhile.
+        if (_connecting.TryGetValue(userId, out var current) && ReferenceEquals(current.Cancel, cancel))
+        {
+            if (outcome != "linked") _outcomes[userId] = outcome!;
+            _connecting.TryRemove(new KeyValuePair<Guid, (TraktConnecting, CancellationTokenSource)>(userId, current));
+        }
+
+        cancel.Dispose();
+    }
+
+    private async Task LinkAsync(Guid userId, (string Access, string Refresh, DateTime RefreshAt, string Json) tokens, CancellationToken cancellationToken)
+    {
+        var reference = await secrets.AddAsync(tokens.Json, cancellationToken).ConfigureAwait(false);
+        var profile = await trakt.SendAsync(HttpMethod.Get, "/users/settings", null, tokens.Access, cancellationToken).ConfigureAwait(false);
+        var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+            var oldRef = row?.TokenRef;
+            if (row is null)
+            {
+                // A new account starts from the defaults (D188: collection off; older watches only on the first Sync Now).
+                row = new TraktAccount { UserId = userId, ConnectedAt = Now };
+                database.TraktAccounts.Add(row);
+            }
+
+            // Reconnecting keeps the person's options and sync state.
+            row.TokenRef = reference;
+            row.RefreshAt = tokens.RefreshAt;
+            row.State = "linked";
+            row.StateSince = Now;
+            if (profile.Ok)
+            {
+                (row.TraktUsername, row.AvatarUrl) = Profile(profile.Body);
+                row.ProfileReadAt = Now;
+            }
+
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        logger.LogInformation("JellyfinMod linked user {UserId} to Trakt", userId);
+    }
+
+    private (string Access, string Refresh, DateTime RefreshAt, string Json)? ParseTokens(JsonNode? body)
+    {
+        var access = body?["access_token"]?.GetValue<string>();
+        var refresh = body?["refresh_token"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(refresh)) return null;
+        var lifetime = body?["expires_in"]?.GetValue<long>() ?? 7776000;
+        // Renewed at 75 % of its life, as the stock plugin does.
+        var refreshAt = Now.AddSeconds(Math.Max(1, lifetime * 3 / 4));
+        return (access, refresh, refreshAt, JsonSerializer.Serialize(new Dictionary<string, string> { ["access"] = access, ["refresh"] = refresh }));
+    }
+
+    private static (string Access, string Refresh)? ReadTokens(string? json)
+    {
+        if (json is null) return null;
+        try
+        {
+            var values = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+            return values is not null && values.TryGetValue("access", out var access) && values.TryGetValue("refresh", out var refresh) ? (access, refresh) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static (string? Username, string? Avatar) Profile(JsonNode? body)
+    {
+        var user = body?["user"];
+        var username = user?["username"]?.GetValue<string>();
+        var avatar = user?["images"]?["avatar"]?["full"]?.GetValue<string>();
+        // Only an http(s) address is kept: it becomes an <img> in the browser.
+        if (avatar is not null && !(avatar.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || avatar.StartsWith("http://", StringComparison.OrdinalIgnoreCase))) avatar = null;
+        return (username?.Length > 100 ? username[..100] : username, avatar?.Length > 500 ? null : avatar);
+    }
+}

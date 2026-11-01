@@ -2254,6 +2254,102 @@ namespace JellyfinMod.Data.Migrations
                     b.ToTable("TitleRatings");
                 });
 
+            modelBuilder.Entity("JellyfinMod.Data.TraktAccount", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AvatarUrl")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("BringWatches")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Collection")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("CollectionDetails")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("CollectionKeep")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("ConnectedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("DetailedLogs")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ExcludedLibraryIds")
+                        .HasMaxLength(2000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("FirstSyncDone")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("ImportProgress")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ImportStamps")
+                        .HasMaxLength(2000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("ImportUnwatched")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("ImportWatched")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("LastSyncAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("MarkUnwatched")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("MarkWatched")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("ProfileReadAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("RefreshAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("RemoveUnwatched")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Scrobble")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("SendMissing")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("SendWatches")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("State")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("StateSince")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TokenRef")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TraktUsername")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("TraktAccounts");
+                });
+
             modelBuilder.Entity("JellyfinMod.Data.TraktActivityEntry", b =>
                 {
                     b.Property<Guid>("Id")

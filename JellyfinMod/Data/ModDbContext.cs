@@ -125,6 +125,9 @@ public class ModDbContext : DbContext
     /// <summary>Gets when each user last opened the notifications list (nb.1).</summary>
     public DbSet<NotificationSeen> NotificationsSeen => Set<NotificationSeen>();
 
+    /// <summary>Gets each person's own Trakt sign-in and options (Phase 14, D186); the tokens are in the secret store.</summary>
+    public DbSet<TraktAccount> TraktAccounts => Set<TraktAccount>();
+
     /// <summary>
     /// Saves, and saves again after a pause when SQLite reported the database busy (another writer held the write lock past
     /// the busy timeout). A failed save wrote nothing and leaves every tracked change in place, so the retry is the same
@@ -464,6 +467,16 @@ public class ModDbContext : DbContext
         {
             e.ToTable("NotificationsSeen");
             e.HasKey(x => x.UserId);
+        });
+        b.Entity<TraktAccount>(e =>
+        {
+            e.HasKey(x => x.UserId);
+            e.Property(x => x.TraktUsername).HasMaxLength(100);
+            e.Property(x => x.AvatarUrl).HasMaxLength(500);
+            e.Property(x => x.TokenRef).HasMaxLength(64);
+            e.Property(x => x.State).HasMaxLength(16);
+            e.Property(x => x.ExcludedLibraryIds).HasMaxLength(2000);
+            e.Property(x => x.ImportStamps).HasMaxLength(2000);
         });
     }
 }
