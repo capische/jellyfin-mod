@@ -107,11 +107,17 @@ public sealed class TraktSyncService(
             try
             {
                 await Task.Delay(TestMinutes > 0 ? TimeSpan.FromSeconds(3) : TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
-                if (stock.IsLoaded) continue;
                 var now = DateTime.UtcNow;
                 foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    if (account.State == "linked" && account.NextSyncAt is { } due && due <= now) _ = Start(account.UserId, manual: false);
+                    // A Jellyfin user deleted since he/she connected loses the account row and the tokens.
+                    if (users.GetUserById(account.UserId) is null)
+                    {
+                        await accounts.DisconnectAsync(account.UserId, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    if (!stock.IsLoaded && account.State == "linked" && account.NextSyncAt is { } due && due <= now) _ = Start(account.UserId, manual: false);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
