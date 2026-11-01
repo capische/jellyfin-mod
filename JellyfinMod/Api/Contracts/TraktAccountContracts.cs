@@ -121,7 +121,6 @@ public sealed record TraktLibraryDto(
 /// <param name="Stock">For administrators: the stock Trakt plugin, <c>active</c>, <c>turned_off</c> or <c>none</c>; null otherwise.</param>
 /// <param name="StockLoaded">True while the stock plugin's assembly is loaded: JellyfinMod sends nothing to Trakt meanwhile.</param>
 /// <param name="ViewerName">The signed-in user's name.</param>
-/// <param name="IsAdmin">True for an administrator.</param>
 /// <param name="Account">The person's account, or null when not connected.</param>
 /// <param name="Connecting">The sign-in in progress, or null.</param>
 /// <param name="Outcome">How the last sign-in ended without linking (<c>denied</c>, <c>used</c>, <c>expired</c>, <c>failed</c>), or null.</param>
@@ -133,25 +132,9 @@ public sealed record TraktMeDto(
     [property: JsonPropertyName("stock")] string? Stock,
     [property: JsonPropertyName("stockLoaded")] bool StockLoaded,
     [property: JsonPropertyName("viewerName")] string ViewerName,
-    [property: JsonPropertyName("isAdmin")] bool IsAdmin,
     [property: JsonPropertyName("account")] TraktAccountDto? Account,
     [property: JsonPropertyName("connecting")] TraktConnectingDto? Connecting,
     [property: JsonPropertyName("outcome")] string? Outcome,
     [property: JsonPropertyName("libraries")] IReadOnlyList<TraktLibraryDto> Libraries,
     [property: JsonPropertyName("activity")] IReadOnlyList<TraktActivityRowDto> Activity,
     [property: JsonPropertyName("quietMinutes")] int QuietMinutes);
-
-/// <summary>One person on this server with a Trakt account, for administrators (Phase 14). Never a token.</summary>
-/// <param name="UserId">The Jellyfin user's id.</param>
-/// <param name="Name">The Jellyfin user name.</param>
-/// <param name="TraktUsername">The Trakt username, or null.</param>
-/// <param name="AvatarUrl">The Trakt avatar, or null.</param>
-/// <param name="State"><c>linked</c>, <c>reconnect</c> or <c>locked</c>.</param>
-/// <param name="StateSince">When the state began, in UTC.</param>
-public sealed record TraktPersonDto(
-    [property: JsonPropertyName("userId")] Guid UserId,
-    [property: JsonPropertyName("name")] string Name,
-    [property: JsonPropertyName("traktUsername")] string? TraktUsername,
-    [property: JsonPropertyName("avatarUrl")] string? AvatarUrl,
-    [property: JsonPropertyName("state")] string State,
-    [property: JsonPropertyName("stateSince")] DateTime StateSince);

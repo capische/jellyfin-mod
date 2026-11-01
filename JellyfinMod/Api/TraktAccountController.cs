@@ -3,7 +3,6 @@ using JellyfinMod.Data;
 using JellyfinMod.Services;
 using JellyfinMod.Services.Trakt;
 using MediaBrowser.Common.Api;
-using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -13,7 +12,8 @@ namespace JellyfinMod.Api;
 /// <summary>
 /// JellyfinMod's own Trakt sign-in (Phase 14, T1, D186): each signed-in person connects his/her own Trakt account with the
 /// device code, sees and changes only his/her own account (the user is read from authentication, never from the request);
-/// administrators also see everyone's accounts, disconnect them and turn the stock Trakt plugin off. No answer carries a token.
+/// administrators also turn the stock Trakt plugin off. Nobody sees or changes anyone else's account (D193). No answer carries
+/// a token.
 /// </summary>
 [ApiController, Authorize, Route("JellyfinMod/Trakt")]
 public sealed class TraktAccountController(
@@ -23,7 +23,6 @@ public sealed class TraktAccountController(
     TraktActivityLog activity,
     DatabaseInitializer readiness,
     LibraryAccess access,
-    IUserManager users,
     IAuthorizationService authorization) : ControllerBase
 {
     /// <summary>The signed-in person's Trakt state.</summary>
@@ -55,7 +54,6 @@ public sealed class TraktAccountController(
             admin ? stock.State : null,
             stock.IsLoaded,
             user.Username,
-            admin,
             account is null ? null : ToDto(account, sync.IsRunning(user.Id)),
             connecting is null ? null : new TraktConnectingDto(connecting.UserCode, connecting.VerificationUrl, connecting.ExpiresAt),
             accounts.Outcome(user.Id),
@@ -163,37 +161,6 @@ public sealed class TraktAccountController(
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         return await accounts.DisconnectAsync(user.Id, cancellationToken).ConfigureAwait(false) ? NoContent() : NotFound();
-    }
-
-    /// <summary>Everyone on this server with a Trakt account. Administrators only.</summary>
-    /// <response code="200">The accounts.</response>
-    [HttpGet("Accounts")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<ActionResult<List<TraktPersonDto>>> GetAccounts(CancellationToken cancellationToken)
-    {
-        if (!readiness.IsReady) return StatusCode(503);
-        var rows = await accounts.ListAsync(cancellationToken).ConfigureAwait(false);
-        return rows.Select(row => (row, user: users.GetUserById(row.UserId))).Where(pair => pair.user is not null)
-            .OrderBy(pair => pair.user!.Username, StringComparer.OrdinalIgnoreCase)
-            .Select(pair => new TraktPersonDto(pair.row.UserId, pair.user!.Username, pair.row.TraktUsername, pair.row.AvatarUrl, pair.row.State,
-                Utc(pair.row.StateSince)))
-            .ToList();
-    }
-
-    /// <summary>Disconnects someone's Trakt account. Administrators only.</summary>
-    /// <param name="userId">The Jellyfin user.</param>
-    /// <param name="cancellationToken">The cancellation token.</param>
-    /// <response code="204">Disconnected.</response>
-    /// <response code="404">That user has no Trakt account.</response>
-    [HttpDelete("Accounts/{userId:guid}")]
-    [Authorize(Policy = Policies.RequiresElevation)]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult> DisconnectAccount([FromRoute] Guid userId, CancellationToken cancellationToken)
-    {
-        if (!readiness.IsReady) return StatusCode(503);
-        return await accounts.DisconnectAsync(userId, cancellationToken).ConfigureAwait(false) ? NoContent() : NotFound();
     }
 
     /// <summary>Turns the stock Trakt plugin off (as the Dashboard's Disable); it stops at the next restart. Administrators only.</summary>
