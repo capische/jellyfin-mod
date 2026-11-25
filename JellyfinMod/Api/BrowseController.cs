@@ -162,6 +162,51 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
     }
 
     /// <summary>
+    /// The grid's cast line (D260): the first two actors of each native title, keyed by its id. The same answer as Jellyfin's
+    /// <c>/Items?ids=…&amp;fields=People</c> filtered to actors, without building whole items: Jellyfin's own order (sort order,
+    /// then its list order), only people with a person item this user may see, the titles' people read in one query.
+    /// </summary>
+    [HttpPost("Cast")]
+    public ActionResult<Dictionary<string, string>> Cast(BrowseCastRequest request)
+    {
+        if (!readiness.IsReady) return StatusCode(503);
+        var user = access.GetUser(User);
+        if (user is null) return Unauthorized();
+        if (request.Ids is not { Length: <= MaxCastIds } ids || library is null) return BadRequest();
+        var cast = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (ids.Length == 0) return cast;
+        // Jellyfin's own visibility, as /Items applies it for this user.
+        var items = library.GetItemList(new InternalItemsQuery(user) { ItemIds = ids.Distinct().ToArray() })
+            .Where(item => item.IsVisible(user)).ToArray();
+        var people = library.GetPeopleByItems(items.Where(item => item.SupportsPeople).Select(item => item.Id).ToArray());
+        var shown = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        bool Shown(string name)
+        {
+            if (shown.TryGetValue(name, out var known)) return known;
+            Person? person;
+            try
+            {
+                person = library.GetPerson(name);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                person = null;
+            }
+
+            return shown[name] = person is not null && person.IsVisible(user);
+        }
+
+        foreach (var item in items)
+            cast[item.Id.ToString("N")] = string.Join(", ", (people.GetValueOrDefault(item.Id) ?? [])
+                .Where(person => person.Type == Jellyfin.Data.Enums.PersonKind.Actor)
+                .OrderBy(person => person.SortOrder ?? int.MaxValue)
+                .Where(person => Shown(person.Name)).Take(2).Select(person => person.Name));
+        return cast;
+    }
+
+    private const int MaxCastIds = 1000;
+
+    /// <summary>
     /// The one source a card may show, per row of this page (P9.R5, R7): only when the request names it, from SQLite and the
     /// host's in-memory items, never from a provider.
     /// </summary>

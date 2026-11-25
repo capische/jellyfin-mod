@@ -96,3 +96,6 @@ public sealed record BrowseResult(
     [property: JsonPropertyName("items")] IReadOnlyList<BrowseRow> Items,
     [property: JsonPropertyName("totalRecordCount")] int TotalRecordCount,
     [property: JsonPropertyName("hasCatalogEntries")] bool HasCatalogEntries);
+
+/// <summary>The native titles of one grid page whose cast line is asked for (D260).</summary>
+public sealed record BrowseCastRequest([property: JsonPropertyName("ids")] Guid[]? Ids);
