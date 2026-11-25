@@ -76,7 +76,19 @@ internal static class PlaceholderItemsScenarios
         var preview = await admin.GetStringAsync("/JellyfinMod/Retention/Preview");
         Assert(!preview.Contains("Old Film (2020) [tmdbid-771].disc", StringComparison.Ordinal), "Retention never lists a marked stub");
 
+        // The user's own empty folders, which no stub was ever in (the production copy, 2026-11-25: two empty "Season N" folders of
+        // a real series): an empty season folder of a series with stubs, one of a series without, and an empty title folder named
+        // like the stubs line's.
+        var userSeason = Path.Combine(seriesFolder, "Season 03");
+        var userSeries = Path.Combine(world.Tv.Location, "Delhi Crime");
+        var userSeriesSeasons = new[] { Path.Combine(userSeries, "Season 1"), Path.Combine(userSeries, "Season 2") };
+        var userFilm = Path.Combine(world.Movies.Location, "User Film (2021) [tmdbid-999]");
+        foreach (var empty in userSeriesSeasons.Append(userSeason).Append(userFilm)) Directory.CreateDirectory(empty);
+
         var (removed, failed) = host.Service<PlaceholderStubCleanup>().Run();
+        Assert(Directory.Exists(userSeason) && userSeriesSeasons.All(Directory.Exists) && Directory.Exists(userFilm),
+            "It never removes an empty folder it did not empty itself: the user's empty season folders and an empty title folder stay [missing: " +
+            string.Join(", ", userSeriesSeasons.Append(userSeason).Append(userFilm).Where(path => !Directory.Exists(path))) + "]");
         Assert(removed == 4 && failed == 0 && stubs.All(stub => !File.Exists(stub)),
             $"The clean-up removes the four marked stubs [removed {removed}, failed {failed}]");
         Assert(File.Exists(real) && File.Exists(mine) && Directory.Exists(seasonOne),
@@ -86,6 +98,9 @@ internal static class PlaceholderItemsScenarios
         Assert(!world.Native.Items.Any(item => item.Path is { } path && stubs.Contains(path)),
             "Jellyfin's items of the removed stubs go with them");
         Assert(host.Service<PlaceholderStubCleanup>().Run() == (0, 0), "A second run finds nothing more to remove");
+        Directory.Delete(userSeries, true);
+        Directory.Delete(userSeason);
+        Directory.Delete(userFilm);
 
         // The real episode beside the stubs is a title the library holds, so the catalog backfills Old Stubs with it; waiting for
         // that keeps the clean-up below the same on every run.

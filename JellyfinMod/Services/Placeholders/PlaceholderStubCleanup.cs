@@ -14,9 +14,11 @@ namespace JellyfinMod.Services.Placeholders;
 /// line holds the plugin's <c>.disc</c> stubs and Jellyfin's items for them; left there, a movie stub would read as the title's
 /// file and every stubbed episode would get a second placeholder. So at start, before this line makes any item
 /// (<see cref="WaitAsync"/>), every <c>.disc</c> file in a TV or movie library whose first line is the stubs' marker is removed,
-/// with the season and title folders that left empty (the shapes the stubs line made and removed), and Jellyfin's items of the
-/// removed stubs and folders. Nothing else is ever touched: a <c>.disc</c> without the marker, a link, a file over 4 KB, a
-/// folder with anything left in it, a library folder. Done once: recorded in the configuration; a run that could not remove
+/// with the season and title folders that this removal left empty (the shapes the stubs line made and removed), and Jellyfin's
+/// items of the removed stubs and folders. Nothing else is ever touched: a <c>.disc</c> without the marker, a link, a file over
+/// 4 KB, a folder with anything left in it, a library folder, and an empty folder the clean-up did not empty itself (the user's
+/// own empty season folders on a production copy, 2026-11-25: only folders a removed stub was in, or a title folder whose
+/// season folders it dropped, are ever deleted). Done once: recorded in the configuration; a run that could not remove
 /// every stub runs again at the next start, and until then the title source still never takes a marked stub for media.
 /// </summary>
 public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<PlaceholderStubCleanup> logger) : IHostedService
@@ -127,14 +129,17 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
                 // never loose in the library folder.
                 foreach (var title in Folders(root))
                 {
+                    // A folder is dropped only when this run removed a stub from it (or, for a title, dropped a season of it):
+                    // an empty folder that was empty before is the user's and stays.
+                    var emptied = false;
                     foreach (var season in Folders(title))
                     {
-                        Clean(season, ref removed, ref failed);
-                        if (IsSeasonFolderName(Path.GetFileName(season))) DropFolder(season);
+                        if (Clean(season, ref removed, ref failed) > 0 && IsSeasonFolderName(Path.GetFileName(season)))
+                            emptied |= DropFolder(season);
                     }
 
-                    Clean(title, ref removed, ref failed);
-                    if (Path.GetFileName(title).Contains("[tmdbid-", StringComparison.OrdinalIgnoreCase)) DropFolder(title);
+                    var own = Clean(title, ref removed, ref failed) > 0;
+                    if ((own || emptied) && Path.GetFileName(title).Contains("[tmdbid-", StringComparison.OrdinalIgnoreCase)) DropFolder(title);
                 }
             }
         }
@@ -156,8 +161,8 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         }
     }
 
-    /// <summary>Removes the marked stubs in one folder, and Jellyfin's items for them.</summary>
-    private void Clean(string folder, ref int removed, ref int failed)
+    /// <summary>Removes the marked stubs in one folder, and Jellyfin's items for them; returns how many it removed there.</summary>
+    private int Clean(string folder, ref int removed, ref int failed)
     {
         string[] stubs;
         try
@@ -166,8 +171,10 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return;
+            return 0;
         }
+
+        var here = 0;
 
         foreach (var stub in stubs)
         {
@@ -178,6 +185,7 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
                 if (!IsStubFile(stub)) continue;
                 File.Delete(stub);
                 removed++;
+                here++;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -188,21 +196,25 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
 
             if (item is Video { IsPlaceHolder: true }) DeleteItem(item);
         }
+
+        return here;
     }
 
-    /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it.</summary>
-    private void DropFolder(string folder)
+    /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it; true when it was removed.</summary>
+    private bool DropFolder(string folder)
     {
         try
         {
-            if (Directory.EnumerateFileSystemEntries(folder).Any()) return;
+            if (Directory.EnumerateFileSystemEntries(folder).Any()) return false;
             var item = Find(folder, true);
             Directory.Delete(folder, false);
             if (item is Season or Series or Video) DeleteItem(item);
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             logger.LogDebug("JellyfinMod left the folder {Folder} of its old stubs: {Error}", folder, error.Message);
+            return false;
         }
     }
 
