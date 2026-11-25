@@ -111,6 +111,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<IHostedService, PlaceholderStubCleanup>();
         services.AddSingleton<IHostedService, PlaceholderItemListener>();
         services.AddSingleton<IHostedService, PlaceholderBackfillStarter>();
+        // A fresh install fills its catalog a minute after start, not at the next library scan (2026-11-25).
+        services.AddSingleton<IHostedService, CatalogBackfillStarter>();
         // A delete in Jellyfin brings the title's placeholders back at once (P1.FU29, P4.FU12), and a real item that arrives
         // takes its placeholder's place (P1.FU30).
         services.AddSingleton<IHostedService, DeleteRepair>();
