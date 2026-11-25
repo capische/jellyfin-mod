@@ -140,8 +140,12 @@ public sealed class EntriesController(
                     operation.JellyfinItemId == itemId && operation.State == RetentionOperationStates.Completed));
         }
         var candidateRows = await candidates.ToListAsync(cancellationToken);
-        var nativeIds = candidateRows.Where(entry => entry.JellyfinItemId.HasValue).Select(entry => entry.MediaType).Distinct()
-            .ToDictionary(type => type, type => (IReadOnlySet<Guid>)access.GetNativeItems(user, type, targetLibraryId).Select(item => item.Id).ToHashSet());
+        // A lookup by item checks its few candidates one by one; a list reads each library's items once.
+        var nativeIds = candidateRows.Where(entry => entry.JellyfinItemId.HasValue).GroupBy(entry => entry.MediaType)
+            .ToDictionary(group => group.Key, group => (IReadOnlySet<Guid>)(jellyfinItemId.HasValue
+                ? group.Select(entry => entry.JellyfinItemId!.Value).Distinct()
+                    .Where(id => access.NativeItem(user, group.Key, targetLibraryId, id) is not null).ToHashSet()
+                : access.GetNativeItems(user, group.Key, targetLibraryId).Select(item => item.Id).ToHashSet()));
         var visible = candidateRows.Where(entry => access.CanRead(user, entry, nativeIds.GetValueOrDefault(entry.MediaType) ?? new HashSet<Guid>()));
         if (!string.IsNullOrWhiteSpace(query))
         {
@@ -1189,7 +1193,7 @@ public sealed class EntriesController(
         var titleItem = placeholderService is null ? null : await placeholderService.TitleItemIdAsync(entry, cancellationToken).ConfigureAwait(false);
         if ((entry.JellyfinItemId ?? (entry.MediaType == "series" ? titleItem : null)) is { } nativeId)
         {
-            var series = access.GetNativeItems(user, "series", entry.TargetLibraryId).SingleOrDefault(item => item.Id == nativeId);
+            var series = access.NativeItem(user, "series", entry.TargetLibraryId, nativeId);
             if (series is not null) visibleItems = access.GetEpisodes(user, series);
             visibleEpisodeIds.UnionWith(visibleItems.Select(item => item.Id));
         }

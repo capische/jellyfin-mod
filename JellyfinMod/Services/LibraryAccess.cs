@@ -50,8 +50,8 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     public bool CanRead(User user, Entry entry)
     {
         if (entry.MediaType is not ("movie" or "series")) return false;
-        var nativeIds = entry.JellyfinItemId.HasValue
-            ? GetNativeItems(user, entry.MediaType, entry.TargetLibraryId).Select(item => item.Id).ToHashSet()
+        var nativeIds = entry.JellyfinItemId is { } nativeId && NativeItem(user, entry.MediaType, entry.TargetLibraryId, nativeId) is not null
+            ? new HashSet<Guid> { nativeId }
             : [];
         return CanRead(user, entry, nativeIds);
     }
@@ -154,6 +154,24 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     }
 
     /// <summary>
+    /// The one item of <see cref="GetNativeItems"/> with this id, or null, without reading the whole library: the same query
+    /// narrowed to the item's presentation key. A listing shows one item per presentation key, so when the key holds more than
+    /// one item here (or the item has none) the whole listing decides, as it always did.
+    /// </summary>
+    public BaseItem? NativeItem(User user, string mediaType, Guid? libraryId, Guid itemId)
+    {
+        var key = library.GetItemById(itemId)?.PresentationUniqueKey;
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            var group = GetNativeItems(user, mediaType, libraryId, query => query.PresentationUniqueKey = key)
+                .Where(item => item.PresentationUniqueKey == key).ToArray();
+            if (group.Length <= 1) return group.FirstOrDefault(item => item.Id == itemId);
+        }
+
+        return GetNativeItems(user, mediaType, libraryId).FirstOrDefault(item => item.Id == itemId);
+    }
+
+    /// <summary>
     /// The entries of a set this user may read, enumerating each library's native items once rather than once per entry,
     /// for lists that must apply the same visibility as a single read (whole-review chunk 3a P2 5, 3b P2 5).
     /// </summary>
@@ -186,7 +204,7 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
             var entry = entries.FirstOrDefault(candidate => candidate.Id == group.Key);
             var visible = new HashSet<Guid>();
             if (entry?.JellyfinItemId is { } seriesId &&
-                GetNativeItems(user, "series", entry.TargetLibraryId).FirstOrDefault(item => item.Id == seriesId) is { } series)
+                NativeItem(user, "series", entry.TargetLibraryId, seriesId) is { } series)
                 visible.UnionWith(GetEpisodes(user, series).Select(item => item.Id));
             var mains = visible.ToArray();
             visible.UnionWith((await database.EpisodeBindings.AsNoTracking()
