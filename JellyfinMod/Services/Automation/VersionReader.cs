@@ -49,27 +49,7 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
         // With a copy the plugin has not bound yet, no bound copy is the last one and none is removed until
         // reconciliation binds it (review P2-8).
         var untrackedCount = bindings.Count - trackedCount;
-        // Keyed by the file the import landed, because a version's binding can be re-identified when a sibling goes.
-        var labels = (await database.ImportOperations.AsNoTracking()
-                .Where(operation => operation.DestinationPath != null && operation.VersionLabel != null && operation.EntryId == entryId)
-                .ToListAsync(cancellationToken).ConfigureAwait(false))
-            .GroupBy(operation => operation.DestinationPath!, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.OrderByDescending(operation => operation.CompletedAt).First().VersionLabel!,
-                StringComparer.Ordinal);
-        // The completed imports' files by their content fingerprint when linked: a label says what a file is only while the file
-        // at that path still holds the bytes the import linked, not after a replacement or a rewrite in place (Codex review of
-        // the user fixes, finding 3 and re-review 5).
-        var imported = (await database.ImportOperations.AsNoTracking()
-                .Where(operation => operation.EntryId == entryId && operation.State == ImportStates.Completed &&
-                    operation.DestinationPath != null && operation.DestinationFingerprint != null && operation.VersionLabel != null)
-                .Select(operation => new { operation.DestinationPath, operation.DestinationFingerprint, operation.VersionLabel })
-                .ToListAsync(cancellationToken).ConfigureAwait(false));
-        var seeds = await database.SeedReleaseOperations.AsNoTracking()
-            .Where(seed => seed.EntryId == entryId && SeedReleaseStates.Open.Contains(seed.State))
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        // A kept file is kept by path or by identity, like the preview reads it (PHASE10 Q3).
-        var keeps = await database.VersionKeeps.AsNoTracking().Where(keep => keep.EntryId == entryId)
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        var (labels, imported, seeds, keeps) = await EntryFilesAsync(entryId, cancellationToken).ConfigureAwait(false);
         var result = new List<VersionDto>();
         foreach (var binding in bindings.OrderBy(binding => binding.IsDefault ? 0 : 1).ThenBy(binding => binding.Path, StringComparer.Ordinal))
         {
@@ -134,6 +114,44 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
         }
 
         return PhoneCopies.Mark(result);
+    }
+
+    private readonly Dictionary<Guid, EntryFiles> _entryFiles = new();
+
+    private sealed record EntryFiles(Dictionary<string, string> Labels,
+        List<(string? DestinationPath, string? DestinationFingerprint, string? VersionLabel)> Imported, List<SeedReleaseOperation> Seeds,
+        List<VersionKeep> Keeps);
+
+    /// <summary>
+    /// An entry's import labels, completed imports, open seed releases and keeps, read once per reader: every episode of a series
+    /// reads the same rows.
+    /// </summary>
+    private async Task<EntryFiles> EntryFilesAsync(Guid entryId, CancellationToken cancellationToken)
+    {
+        if (_entryFiles.TryGetValue(entryId, out var known)) return known;
+        // Keyed by the file the import landed, because a version's binding can be re-identified when a sibling goes.
+        var labels = (await database.ImportOperations.AsNoTracking()
+                .Where(operation => operation.DestinationPath != null && operation.VersionLabel != null && operation.EntryId == entryId)
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+            .GroupBy(operation => operation.DestinationPath!, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.OrderByDescending(operation => operation.CompletedAt).First().VersionLabel!,
+                StringComparer.Ordinal);
+        // The completed imports' files by their content fingerprint when linked: a label says what a file is only while the file
+        // at that path still holds the bytes the import linked, not after a replacement or a rewrite in place (Codex review of
+        // the user fixes, finding 3 and re-review 5).
+        var imported = (await database.ImportOperations.AsNoTracking()
+                .Where(operation => operation.EntryId == entryId && operation.State == ImportStates.Completed &&
+                    operation.DestinationPath != null && operation.DestinationFingerprint != null && operation.VersionLabel != null)
+                .Select(operation => new { operation.DestinationPath, operation.DestinationFingerprint, operation.VersionLabel })
+                .ToListAsync(cancellationToken).ConfigureAwait(false));
+        var seeds = await database.SeedReleaseOperations.AsNoTracking()
+            .Where(seed => seed.EntryId == entryId && SeedReleaseStates.Open.Contains(seed.State))
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        // A kept file is kept by path or by identity, like the preview reads it (PHASE10 Q3).
+        var keeps = await database.VersionKeeps.AsNoTracking().Where(keep => keep.EntryId == entryId)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        return _entryFiles[entryId] = new EntryFiles(labels,
+            imported.Select(import => (import.DestinationPath, import.DestinationFingerprint, import.VersionLabel)).ToList(), seeds, keeps);
     }
 
     private IEnumerable<NativeVersion> UntrackedVersions(IEnumerable<Guid> owners, IReadOnlySet<Guid> boundItems, IEnumerable<string?> boundPaths)
