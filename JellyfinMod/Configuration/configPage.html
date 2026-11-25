@@ -75,7 +75,6 @@
 .jfmod-group:first-child .jfmod-grouptitle{margin-top:0}
 .jfmod-lead{margin:0 0 1em}
 .jfmod-checkdesc{margin-left:2.55em;margin-top:0}
-.jfmod-refused .jfmod-checkdesc{color:var(--jf-palette-starIcon-main,#f2b01e)}
 
 .jfmod-kv{display:grid;grid-template-columns:max-content 1fr;column-gap:1.2em;margin:0 0 1.4em;font-size:.95em}
 .jfmod-kv dt{color:var(--jf-palette-text-secondary,rgba(255,255,255,.7));padding-bottom:.45em}
@@ -508,10 +507,7 @@
         <div data-notice="grabbing"></div>
         <form data-save="grabbing">
           <div class="jfmod-group">
-            <div class="checkboxContainer checkboxContainer-withDescription" id="AcquisitionEnabledContainer">
-              <label class="checkboxContainer"><input is="emby-checkbox" type="checkbox" id="AcquisitionEnabled" /><span>Let administrators grab releases</span></label>
-              <div class="fieldDescription jfmod-checkdesc" id="AcquisitionEnabledReason" role="status"></div>
-            </div>
+            <div class="fieldDescription" id="AcquisitionReason" role="status"></div>
           </div>
           <div class="jfmod-group">
             <h3 class="jfmod-grouptitle">Defaults</h3>
@@ -1477,11 +1473,8 @@
           case 'grabbing': {
             var acquisition = state.acquisition;
             if (!acquisition) return { kind: 'off', words: 'Not loaded' };
-            if (acquisition.enabled && acquisition.ready) return { kind: 'ok', words: 'On · ready' };
-            if (!acquisition.ready) {
-              return { kind: acquisition.enabled ? 'err' : 'off', words: (acquisition.enabled ? 'On' : 'Off') + ' · blocked: ' + blockerSentence(acquisition.blockers[0]) };
-            }
-            return { kind: 'off', words: 'Off · ready when you are' };
+            if (acquisition.ready) return { kind: 'ok', words: 'Ready' };
+            return { kind: 'err', words: 'Blocked: ' + blockerSentence(acquisition.blockers[0]) };
           }
           case 'import': {
             var settings = state.importSettings;
@@ -1588,14 +1581,11 @@
 
         var head = $('#JfmodRailBlocker');
         if (state.acquisition && !state.acquisition.ready) {
-          head.textContent = (state.acquisition.enabled ? 'Grabbing is on but blocked — ' : 'Grabbing is off — ') +
-            state.acquisition.blockers.map(blockerSentence).join(' ');
+          head.textContent = 'Grabbing is blocked — ' + state.acquisition.blockers.map(blockerSentence).join(' ');
         } else if (blocking) {
           head.textContent = blocking.title + ' needs attention.';
-        } else if (state.acquisition && state.acquisition.enabled) {
-          head.textContent = 'Everything the pipeline needs is in place.';
         } else {
-          head.textContent = 'Grabbing is off. Everything else is in place.';
+          head.textContent = 'Everything the pipeline needs is in place.';
         }
       }
 
@@ -2347,7 +2337,6 @@
         if (!state.acquisition) return;
         Dashboard.showLoadingMsg();
         settingsRequest('PATCH', 'Acquisition', {
-          enabled: state.acquisition.enabled,
           downloadClientId: state.acquisition.downloadClientId,
           defaultQualityProfileId: profile.id,
           revision: state.acquisition.revision
@@ -2554,30 +2543,18 @@
       // ---------------------------------------------------------------------
       function renderGrabbing() {
         var acquisition = state.acquisition;
-        var enable = $('#AcquisitionEnabled');
-        var reason = $('#AcquisitionEnabledReason');
-        var container = $('#AcquisitionEnabledContainer');
+        var reason = $('#AcquisitionReason');
         if (!acquisition) {
           text(reason, 'Acquisition settings are unavailable in this plugin build.');
-          refuse(enable, 'Acquisition settings are unavailable in this plugin build.');
           return;
         }
-        enable.checked = acquisition.enabled;
         fillSelect($('#AcquisitionClient'), state.clients, acquisition.downloadClientId);
         fillSelect($('#AcquisitionProfile'), state.profiles, acquisition.defaultQualityProfileId);
         text($('#GrabHold'), acquisition.holdSeconds + ' s before a grab is sent, so it can be cancelled from the queue.');
 
-        if (acquisition.ready) {
-          refuse(enable, null);
-          container.classList.remove('jfmod-refused');
-          text(reason, 'Administrators can grab releases from the release picker.');
-        } else {
-          var sentence = acquisition.blockers.map(blockerSentence).join(' ');
-          refuse(enable, sentence);
-          container.classList.add('jfmod-refused');
-          text(reason, 'Blocked: ' + sentence +
-            ' The server refuses to enable grabbing until every blocker clears (409 acquisition_not_ready).');
-        }
+        // No switch since "Allow grabs" was removed (user, 2026-11-25): grabs are allowed whenever acquisition is ready.
+        text(reason, acquisition.ready ? 'Administrators can grab releases from the release picker.'
+          : 'Blocked: ' + acquisition.blockers.map(blockerSentence).join(' ') + ' Grabs are refused until every blocker clears.');
 
         var seed = $('#GrabSeedProtection');
         seed.innerHTML = '';
@@ -2599,23 +2576,10 @@
         text($('[data-savemeta="grabbing"]'), '');
       }
 
-      // A refused checkbox is still focusable and still clickable; the click is what explains it.
-      // Rewriting the reason re-announces it through the live region beside the box.
-      $('#AcquisitionEnabled').addEventListener('click', function (event) {
-        if (!refused(event.currentTarget)) return;
-        event.preventDefault();
-        event.currentTarget.checked = false;
-        var reason = $('#AcquisitionEnabledReason');
-        var words = reason.textContent;
-        reason.textContent = '';
-        window.setTimeout(function () { reason.textContent = words; }, 50);
-      });
-
       function saveGrabbing() {
         if (!state.acquisition) return Promise.resolve();
         Dashboard.showLoadingMsg();
         return settingsRequest('PATCH', 'Acquisition', {
-          enabled: $('#AcquisitionEnabled').checked,
           downloadClientId: $('#AcquisitionClient').value || null,
           defaultQualityProfileId: $('#AcquisitionProfile').value || null,
           revision: state.acquisition.revision

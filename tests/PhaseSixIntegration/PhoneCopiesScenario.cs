@@ -181,7 +181,7 @@ internal static class PhoneCopiesScenario
             var acquisition = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings");
             acquisition = await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
             {
-                enabled = true, downloadClientId = client.GetProperty("id").AsGuid(), defaultQualityProfileId = any.GetProperty("id").AsGuid(),
+                downloadClientId = client.GetProperty("id").AsGuid(), defaultQualityProfileId = any.GetProperty("id").AsGuid(),
                 phoneProfileId = phones.GetProperty("id").AsGuid(), revision = acquisition.GetProperty("revision").GetInt32()
             }), 200, "Acquisition enabled with a quality profile for phones");
             Assert(acquisition.GetProperty("phoneProfileId").AsGuid() == phones.GetProperty("id").AsGuid(), "The profile for phones is stored");

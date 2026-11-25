@@ -304,7 +304,7 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs, List<str
         var acquisition = await Read(admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition reads");
         acquisition = await Read(admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
         {
-            enabled = false, downloadClientId = clientId, revision = acquisition.GetProperty("revision").GetInt32()
+            downloadClientId = clientId, revision = acquisition.GetProperty("revision").GetInt32()
         }), 200, "Administrator selects the client");
         Assert(acquisition.GetProperty("seedProtectionMatchesClient").GetBoolean(),
             "With no XML endpoint, Settings/Acquisition reports seed protection reading the acquisition client");
@@ -399,7 +399,7 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs, List<str
         Assert(dismissed.TryGetProperty("dismissedAt", out var dismissedAt) && dismissedAt.ValueKind == JsonValueKind.String,
             "Dismiss records when the banner was hidden");
 
-        // ---- Finish setup through the existing resources: a verified indexer, a default profile, enable.
+        // ---- Finish setup through the existing resources: a verified indexer and a default profile (no switch to turn on).
         var indexerKey = "idx-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
         secrets.Add(indexerKey);
         torznab.Indexers["good"] = new IndexerScript { ApiKey = indexerKey, Caps = TorznabBoundary.Caps("q,imdbid", "q,tvdbid,season,ep") };
@@ -417,20 +417,18 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs, List<str
         acquisition = await Read(admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition reads");
         await Read(admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
         {
-            enabled = false, downloadClientId = clientId, defaultQualityProfileId = profile.GetProperty("id").AsGuid(),
+            downloadClientId = clientId, defaultQualityProfileId = profile.GetProperty("id").AsGuid(),
             revision = acquisition.GetProperty("revision").GetInt32()
         }), 200, "Administrator selects the default profile");
         setup = await Read(admin.GetAsync("/JellyfinMod/Setup/State"), 200, "Setup state reads");
-        Assert(Status(setup, "qualityProfile") == "done" && Status(setup, "enable") == "pending", "A default profile completes its step");
-        acquisition = await Read(admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition reads");
-        await Read(admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
-        {
-            enabled = true, downloadClientId = clientId, defaultQualityProfileId = profile.GetProperty("id").AsGuid(),
-            revision = acquisition.GetProperty("revision").GetInt32()
-        }), 200, "Administrator enables acquisition");
-        setup = await Read(admin.GetAsync("/JellyfinMod/Setup/State"), 200, "Setup state reads");
-        Assert(setup.GetProperty("complete").GetBoolean() && setup.GetProperty("completedAt").ValueKind == JsonValueKind.String &&
-            setup.GetProperty("dismissedAt").ValueKind == JsonValueKind.String, "Setup completes once acquisition is enabled");
+        Assert(Status(setup, "qualityProfile") == "done" && Status(setup, "enable") == "done" && setup.GetProperty("complete").GetBoolean() &&
+            setup.GetProperty("completedAt").ValueKind == JsonValueKind.String && setup.GetProperty("dismissedAt").ValueKind == JsonValueKind.String,
+            "A default profile completes its step, and with it the Grabbing step and setup: there is no switch to turn on (user, 2026-11-25)");
+        overview = await Read(admin.GetAsync("/JellyfinMod/Settings/Overview"), 200, "Overview reads");
+        acquisitionArea = overview.GetProperty("areas").EnumerateArray().Single(area => area.GetProperty("id").GetString() == "acquisition");
+        Assert(acquisitionArea.GetProperty("ready").GetBoolean() &&
+            (!acquisitionArea.TryGetProperty("enabled", out var areaSwitch) || areaSwitch.ValueKind == JsonValueKind.Null),
+            "The Overview's acquisition area is ready and carries no switch");
 
         // ---- History: settings changes are on the record with area and revision, never a value.
         await using (var database = new ModDbContext(dbPath))

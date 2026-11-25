@@ -80,12 +80,12 @@ internal static class PresetScenarios
                 caps["Any Quality"] == null && caps["4K"] == null,
                 "Only 4K and Any Quality have no size limit; 2K, 1080p, 720p and SD keep theirs: " + string.Join(", ", caps.Select(pair => pair.Key + "=" + pair.Value)));
             var acquisition = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings read");
-            Assert(acquisition.GetProperty("defaultQualityProfileId").AsGuid() == FourK && !acquisition.GetProperty("enabled").GetBoolean() &&
+            Assert(acquisition.GetProperty("defaultQualityProfileId").AsGuid() == FourK &&
                 acquisition.GetProperty("qualities").EnumerateArray().Any(quality => quality.GetProperty("id").GetString() == "webdl-1440p" &&
                     quality.GetProperty("resolution").GetString() == "1440p") &&
                 acquisition.GetProperty("qualities").EnumerateArray().Select(quality => quality.GetProperty("id").GetString())
                     .Where(id => id!.EndsWith("-1440p", StringComparison.Ordinal)).Order().SequenceEqual(["bluray-1440p", "webdl-1440p", "webrip-1440p"]),
-                "The settings name the 4K preset as default, grabs stay off, and the vocabulary has 1440p for Blu-ray, WEB-DL and WEBRip");
+                "The settings name the 4K preset as default, and the vocabulary has 1440p for Blu-ray, WEB-DL and WEBRip");
             await using (var database = new ModDbContext(dbPath))
                 Assert(!(await database.AcquisitionSettings.SingleAsync()).AutomationEnabled, "Automation stays off on a fresh install");
 

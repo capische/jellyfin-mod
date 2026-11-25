@@ -186,7 +186,6 @@ public sealed class GrabService(
                 throw new GrabException(409, "search_stale", "The episode no longer has the file this version was searched for. Search again.");
             claimed.Add((episode, episode.State == FileState.OnDisk));
         }
-        if (!state.Settings.Enabled) throw new GrabException(409, "acquisition_disabled", "Grabbing is turned off in the plugin settings.");
         if (!state.Ready)
             throw new GrabException(409, "acquisition_not_ready", "Acquisition is not ready: " + string.Join(", ", state.Blockers) + ".");
         await EnsureCurrentAsync(snapshot, candidate, state, cancellationToken).ConfigureAwait(false);
@@ -697,10 +696,9 @@ public sealed class GrabService(
         var entry = operation.EntryId is { } entryId
             ? await database.Entries.AsNoTracking().SingleOrDefaultAsync(value => value.Id == entryId, cancellationToken).ConfigureAwait(false)
             : null;
-        var failure = !state.Settings.Enabled ? "acquisition_disabled"
-            // Turning automation off stops its held grabs too; the hold is for a person to cancel, not an exemption
-            // (whole-review chunk 2a, P2 2).
-            : !state.Ready ? "acquisition_not_ready"
+        // Turning automation off stops its held grabs too; the hold is for a person to cancel, not an exemption
+        // (whole-review chunk 2a, P2 2).
+        var failure = !state.Ready ? "acquisition_not_ready"
             : state.Client!.Id != operation.DownloadClientId || state.Client.Revision != operation.DownloadClientRevision ? "configuration_changed"
             : entry?.TargetLibraryId is not { } libraryId ? "target_not_found"
             : !destinations.Supports(state.Client.LocalDirectory, libraryId) ? "destination_not_same_filesystem"
@@ -758,7 +756,7 @@ public sealed class GrabService(
                 .SingleOrDefaultAsync(value => value.Id == AcquisitionSettings.SingletonId, cancellationToken).ConfigureAwait(false);
             var client = await database.AcquisitionDownloadClients.AsNoTracking()
                 .SingleOrDefaultAsync(value => value.Id == operation.DownloadClientId, cancellationToken).ConfigureAwait(false);
-            var changed = settings is null || !settings.Enabled ? "acquisition_disabled"
+            var changed = settings is null ? "configuration_changed"
                 : current is null ? "target_not_found"
                 : settings.DownloadClientId != operation.DownloadClientId || client is null || !client.Enabled ||
                   client.Revision != operation.DownloadClientRevision ? "configuration_changed"

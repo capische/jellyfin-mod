@@ -262,7 +262,8 @@ public sealed class SettingsController(
         {
             new("discovery", discovery.Source != NoSource, null,
                 discovery.Source != NoSource ? [] : ["discovery_token_missing"], discovery.Revision),
-            new("acquisition", state.Ready, settings.Enabled, state.Blockers, settings.Revision),
+            // No switch since "Allow grabs" was removed (user, 2026-11-25): grabs are allowed whenever acquisition is ready.
+            new("acquisition", state.Ready, null, state.Blockers, settings.Revision),
             new("seedProtection", seed is not null, null, seed is null ? ["seed_protection_unconfigured"] : [], settings.SeedProtectionRevision),
             new("import", true, settings.ImportEnabled, [], settings.ImportRevision),
             new("retention", !retention.SelectedUserMissing, retention.Enabled,
@@ -347,7 +348,8 @@ public sealed class SettingsController(
 
         Step("downloadClient", clientReasons);
         Step("qualityProfile", settings.DefaultQualityProfileId is null ? ["no_default_profile"] : []);
-        Step("enable", settings.Enabled ? [] : state.Ready ? ["acquisition_disabled"] : ["acquisition_not_ready"]);
+        // The Grabbing step (its id predates the removal of "Allow grabs", user 2026-11-25) is done once acquisition is ready.
+        Step("enable", state.Ready ? [] : ["acquisition_not_ready"]);
         steps.Add(new SetupStepDto("optional", "done", true, []));
         var complete = steps.All(step => step.Status == "done");
         if (complete) settings.SetupCompletedAt ??= DateTime.UtcNow;

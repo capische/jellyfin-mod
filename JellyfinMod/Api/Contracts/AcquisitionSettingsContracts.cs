@@ -316,7 +316,10 @@ public sealed record QualityDefinitionDto(
     [property: JsonPropertyName("source")] string Source,
     [property: JsonPropertyName("resolution")] string Resolution);
 
-/// <summary>Acquisition enablement, defaults and readiness.</summary>
+/// <summary>
+/// Acquisition defaults and readiness. <c>enabled</c> is the same as <c>ready</c> since the "Allow grabs" switch was removed
+/// (user, 2026-11-25): grabs are allowed whenever acquisition is ready. It stays for older webs and scripts that read it.
+/// </summary>
 public sealed record AcquisitionSettingsDto(
     [property: JsonPropertyName("enabled")] bool Enabled,
     [property: JsonPropertyName("downloadClientId"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] Guid? DownloadClientId,
@@ -333,7 +336,10 @@ public sealed record AcquisitionSettingsDto(
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed class AcquisitionSettingsRequest
 {
-    /// <summary>Gets or sets whether manual grabs are enabled.</summary>
+    /// <summary>
+    /// Gets or sets the retired "Allow grabs" switch (user, 2026-11-25). Accepted and ignored, so a save from an older web or
+    /// script that still sends it is not refused.
+    /// </summary>
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; }
 

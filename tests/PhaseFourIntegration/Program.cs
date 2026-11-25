@@ -394,7 +394,7 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         await ExpectAsync(admin.DeleteAsync($"/JellyfinMod/Settings/DownloadClients/{shmId}"), 409, "download_client_selected",
             "The selected client cannot be deleted");
         await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition",
-            new { enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = (Guid?)null,
+            new { downloadClientId = (Guid?)null, defaultQualityProfileId = (Guid?)null,
                 revision = firstSelection.GetProperty("revision").GetInt32() }), 200, "An administrator can leave no client selected");
         Assert((await admin.DeleteAsync($"/JellyfinMod/Settings/DownloadClients/{shmId}")).StatusCode ==
             HttpStatusCode.NoContent, "An unused client can be deleted");
@@ -410,7 +410,7 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         var secondSelection = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings read");
         Assert(secondSelection.GetProperty("downloadClientId").AsGuid() == clientId, "A client created when none exists is selected");
         await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition",
-            new { enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = (Guid?)null,
+            new { downloadClientId = (Guid?)null, defaultQualityProfileId = (Guid?)null,
                 revision = secondSelection.GetProperty("revision").GetInt32() }), 200, "The selection is cleared");
         var sameFilesystem = clientDto.GetProperty("sameFilesystemLibraryIds").EnumerateArray().Select(value => value.AsGuid()).ToHashSet();
         Assert(sameFilesystem.SetEquals([world.Movies.Id, world.Movies2.Id, world.Tv.Id]) &&
@@ -439,25 +439,27 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         var settings = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings read");
         Assert(!settings.GetProperty("ready").GetBoolean() && Strings(settings.GetProperty("blockers")).SequenceEqual(["no_download_client", "no_default_profile"]),
             "Readiness lists every missing prerequisite");
-        var notReady = await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new { enabled = true, revision = acquisitionRevision });
-        Assert(notReady.StatusCode == HttpStatusCode.Conflict && (await notReady.Content.ReadAsStringAsync()).Contains("acquisition_not_ready"),
-            "Grabs cannot be enabled before a verified indexer, client and default profile exist");
+        Assert(!settings.GetProperty("enabled").GetBoolean(), "Grabs are not allowed while acquisition is not ready");
+        // There is no "Allow grabs" switch (user, 2026-11-25): a save that still sends the retired field, as an older web's
+        // does, is accepted and ignored, and grabs are allowed as soon as acquisition is ready.
         settings = await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition",
-            new { enabled = true, downloadClientId = clientId, defaultQualityProfileId = hdId, revision = acquisitionRevision }), 200, "Administrator enables grabs");
+            new { enabled = false, downloadClientId = clientId, defaultQualityProfileId = hdId, revision = acquisitionRevision }), 200,
+            "Administrator selects the client and the default profile, with the retired enabled field set to false");
         Assert(settings.GetProperty("enabled").GetBoolean() && settings.GetProperty("ready").GetBoolean() &&
             settings.GetProperty("holdSeconds").GetInt32() == 2 && settings.GetProperty("seedProtectionMatchesClient").GetBoolean(),
-            "Enabled acquisition reports its hold, and with no XML endpoint seed protection reads the selected client (P7.S7 default 12)");
+            "Ready acquisition allows grabs whatever the retired field says, reports its hold, and with no XML endpoint seed protection " +
+            "reads the selected client (P7.S7 default 12)");
         // Whole-review chunk 3a, P2 4: an update that fails after the proposed configuration was checked (here, its final
-        // save) changes nothing at all: not the default profile, and not the acquisition switch.
+        // save) changes nothing at all: not the default profile, and not the revision.
         await using (var trigger = new ModDbContext(dbPath))
             await trigger.Database.ExecuteSqlRawAsync("CREATE TRIGGER jfmod_fail_acquisition BEFORE UPDATE OF Revision ON AcquisitionSettings " +
                 "BEGIN SELECT RAISE(ABORT, 'injected: the final save fails'); END;");
         var interruptedUpdate = await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition",
-            new { enabled = true, downloadClientId = clientId, defaultQualityProfileId = sdId, revision = settings.GetProperty("revision").GetInt32() });
+            new { downloadClientId = clientId, defaultQualityProfileId = sdId, revision = settings.GetProperty("revision").GetInt32() });
         await using (var trigger = new ModDbContext(dbPath))
             await trigger.Database.ExecuteSqlRawAsync("DROP TRIGGER jfmod_fail_acquisition;");
         var afterInterrupted = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings read");
-        Assert(!interruptedUpdate.IsSuccessStatusCode && afterInterrupted.GetProperty("enabled").GetBoolean() &&
+        Assert(!interruptedUpdate.IsSuccessStatusCode && afterInterrupted.GetProperty("ready").GetBoolean() &&
             afterInterrupted.GetProperty("defaultQualityProfileId").AsGuid() == hdId &&
             afterInterrupted.GetProperty("revision").GetInt32() == settings.GetProperty("revision").GetInt32(),
             $"An interrupted acquisition update leaves the previous settings in place (whole-review c3af4): {afterInterrupted.GetRawText()}");
@@ -1261,8 +1263,24 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
                 Grab(searchId, Release(search, "Example.Movie.2024.1080p.BluRay.x264-REDIR"), "redirect-0001")), 502,
             "redirect_rejected", "A torrent link redirecting to another host is refused");
         Assert(canary.Hits == 0, "The redirect target was never contacted");
+        // Readiness is the only gate (user, 2026-11-25): with the download client off a grab is refused as not ready. The client
+        // is turned off in the database, so no settings revision changes and this search stays valid for the grabs below.
+        var selectedClient = (await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings read"))
+            .GetProperty("downloadClientId").AsGuid();
         await using (var database = new ModDbContext(dbPath))
+            await database.AcquisitionDownloadClients.Where(value => value.Id == selectedClient)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, false));
+        await ExpectAsync(admin.PostAsJsonAsync("/JellyfinMod/Releases/Grab", Grab(searchId, bestRelease, "not-ready-0001")), 409,
+            "acquisition_not_ready", "A grab while the download client is off is refused as not ready");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await database.AcquisitionDownloadClients.Where(value => value.Id == selectedClient)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, true));
             Assert(!await database.GrabOperations.AnyAsync(operation => operation.SearchId == searchId), "No refused grab persisted an operation");
+        }
+        await using (var database = new ModDbContext(dbPath))
+            Assert(!(await database.AcquisitionSettings.AsNoTracking().SingleAsync()).Enabled,
+                "The retired switch is stored off, as an install updated with Allow grabs off has it; the grabs below still go through");
 
         // ---- Decision 2: a held grab is cancellable, idempotently, and nothing reaches Transmission.
         var held = await ReadAsync(await admin.PostAsJsonAsync("/JellyfinMod/Releases/Grab", Grab(searchId, bestRelease, "cancel-0001")), 202,

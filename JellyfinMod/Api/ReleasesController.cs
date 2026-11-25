@@ -111,8 +111,7 @@ public sealed class ReleasesController(
         if (active is null && !pack && target.EpisodeId is not null &&
             await database.GrabClaims.AsNoTracking().FirstOrDefaultAsync(claim => claim.ActiveKey == targetKey, cancellationToken) is { } claim)
             active = await database.GrabOperations.AsNoTracking().FirstOrDefaultAsync(value => value.Id == claim.GrabId, cancellationToken);
-        var reason = !state.Settings.Enabled ? "acquisition_disabled"
-            : !state.Ready ? state.Blockers[0]
+        var reason = !state.Ready ? state.Blockers[0]
             : active is not null ? "grab_active"
             : null;
         // A movie's Replace removes every file the movie holds, so its confirmation names how many (user, 2026-10-28).

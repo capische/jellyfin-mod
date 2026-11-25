@@ -296,7 +296,7 @@ internal static class Phase6
         var acquisition = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Acquisition"));
         await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
         {
-            enabled = true, downloadClientId = client.GetProperty("id").AsGuid(), defaultQualityProfileId = any.GetProperty("id").AsGuid(),
+            downloadClientId = client.GetProperty("id").AsGuid(), defaultQualityProfileId = any.GetProperty("id").AsGuid(),
             revision = acquisition.GetProperty("revision").GetInt32()
         }), 200, "Acquisition enabled");
         var importSettings = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Import"));
@@ -2206,10 +2206,12 @@ internal static class Phase6
         await ReadAsync(await admin.PostAsync($"/JellyfinMod/Entries/{ids["mrepl"]}/Versions/{keptVersion}/Keep", null), 200,
             "Keep one of the movie's files by itself");
         var lockGrab = Guid.NewGuid();
+        Guid lockClientId;
         await using (var database = new ModDbContext(dbPath))
         {
             var template = await database.GrabOperations.AsNoTracking().FirstAsync(value => value.EntryId == ids["seedy"]);
             var lockClient = await database.AcquisitionDownloadClients.AsNoTracking().SingleAsync(value => value.Id == template.DownloadClientId);
+            lockClientId = lockClient.Id;
             database.GrabOperations.Add(new GrabOperation
             {
                 Id = lockGrab, RequestedBy = world.Admin.Id, IdempotencyKey = "lock-order", RequestFingerprint = "lock-order",
@@ -2230,9 +2232,10 @@ internal static class Phase6
         {
             if (asked is not { Count: 1 } || !asked.Contains(fixtures["unwatch"].InfoHash)) return;
             transmission.AfterGet = null;
-            // Grabbing goes off while the client is asked, so the dispatch fails under its locks and sends nothing.
+            // The download client goes off while it is asked, so the dispatch fails under its locks and sends nothing.
             await using var database = new ModDbContext(dbPath);
-            await database.AcquisitionSettings.ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, false));
+            await database.AcquisitionDownloadClients.Where(value => value.Id == lockClientId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, false));
             clientAsked.TrySetResult();
         };
         Task dispatch, removal, lockSwitchOff;
@@ -2264,14 +2267,15 @@ internal static class Phase6
         var all = Task.WhenAll(dispatch, removal, lockSwitchOff);
         var finished = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(20))) == all;
         await using (var database = new ModDbContext(dbPath))
-            await database.AcquisitionSettings.ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, true));
+            await database.AcquisitionDownloadClients.Where(value => value.Id == lockClientId)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(value => value.Enabled, true));
         Assert(finished, $"The dispatch, the removal and the switch-off all finish (dispatch {dispatch.Status}, removal {removal.Status}, " +
             $"switch-off {lockSwitchOff.Status})");
         await all;
         await using (var database = new ModDbContext(dbPath))
         {
             var lockGrabRow = await database.GrabOperations.AsNoTracking().SingleAsync(value => value.Id == lockGrab);
-            Assert(lockGrabRow is { State: GrabStates.Failed, FailureCode: "acquisition_disabled" } &&
+            Assert(lockGrabRow is { State: GrabStates.Failed, FailureCode: "configuration_changed" } &&
                 !transmission.Torrents.ContainsKey(fixtures["unwatch"].InfoHash) &&
                 await database.EntryBindings.AnyAsync(value => value.Id == keptVersion) &&
                 !(await database.AcquisitionSettings.AsNoTracking().SingleAsync()).EpisodeUpgradesEnabled,

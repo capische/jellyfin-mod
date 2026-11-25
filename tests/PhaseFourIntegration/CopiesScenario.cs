@@ -197,17 +197,17 @@ internal static class CopiesScenario
             var settings = await ReadAsync(await admin.GetAsync("/JellyfinMod/Settings/Acquisition"), 200, "Acquisition settings");
             var kept = await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
             {
-                enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, revision = settings.GetProperty("revision").GetInt32()
+                downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, revision = settings.GetProperty("revision").GetInt32()
             }), 200, "A Grabbing save without the profile for phones");
             Assert(kept.GetProperty("phoneProfileId").AsGuid() == FullHd, "A Grabbing save that leaves the profile for phones out keeps it");
             await ExpectAsync(admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
             {
-                enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = Guid.NewGuid(),
+                downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = Guid.NewGuid(),
                 revision = kept.GetProperty("revision").GetInt32()
             }), 400, "invalid_phone_profile", "An unknown profile for phones is refused");
             var moved = await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
             {
-                enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = SevenTwenty,
+                downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = SevenTwenty,
                 revision = kept.GetProperty("revision").GetInt32()
             }), 200, "The 720p profile chosen for phones");
             Assert(moved.GetProperty("phoneProfileId").AsGuid() == SevenTwenty, "The profile for phones can be changed");
@@ -215,7 +215,7 @@ internal static class CopiesScenario
                 "The profile for phones cannot be deleted while it is chosen");
             moved = await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
             {
-                enabled = false, downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = FullHd,
+                downloadClientId = (Guid?)null, defaultQualityProfileId = FourK, phoneProfileId = FullHd,
                 revision = moved.GetProperty("revision").GetInt32()
             }), 200, "The 1080p profile chosen for phones again");
 

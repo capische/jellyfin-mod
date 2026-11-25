@@ -286,7 +286,7 @@ internal static partial class Phase5
         var acquisition = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Acquisition"));
         await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Acquisition", new
         {
-            enabled = true, downloadClientId = clientId, defaultQualityProfileId = profile.GetProperty("id").AsGuid(),
+            downloadClientId = clientId, defaultQualityProfileId = profile.GetProperty("id").AsGuid(),
             revision = acquisition.GetProperty("revision").GetInt32()
         }), 200, "Acquisition is enabled");
 

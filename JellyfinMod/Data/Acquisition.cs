@@ -310,7 +310,10 @@ public sealed class AcquisitionSettings
     /// <summary>Gets or sets the singleton identity.</summary>
     public Guid Id { get; set; } = SingletonId;
 
-    /// <summary>Gets or sets a value indicating whether manual grabs are enabled.</summary>
+    /// <summary>
+    /// Gets or sets the retired "Allow grabs" switch. Nothing reads or writes it since the switch was removed (user, 2026-11-25):
+    /// grabs are allowed whenever acquisition is ready. The column stays so no migration is needed and a stored false is ignored.
+    /// </summary>
     public bool Enabled { get; set; }
 
     /// <summary>Gets or sets the selected download client.</summary>

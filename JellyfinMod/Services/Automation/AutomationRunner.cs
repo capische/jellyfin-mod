@@ -131,11 +131,10 @@ public sealed class AutomationRunner(
             }
 
             var state = await configuration.GetStateAsync(database, cancellationToken).ConfigureAwait(false);
-            if (!state.Settings.Enabled || !state.Ready)
+            if (!state.Ready)
             {
                 await FinishAsync(run, AutomationRunStatuses.Paused,
-                    "Acquisition is not ready: " + string.Join(", ", state.Settings.Enabled ? state.Blockers : ["acquisition_disabled"]) + ".",
-                    queries).ConfigureAwait(false);
+                    "Acquisition is not ready: " + string.Join(", ", state.Blockers) + ".", queries).ConfigureAwait(false);
                 return run;
             }
 

@@ -453,7 +453,7 @@ public sealed partial class AcquisitionSettingsController(
         return await ToDtoAsync(cancellationToken);
     }
 
-    /// <summary>Updates the selected client, default profile and enablement.</summary>
+    /// <summary>Updates the selected client and the default profiles.</summary>
     [HttpPatch("Acquisition")]
     public async Task<ActionResult<AcquisitionSettingsDto>> PatchAcquisition(AcquisitionSettingsRequest request, CancellationToken cancellationToken)
     {
@@ -461,8 +461,7 @@ public sealed partial class AcquisitionSettingsController(
         // Revision check and save under one gate (whole-review chunk 3a P2 3, 3b P2 3).
         await using var settingsMutation = await SettingsMutationGate.AcquireAsync(cancellationToken);
         // One write transaction from the revision check to the last save (whole-review chunk 3a, P2 3 and 4): a concurrent
-        // change waits and then meets the new revision, and an interrupted or refused update leaves nothing behind, not
-        // even the acquisition switch it turns off while the proposed configuration is checked.
+        // change waits and then meets the new revision, and an interrupted or refused update leaves nothing behind.
         await using var transaction = await SqliteBusy.RetryAsync(() => database.Database.BeginTransactionAsync(cancellationToken),
             cancellationToken);
         var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken);
@@ -493,26 +492,6 @@ public sealed partial class AcquisitionSettingsController(
         settings.DownloadClientId = request.DownloadClientId;
         settings.DefaultQualityProfileId = request.DefaultQualityProfileId;
         if (request.PhoneProfileIdSet) settings.PhoneProfileId = request.PhoneProfileId;
-        settings.Enabled = false;
-        await database.SaveChangesAsync(cancellationToken);
-        if (request.Enabled)
-        {
-            // Readiness is read from the proposed configuration, saved only inside this transaction.
-            var state = await configuration.GetStateAsync(database, cancellationToken);
-            if (!state.Ready)
-            {
-                // A refused enable leaves the previous configuration exactly as it was.
-                await transaction.RollbackAsync(CancellationToken.None);
-                database.ChangeTracker.Clear();
-                return Conflict(new ProblemDetails
-                {
-                    Status = 409, Type = "acquisition_not_ready", Title = "Acquisition is not ready.",
-                    Extensions = { ["blockers"] = state.Blockers }
-                });
-            }
-        }
-
-        settings.Enabled = request.Enabled;
         settings.Revision++;
         await database.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -528,7 +507,7 @@ public sealed partial class AcquisitionSettingsController(
         var seedUrl = legacySeedUrl.Length > 0 ? legacySeedUrl : (await SeedEndpoint.ResolveAsync(database, cancellationToken))?.RpcUrl;
         var seedMatches = state.Client is { Kind: TransmissionDriver.DriverKind } client && seedUrl is not null &&
             AcquisitionConfiguration.NormalizeEndpoint(client.BaseUrl) == AcquisitionConfiguration.NormalizeEndpoint(seedUrl);
-        return new AcquisitionSettingsDto(state.Settings.Enabled, state.Settings.DownloadClientId, state.Settings.DefaultQualityProfileId,
+        return new AcquisitionSettingsDto(state.Ready, state.Settings.DownloadClientId, state.Settings.DefaultQualityProfileId,
             state.Settings.Revision, state.Ready, state.Blockers, (int)Math.Ceiling(hold.Hold.TotalSeconds), seedMatches,
             QualityCatalog.All.Select(quality => new QualityDefinitionDto(quality.Id, quality.Source, quality.Resolution)).ToArray(),
             state.Settings.PhoneProfileId);
