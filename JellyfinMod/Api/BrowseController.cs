@@ -182,6 +182,28 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         var items = library.GetItemList(new InternalItemsQuery(user) { ItemIds = ids.Distinct().ToArray() })
             .Where(item => item.IsVisible(user)).ToArray();
         var people = library.GetPeopleByItems(items.Where(item => item.SupportsPeople).Select(item => item.Id).ToArray());
+        IEnumerable<PersonInfo> Actors(BaseItem item) => (people.GetValueOrDefault(item.Id) ?? [])
+            .Where(person => person.Type == Jellyfin.Data.Enums.PersonKind.Actor)
+            .OrderBy(person => person.SortOrder ?? int.MaxValue);
+        // The person items of each title's first two actors, the ones nearly every line shows, read in one query by the ids
+        // Jellyfin's GetPerson reads them by; a name past them (after a person with no item, or one this user may not see) is
+        // looked up on its own, as before.
+        var personIds = new Dictionary<string, Guid>(StringComparer.Ordinal);
+        foreach (var name in items.SelectMany(item => Actors(item).Take(2)).Select(person => person.Name).Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                personIds[name] = library.GetPersonId(name);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                // Looked up on its own below, which answers no person for it.
+            }
+        }
+
+        var prefetched = personIds.Count == 0 ? new Dictionary<Guid, Person>()
+            : library.GetItemList(new InternalItemsQuery { ItemIds = personIds.Values.Distinct().ToArray(), GroupByPresentationUniqueKey = false })
+                .OfType<Person>().GroupBy(person => person.Id).ToDictionary(group => group.Key, group => group.First());
         var shown = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         bool Shown(string name)
         {
@@ -189,7 +211,7 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             Person? person;
             try
             {
-                person = library.GetPerson(name);
+                person = personIds.TryGetValue(name, out var id) ? prefetched.GetValueOrDefault(id) : library.GetPerson(name);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
@@ -200,10 +222,7 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         }
 
         foreach (var item in items)
-            cast[item.Id.ToString("N")] = string.Join(", ", (people.GetValueOrDefault(item.Id) ?? [])
-                .Where(person => person.Type == Jellyfin.Data.Enums.PersonKind.Actor)
-                .OrderBy(person => person.SortOrder ?? int.MaxValue)
-                .Where(person => Shown(person.Name)).Take(2).Select(person => person.Name));
+            cast[item.Id.ToString("N")] = string.Join(", ", Actors(item).Where(person => Shown(person.Name)).Take(2).Select(person => person.Name));
         return cast;
     }
 
