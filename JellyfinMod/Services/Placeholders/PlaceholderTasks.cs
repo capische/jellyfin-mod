@@ -240,6 +240,10 @@ public static class PlaceholderBackfill
                 {
                     if (service.NeedsSync(libraries[index]))
                         plans.Add(await service.SyncBatchAsync(libraries[index], cancellationToken).ConfigureAwait(false));
+                    var requeued = PlaceholderItems.RequeueUnrefreshed(library, libraries[index]);
+                    if (requeued > 0)
+                        logger.LogInformation("JellyfinMod queued the metadata and image refresh again of {Count} placeholder item(s) Jellyfin never refreshed in library {Library}",
+                            requeued, libraries[index]);
                 }
                 catch (KeyNotFoundException)
                 {

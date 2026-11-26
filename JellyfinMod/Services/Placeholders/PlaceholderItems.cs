@@ -472,10 +472,40 @@ public static class PlaceholderItems
     private static async Task FinishAsync(BaseItem item, CancellationToken cancellationToken)
     {
         await item.ReattachUserDataAsync(cancellationToken).ConfigureAwait(false);
+        QueueRefresh(item);
+    }
+
+    // The items this process has queued a refresh for. Jellyfin's refresh queue lives in memory, so a restart drops what it still
+    // held: an item made just before a restart (a deploy) would never get its metadata and images.
+    private static readonly ConcurrentDictionary<Guid, byte> RefreshQueued = new();
+
+    private static void QueueRefresh(BaseItem item)
+    {
+        RefreshQueued.TryAdd(item.Id, 0);
         BaseItem.ProviderManager?.QueueRefresh(item.Id, new MetadataRefreshOptions(new DirectoryService(BaseItem.FileSystem))
         {
             MetadataRefreshMode = MetadataRefreshMode.Default, ImageRefreshMode = MetadataRefreshMode.Default
         }, RefreshPriority.Low);
+    }
+
+    /// <summary>
+    /// Queues the first refresh again of the plugin's items in a library that Jellyfin never refreshed and this process never
+    /// queued: the ones whose refresh a restart dropped (on the production copy, 126 episodes stayed without a still or their TVDB
+    /// and IMDb ids after a restart a minute after they were made). Series first, so their episodes find the series' ids. Returns
+    /// how many it queued.
+    /// </summary>
+    public static int RequeueUnrefreshed(ILibraryManager library, Guid libraryId)
+    {
+        var queued = 0;
+        foreach (var kind in new[] { BaseItemKind.Series, BaseItemKind.Movie, BaseItemKind.Season, BaseItemKind.Episode })
+            foreach (var item in List(library, libraryId, kind))
+            {
+                if (item.DateLastRefreshed != DateTime.MinValue || RefreshQueued.ContainsKey(item.Id)) continue;
+                QueueRefresh(item);
+                queued++;
+            }
+
+        return queued;
     }
 
     // The provider ids of real series and movies Jellyfin just removed, by kind and TMDB id: a placeholder made for the same
