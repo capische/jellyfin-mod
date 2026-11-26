@@ -14,7 +14,8 @@ public sealed class CatalogBackfillRunner(
     ReconciliationRunGate runGate,
     ReconciliationLibraryLock libraryLock,
     ILogger<CatalogBackfillRunner> logger,
-    DatabaseInitializer? readiness = null)
+    DatabaseInitializer? readiness = null,
+    EpisodeListPreloader? episodeLists = null)
 {
     private const int MaxDiagnostics = 100;
 
@@ -37,6 +38,9 @@ public sealed class CatalogBackfillRunner(
             await RunOnceAsync(new Progress<double>(), cancellationToken, true).ConfigureAwait(false);
         }
 
+        // Every series the run left without its TMDB list (and every one still airing) gets it now, in the background, so its
+        // page opens with the list and its placeholders are made before anyone opens it (2026-11-26).
+        episodeLists?.Kick();
         return run;
     }
 

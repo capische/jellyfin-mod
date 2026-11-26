@@ -279,8 +279,9 @@ public sealed class EntriesController(
     /// Loads a series' full TMDB season and episode list the first time anyone who may see the entry opens it (P1.FU9),
     /// and once more for a list loaded before the series' metadata kept season overviews and episode ratings (P1.FU14) or
     /// its cast and the episodes' guest stars and crew (P1.FU15).
-    /// Once the list is loaded, or for a movie, it answers the detail unchanged without asking TMDB; keeping a loaded
-    /// list current stays the administrator's Refresh.
+    /// Once the list is loaded, or for a movie, it answers the detail unchanged without asking TMDB. Since 2026-11-26 the
+    /// <see cref="EpisodeListPreloader"/> loads every series' list in the background and refreshes the ones still airing, so
+    /// this load runs only for a series opened before the preload reached it.
     /// </summary>
     [HttpPost("{id:guid}/EpisodeList")]
     public async Task<ActionResult<EntryDetail>> EpisodeList(Guid id, CancellationToken cancellationToken)
