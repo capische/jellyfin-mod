@@ -74,8 +74,11 @@ public sealed class SeriesMetadataRefresher(
         await database.UpgradeOperations.AnyAsync(upgrade => upgrade.EpisodeId == episodeId && upgrade.OpenTargetKey != null,
             cancellationToken);
 
-    /// <summary>Refreshes one series entry. TMDB failures surface as <see cref="TmdbException"/>.</summary>
-    public async Task<SeriesRefreshOutcome> RefreshAsync(Guid id, CancellationToken cancellationToken)
+    /// <summary>
+    /// Refreshes one series entry. TMDB failures surface as <see cref="TmdbException"/>. <paramref name="requestsAtOnce"/> is how
+    /// many of its season requests run together (the background preload asks one at a time).
+    /// </summary>
+    public async Task<SeriesRefreshOutcome> RefreshAsync(Guid id, CancellationToken cancellationToken, int requestsAtOnce = 4)
     {
         var visible = await database.Entries.AsNoTracking().SingleOrDefaultAsync(e => e.Id == id, cancellationToken).ConfigureAwait(false);
         if (visible is null || visible.MediaType != "series" || visible.TargetLibraryId is not { } libraryId)
@@ -83,7 +86,7 @@ public sealed class SeriesMetadataRefresher(
         var libraryWait = (writeBudget ?? LibraryWriteBudget.Default).Wait;
         // Both remote snapshots are fully validated before any lock is taken or entity changed.
         var metadata = await tmdb.GetDetailsAsync(visible.MediaType, visible.TmdbId, cancellationToken);
-        var snapshot = await tmdb.GetEpisodesAsync(metadata, cancellationToken);
+        var snapshot = await tmdb.GetEpisodesAsync(metadata, cancellationToken, requestsAtOnce);
 
         // Refresh changes metadata only. Availability, bindings and retention state belong to
         // reconciliation and retention, so it serializes with both and never sets them (P3.T10).

@@ -14,7 +14,7 @@ namespace JellyfinMod.Services;
 /// items with their stills before anyone opens it (the user, 2026-11-26: "Preload everything", replacing the first-open load of
 /// p1-full-episode-list.md §2). A series whose list loads gets its placeholders at once, as on a first open, rather than at the
 /// placeholder backfill's pace. Series still airing (an episode with no air date or one still to come) are refreshed again on each
-/// pass. One series at a time with a pause between them, through the same <see cref="SeriesMetadataRefresher"/> as the
+/// pass. One series at a time, its TMDB requests one at a time, with a pause between series, through the same <see cref="SeriesMetadataRefresher"/> as the
 /// first open; a library scan is waited out, and a busy library or a failed load waits for the next pass (Jellyfin's TMDb
 /// connection reports a passing error as not found, so nothing is given up on).
 /// </summary>
@@ -101,7 +101,8 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
                 if (scope.ServiceProvider.GetService<SeriesMetadataRefresher>() is not { } refresher) return;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
-                switch (await refresher.RefreshAsync(id, timeout.Token).ConfigureAwait(false))
+                // One TMDB request at a time (the user, 2026-11-26): four seasons at once made 29 requests in one second.
+                switch (await refresher.RefreshAsync(id, timeout.Token, requestsAtOnce: 1).ConfigureAwait(false))
                 {
                     case SeriesRefreshOutcome.Refreshed when listed: refreshed++; placeholders?.Enqueue(libraryId, id); break;
                     case SeriesRefreshOutcome.Refreshed: loaded++; placeholders?.Enqueue(libraryId, id); break;

@@ -190,14 +190,15 @@ public sealed class TmdbClient(IHttpClientFactory clients, Func<PluginConfigurat
     /// <remarks>
     /// One request reads up to twenty seasons, appended to the series (P1.FU4), instead of one request per season. A season
     /// TMDB leaves out of an appended response is read on its own, so an occasional omission never fails the series.
-    /// Through Jellyfin's TMDb connection each season is one request (P1.FU13), four at a time.
+    /// Through Jellyfin's TMDb connection each season is one request (P1.FU13), four at a time, or
+    /// <paramref name="requestsAtOnce"/> (the background preload asks one at a time).
     /// </remarks>
-    public async Task<IReadOnlyList<Episode>> GetEpisodesAsync(TmdbMetadata series, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<Episode>> GetEpisodesAsync(TmdbMetadata series, CancellationToken cancellationToken, int requestsAtOnce = 4)
     {
         if (series.MediaType != "series") return [];
         var episodes = new ConcurrentBag<Episode>();
         var omitted = new ConcurrentBag<int>();
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken };
+        var parallel = new ParallelOptions { MaxDegreeOfParallelism = requestsAtOnce, CancellationToken = cancellationToken };
         var (credential, viaJellyfin) = await SourceAsync(cancellationToken);
         if (viaJellyfin is not null)
         {
