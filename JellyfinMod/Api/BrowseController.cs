@@ -100,8 +100,11 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         // its placeholders make, is the title's one row and carries the entry; no separate file-less row is drawn for it.
         var placeholderEntries = PlaceholderEntries(native, boundEntries, entries, nativeIds);
         var attached = placeholderEntries.Values.Select(entry => entry.Id).ToHashSet();
+        // A row's user data decides only a status filter and the DatePlayed and PlayCount sorts; the rows returned get theirs from
+        // their DTO. Without those, it is not read for every title of the library before paging.
+        var needsUserData = rowStatus.Length > 0 || request.SortBy.Any(field => field is "DatePlayed" or "PlayCount");
         var candidates = native.Select(item => new Candidate(item, boundEntries.GetValueOrDefault(item.Id) ?? placeholderEntries.GetValueOrDefault(item.Id), null,
-                item.SortName, userData.GetUserData(user, item),
+                item.SortName, needsUserData ? userData.GetUserData(user, item) : null,
                 request.MediaType == "series" && request.SortBy.Contains("SeriesDatePlayed") ? access.GetSeriesDatePlayed(user, item, userData) : null))
             .Concat(entries.Where(entry => (!entry.JellyfinItemId.HasValue || !nativeIds.Contains(entry.JellyfinItemId.Value)) && !attached.Contains(entry.Id))
                 .Select(entry => new Candidate(null, entry, entry.MetadataJson is null ? null : JsonSerializer.Deserialize<TmdbMetadata>(entry.MetadataJson), sortNames.GetKey(entry.Title), null, null)));
