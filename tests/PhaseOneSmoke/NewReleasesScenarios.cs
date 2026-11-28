@@ -51,8 +51,19 @@ internal static class NewReleasesScenarios
         var tv = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         // A second TV library, holding another copy of a show the viewer watches in the first (review P2, 2026-11-28).
         var tvB = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
+        // A third, private TV library no fixture user can read, holding a third copy (review P2: seriesIds must not name it).
+        var tvC = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         var root = new Root(blocked.Id, [tv, tvB]);
         var items = new Dictionary<Guid, BaseItem>();
+        // Which library each series is in; a user's blocked tags hide a series or an episode from that user's queries, as in Jellyfin.
+        var seriesLibrary = new Dictionary<Guid, Guid>();
+        bool Shown(BaseItem item, InternalItemsQuery query) =>
+            query.User is not { } user || !item.Tags.Intersect(user.GetPreference(PreferenceKind.BlockedTags)).Any();
+        foreach (var shelf in new[] { tv, tvB, tvC })
+            shelf.Query = query => items.Values.OfType<Series>()
+                .Where(series => seriesLibrary.GetValueOrDefault(series.Id) == shelf.Id && Shown(series, query)).Cast<BaseItem>().ToList();
+        NrSeries.Episodes = (series, query) => items.Values.OfType<JellyfinEpisode>()
+            .Where(episode => episode.SeriesId == series.Id && Shown(episode, query)).Cast<BaseItem>().ToList();
         var played = new Dictionary<Guid, List<JellyfinEpisode>>();
         var library = Stub<ILibraryManager>.Create((method, args) => method.Name switch
         {
@@ -70,8 +81,12 @@ internal static class NewReleasesScenarios
             "GetItemList" => new List<BaseItem>(),
             "GetVirtualFolders" => new List<VirtualFolderInfo>
             {
-                new() { ItemId = tv.Id.ToString(), Name = "Shows" }, new() { ItemId = tvB.Id.ToString(), Name = "Shows B" }
+                new() { ItemId = tv.Id.ToString(), Name = "Shows" }, new() { ItemId = tvB.Id.ToString(), Name = "Shows B" },
+                new() { ItemId = tvC.Id.ToString(), Name = "Shows C" }
             },
+            "GetCollectionFolders" when args?[0] is BaseItem item => new[] { tv, tvB, tvC }
+                .Where(folder => seriesLibrary.GetValueOrDefault(item is JellyfinEpisode episode ? episode.SeriesId : item.Id) == folder.Id)
+                .Cast<Folder>().ToList(),
             "get_IsScanRunning" => false,
             _ => null
         });
@@ -154,7 +169,7 @@ internal static class NewReleasesScenarios
         http.BaseAddress = new Uri(address);
 
         await PreloadAsync(app.Services, dbPath, tv.Id, today, tmdbRequests);
-        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, today, viewer, other, blocked, tagged, items, played);
+        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, tvC.Id, today, viewer, other, blocked, tagged, items, played, seriesLibrary);
     }
 
     /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
@@ -234,13 +249,14 @@ internal static class NewReleasesScenarios
     }
 
     /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
-    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, Guid libraryB, DateTime today, User viewer, User other, User blocked, User tagged,
-        Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played)
+    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, Guid libraryB, Guid libraryC, DateTime today, User viewer, User other, User blocked, User tagged,
+        Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played, Dictionary<Guid, Guid> seriesLibrary)
     {
         var seriesIds = new List<Guid>();
-        Series MakeSeries(string name)
+        Series MakeSeries(string name, Guid? inLibrary = null)
         {
-            var series = new Series { Id = Guid.NewGuid(), Name = name };
+            var series = new NrSeries { Id = Guid.NewGuid(), Name = name };
+            seriesLibrary[series.Id] = inLibrary ?? libraryId;
             items[series.Id] = series;
             seriesIds.Add(series.Id);
             return series;
@@ -296,7 +312,13 @@ internal static class NewReleasesScenarios
             (restricted, 9207, 1, 3, 5, true)
         };
         // The weekly show's copy in the second library: no plays at all (in Continue Watching it would have only a resume point).
-        var weeklyB = MakeSeries("JellyfinMod NR Weekly");
+        var weeklyB = MakeSeries("JellyfinMod NR Weekly", libraryB);
+        var weeklyC = MakeSeries("JellyfinMod NR Weekly", libraryC);
+        // An entry whose selected series carries a tag the tagged user blocks, played on its other, untagged bound copy, with an
+        // episode still to air and no file (review P1: the entry's own visibility decides its coming episodes).
+        var selectedHidden = MakeSeries("JellyfinMod NR Selected Hidden");
+        selectedHidden.Tags = ["jfmod-nr-hidden"];
+        var boundOpen = MakeSeries("JellyfinMod NR Bound Open");
         await using (var database = new ModDbContext(dbPath))
         {
             foreach (var group in rows.GroupBy(row => row.Series))
@@ -337,6 +359,32 @@ internal static class NewReleasesScenarios
             {
                 MediaType = "series", TmdbId = 9202, Title = weeklyB.Name, TargetLibraryId = libraryB, JellyfinItemId = weeklyB.Id
             });
+            database.Entries.Add(new Entry
+            {
+                MediaType = "series", TmdbId = 9202, Title = weeklyC.Name, TargetLibraryId = libraryC, JellyfinItemId = weeklyC.Id
+            });
+            var split = new Entry
+            {
+                MediaType = "series", TmdbId = 9208, Title = boundOpen.Name, TargetLibraryId = libraryId, JellyfinItemId = selectedHidden.Id,
+                MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", 9208, boundOpen.Name, null, null, null, null, null, null, false,
+                    null, null, [], [], [new TmdbSeason(1, "Season 1", 2, Day(today.AddDays(-30)), null)], EpisodeRatings: new Dictionary<int, double>(),
+                    Cast: [], Status: "Returning Series"))
+            };
+            database.Entries.Add(split);
+            database.EntryBindings.Add(new EntryBinding
+            {
+                EntryId = split.Id, JellyfinItemId = boundOpen.Id, TargetLibraryId = libraryId, VersionGroupId = Guid.NewGuid()
+            });
+            var pilot = Native(boundOpen, 1, 1, false);
+            database.Episodes.Add(new ModEpisode
+            {
+                EntryId = split.Id, TmdbId = 920801, SeasonNumber = 1, EpisodeNumber = 1, Title = "Episode 1", AirDate = today.AddDays(-30),
+                State = FileState.OnDisk, JellyfinItemId = pilot.Id
+            });
+            database.Episodes.Add(new ModEpisode
+            {
+                EntryId = split.Id, TmdbId = 920802, SeasonNumber = 1, EpisodeNumber = 2, Title = "Split Coming", AirDate = today.AddDays(6)
+            });
             // A reclaimed row in the full third season with only a position and no TMDB episode: neither "out in full" nor the
             // count it shows takes it in (review P2, 2026-11-28).
             var fullEntry = database.Entries.Local.Single(entry => entry.TmdbId == 9201);
@@ -354,7 +402,7 @@ internal static class NewReleasesScenarios
         played[viewer.Id] = [Find(full, 1, 1), Find(full, 1, 3), Find(weekly, 1, 1), Find(weekly, 1, 2), Find(caughtUp, 1, 1), Find(caughtUp, 1, 2)];
         played[blocked.Id] = [Find(weekly, 1, 2)];
         played[viewer.Id].Add(Find(renumbered, 1, 1));
-        played[tagged.Id] = [Find(restricted, 1, 1)];
+        played[tagged.Id] = [Find(restricted, 1, 1), Find(boundOpen, 1, 1)];
 
         using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
         using (var refused = await anonymous.GetAsync("/JellyfinMod/Home/NewReleases"))
@@ -427,12 +475,14 @@ internal static class NewReleasesScenarios
         Find(restricted, 1, 3).Tags = ["jfmod-nr-hidden"];
         var open = await Read(tagged, "?limit=0&upcoming=true");
         Assert(open.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == restricted.Id) &&
-            open.GetProperty("upcoming").EnumerateArray().Any(item => item.GetProperty("episodeNumber").GetInt32() == 3),
+            open.GetProperty("upcoming").EnumerateArray().Any(item => item.GetProperty("episodeNumber").GetInt32() == 3) &&
+            open.ToString().Contains("Split Coming", StringComparison.Ordinal),
             $"With nothing blocked, the restricted show's second episode is a card and its third is coming: {open}");
         tagged.SetPreference(PreferenceKind.BlockedTags, ["jfmod-nr-hidden"]);
         var hidden = await Read(tagged, "?limit=0&upcoming=true");
         Assert(hidden.GetProperty("total").GetInt32() == 0 && hidden.GetProperty("upcoming").GetArrayLength() == 0 &&
-            !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal),
+            !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal) &&
+            !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal),
             $"A later episode, or one still to air already in the library, that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
 
         Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access");
@@ -457,5 +507,26 @@ internal static class NewReleasesScenarios
             user.Id == blockedUser ? [] : libraries;
     }
 
-    private sealed class Library : CollectionFolder;
+    private sealed class Library : CollectionFolder
+    {
+        public Func<InternalItemsQuery, IReadOnlyList<BaseItem>> Query { get; set; } = _ => [];
+
+        protected override MediaBrowser.Model.Querying.QueryResult<BaseItem> GetItemsInternal(InternalItemsQuery query)
+        {
+            var found = Query(query);
+            return new() { Items = found, TotalRecordCount = found.Count };
+        }
+    }
+
+    /// <summary>A series whose episode query answers from the fixture's items, as Jellyfin's would for the user.</summary>
+    private sealed class NrSeries : Series
+    {
+        public static Func<Series, InternalItemsQuery, IReadOnlyList<BaseItem>> Episodes { get; set; } = (_, _) => [];
+
+        protected override MediaBrowser.Model.Querying.QueryResult<BaseItem> GetItemsInternal(InternalItemsQuery query)
+        {
+            var found = Episodes(this, query);
+            return new() { Items = found, TotalRecordCount = found.Count };
+        }
+    }
 }
