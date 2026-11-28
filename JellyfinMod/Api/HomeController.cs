@@ -14,6 +14,7 @@ using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using JellyfinEpisode = MediaBrowser.Controller.Entities.TV.Episode;
 
 namespace JellyfinMod.Api;
@@ -24,7 +25,7 @@ namespace JellyfinMod.Api;
 /// </summary>
 [ApiController, Authorize, Route("JellyfinMod/Home")]
 public sealed class HomeController(ModDbContext database, DatabaseInitializer readiness, LibraryAccess access, ILibraryManager library,
-    IDtoService dto) : ControllerBase
+    IDtoService dto, ILogger<HomeController>? logger = null) : ControllerBase
 {
     private const string DateFormat = "yyyy-MM-dd";
 
@@ -42,6 +43,8 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         if (limit < 0) return BadRequest();
+        // How long each step takes (review P2, 2026-11-28): the debug log and a Server-Timing header, read on the production copy.
+        var timing = new Timing();
 
         // 1. Every episode the user has played, in one query: the furthest (season, episode) of each series, specials left out, the
         // last number of a multi-episode file included (LibraryAccess.LastPlayedEpisode's rule). Placeholders count: marking one
@@ -57,6 +60,7 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             if (!furthest.TryGetValue(played.SeriesId, out var known) || position.CompareTo(known) > 0) furthest[played.SeriesId] = position;
         }
 
+        timing.Mark("played");
         if (furthest.Count == 0) return new NewReleasesResult(0, []) { Upcoming = upcoming ? [] : null };
 
         // 2. Their series entries, found as the entries list finds one by item (P1.P11): the entry's selected copy, any bound copy
@@ -84,6 +88,7 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                 bySeries[series.Id] = entry;
         }
 
+        timing.Mark("entries");
         foreach (var seriesId in bySeries.Keys.ToArray())
             if (!access.CanUseLibrary(user, "series", bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
         var entryIds = bySeries.Values.Select(entry => entry.Id).Distinct().ToArray();
@@ -92,6 +97,7 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                     episode.State))
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
             .GroupBy(row => row.EntryId).ToDictionary(group => group.Key, group => group.ToList());
+        timing.Mark("episodes");
 
         // 3. The rules of §2, one card per show.
         var today = DateTime.UtcNow.Date;
@@ -146,6 +152,10 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                 Day(episode.AirDate!.Value), series.Name, NullIfEmpty(episode.Title), inSeason.Count, dto.GetBaseItemDto(episodeItem, options, user)));
         }
 
+        timing.Mark("cards");
+        Response.Headers["Server-Timing"] = timing.Header();
+        logger?.LogDebug("JellyfinMod New Releases for {User}: {Timing}", user.Id, timing.Header());
+
         // One card per show also across copies of it in two libraries: the newest.
         var ordered = cards.OrderByDescending(card => card.SortDate, StringComparer.Ordinal)
             .ThenBy(card => card.SeriesName, StringComparer.OrdinalIgnoreCase).ThenBy(card => card.SeriesId)
@@ -155,6 +165,23 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             Upcoming = upcoming ? soon.OrderBy(item => item.AirDate, StringComparer.Ordinal).ThenBy(item => item.SeriesName, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber).ToList() : null
         };
+    }
+
+    /// <summary>Milliseconds per step, as a Server-Timing header value.</summary>
+    private sealed class Timing
+    {
+        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly List<string> _steps = [];
+        private long _last;
+
+        public void Mark(string step)
+        {
+            var now = _clock.ElapsedMilliseconds;
+            _steps.Add(string.Create(CultureInfo.InvariantCulture, $"{step};dur={now - _last}"));
+            _last = now;
+        }
+
+        public string Header() => string.Join(", ", _steps.Append(string.Create(CultureInfo.InvariantCulture, $"total;dur={_clock.ElapsedMilliseconds}")));
     }
 
     private sealed record Row(Guid EntryId, int Season, int Episode, string Title, DateTime? AirDate, FileState State);
