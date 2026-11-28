@@ -21,7 +21,7 @@ namespace JellyfinMod.Services;
 /// user by <see cref="HomeRowsCache"/>. Read-only.
 /// </summary>
 public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv, IUserViewManager views, IDtoService dto,
-    IUserDataManager userData, LibraryAccess access)
+    IUserDataManager userData, LibraryAccess access, LeanItemQueries? lean = null)
 {
     /// <summary>How many of the user's most recently played episodes one read takes to date every Next Up show (as the web did).</summary>
     private const int RecentEpisodes = 100;
@@ -70,7 +70,14 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         // When the user last played each show, from their most recently played episodes; a show cut off from a batch full of dated
         // plays is read on its own.
         var showPlayed = new Dictionary<Guid, DateTime>();
-        if (next.Count > 0)
+        if (next.Count > 0 && lean is { Available: true })
+        {
+            // The same dates in one query: the latest play of the user's episodes under each Next Up show (what the batch and the
+            // reads per show found: the newest dated episode of the show).
+            showPlayed = lean.LastPlayedBySeries(user, next.OfType<MediaBrowser.Controller.Entities.TV.Episode>().Select(episode => episode.SeriesId)
+                .Where(id => id != Guid.Empty).Distinct().ToList());
+        }
+        else if (next.Count > 0)
         {
             var recent = library.GetItemList(new InternalItemsQuery(user)
             {
@@ -180,7 +187,10 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         }
 
         timing.Mark("latest");
-        var onDisk = found.Where(item => item.IsPlaceHolder != true && (item.Type is not (BaseItemKind.Series or BaseItemKind.Season) || HasFile(user, item.Id)))
+        var withFile = lean is { Available: true } ? WithFile(user, found, lean) : null;
+        var onDisk = found.Where(item => item.IsPlaceHolder != true && (item.Type is not (BaseItemKind.Series or BaseItemKind.Season) ||
+                (withFile?.Contains(item.Id) ?? HasFile(user, item.Id))))
+            .ToList()
             .OrderByDescending(item => item.DateCreated ?? DateTime.MinValue).ThenBy(item => item.Id.ToString("N"), StringComparer.Ordinal);
         timing.Mark("files");
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -210,6 +220,22 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         AncestorIds = [folderId], Recursive = true, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false, IsPlaceHolder = false,
         Limit = 1
     }).Count > 0;
+
+    /// <summary>
+    /// <see cref="HasFile"/> for every series and season card in one query: the series and seasons that hold an episode file the
+    /// user may see.
+    /// </summary>
+    private static HashSet<Guid> WithFile(User user, IReadOnlyList<BaseItemDto> items, LeanItemQueries queries)
+    {
+        var folders = items.Where(item => item.Type is BaseItemKind.Series or BaseItemKind.Season).Select(item => item.Id).Distinct().ToArray();
+        if (folders.Length == 0) return [];
+        var rows = queries.Query(user, new InternalItemsQuery(user)
+        {
+            AncestorIds = folders, Recursive = true, IncludeItemTypes = [BaseItemKind.Episode], IsVirtualItem = false, IsPlaceHolder = false,
+            GroupByPresentationUniqueKey = false
+        }, (episodes, _) => episodes.Select(episode => new { episode.SeriesId, episode.SeasonId }).Distinct());
+        return rows.SelectMany(row => new[] { row.SeriesId, row.SeasonId }).OfType<Guid>().Where(folders.Contains).ToHashSet();
+    }
 
     private static bool IsPlaceholder(BaseItem item) => item is Video { IsPlaceHolder: true } video && PlaceholderItems.IsOwn(video.Path);
 

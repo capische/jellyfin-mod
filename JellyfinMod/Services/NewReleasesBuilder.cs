@@ -28,7 +28,7 @@ public sealed record NewReleasesBuild(NewReleasesResult Result, string Timing);
 /// the answer <see cref="HomeRowsCache"/> keeps). Read-only.
 /// </summary>
 public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess access, ILibraryManager library, IDtoService dto,
-    TimeProvider time, ILogger<NewReleasesBuilder>? logger = null)
+    TimeProvider time, ILogger<NewReleasesBuilder>? logger = null, LeanItemQueries? lean = null)
 {
     private const string DateFormat = "yyyy-MM-dd";
 
@@ -46,19 +46,7 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
         // 1. Every episode the user has played, in one query: the furthest (season, episode) of each series, specials left out, the
         // last number of a multi-episode file included (LibraryAccess.LastPlayedEpisode's rule). Placeholders count: marking one
         // played moves the user past it.
-        var furthest = new Dictionary<Guid, (int Season, int Episode)>();
-        // A lean read: no images, user data or extra fields are loaded for these items, only their numbers and series.
-        foreach (var played in library.GetItemList(new InternalItemsQuery(user)
-                 {
-                     IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false,
-                     DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
-                 }).OfType<JellyfinEpisode>())
-        {
-            if (played.ParentIndexNumber is not > 0 || played.IndexNumber is not { } number || played.SeriesId == Guid.Empty) continue;
-            var position = (played.ParentIndexNumber.Value, Math.Max(number, played.IndexNumberEnd ?? 0));
-            if (!furthest.TryGetValue(played.SeriesId, out var known) || position.CompareTo(known) > 0) furthest[played.SeriesId] = position;
-        }
-
+        var furthest = lean is { Available: true } ? FurthestPlayed(user, lean) : FurthestPlayed(user);
         timing.Mark("played");
         if (furthest.Count == 0) return new NewReleasesBuild(new NewReleasesResult(0, []) { Upcoming = upcoming ? [] : null }, timing.Header());
 
@@ -253,6 +241,61 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             Upcoming = upcoming ? soon.DistinctBy(item => (ShowKey(bySeries[item.SeriesId]), item.SeasonNumber, item.EpisodeNumber)).OrderBy(item => item.AirDate, StringComparer.Ordinal).ThenBy(item => item.SeriesName, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber).ToList() : null
         }, timing.Header());
+    }
+
+    /// <summary>The furthest played episode of each series, read from built items (outside a Jellyfin host).</summary>
+    private Dictionary<Guid, (int Season, int Episode)> FurthestPlayed(User user)
+    {
+        var furthest = new Dictionary<Guid, (int Season, int Episode)>();
+        // A lean read: no images, user data or extra fields are loaded for these items, only their numbers and series.
+        foreach (var played in library.GetItemList(new InternalItemsQuery(user)
+                 {
+                     IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false,
+                     DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+                 }).OfType<JellyfinEpisode>())
+        {
+            if (played.ParentIndexNumber is not > 0 || played.IndexNumber is not { } number || played.SeriesId == Guid.Empty) continue;
+            var position = (played.ParentIndexNumber.Value, Math.Max(number, played.IndexNumberEnd ?? 0));
+            if (!furthest.TryGetValue(played.SeriesId, out var known) || position.CompareTo(known) > 0) furthest[played.SeriesId] = position;
+        }
+
+        return furthest;
+    }
+
+    /// <summary>
+    /// The same, from the played episodes' series and numbers only (one query, no item built; nr.t2 speed, 2026-11-28). An episode's
+    /// last number (a multi-episode file) is kept only in Jellyfin's stored JSON, so it is read for each series' furthest episode.
+    /// </summary>
+    private Dictionary<Guid, (int Season, int Episode)> FurthestPlayed(User user, LeanItemQueries queries)
+    {
+        var rows = queries.Query(user, new InternalItemsQuery(user)
+            {
+                IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false
+            }, (items, _) => items.Where(item => item.ParentIndexNumber > 0 && item.IndexNumber != null && item.SeriesId != null)
+                .Select(item => new { item.Id, item.SeriesId, item.ParentIndexNumber, item.IndexNumber }));
+        var top = rows.GroupBy(row => row.SeriesId!.Value)
+            .Select(group => group.OrderByDescending(row => (row.ParentIndexNumber!.Value, row.IndexNumber!.Value)).First()).ToList();
+        var data = queries.DataOf(top.Select(row => row.Id).ToList());
+        var furthest = new Dictionary<Guid, (int Season, int Episode)>();
+        foreach (var row in top)
+        {
+            var end = 0;
+            if (data.GetValueOrDefault(row.Id) is { } json && json.Contains("IndexNumberEnd", StringComparison.Ordinal))
+            {
+                try
+                {
+                    using var document = JsonDocument.Parse(json);
+                    if (document.RootElement.TryGetProperty("IndexNumberEnd", out var value) && value.TryGetInt32(out var parsed)) end = parsed;
+                }
+                catch (JsonException)
+                {
+                }
+            }
+
+            furthest[row.SeriesId!.Value] = (row.ParentIndexNumber!.Value, Math.Max(row.IndexNumber!.Value, end));
+        }
+
+        return furthest;
     }
 
     /// <summary>Milliseconds per step, as a Server-Timing header value.</summary>

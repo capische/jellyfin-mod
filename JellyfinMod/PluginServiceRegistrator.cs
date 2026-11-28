@@ -120,6 +120,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // (the user, 2026-11-28).
         services.AddTransient<NewReleasesBuilder>();
         services.AddTransient<HomeRowsBuilder>();
+        services.AddTransient<LeanItemQueries>();
         services.AddSingleton<HomeRowsCache>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         // A delete in Jellyfin brings the title's placeholders back at once (P1.FU29, P4.FU12), and a real item that arrives
