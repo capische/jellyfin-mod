@@ -268,6 +268,38 @@ try
         restored.TransmissionRpcUrl == "http://transmission.test/transmission/rpc" &&
         restored.TransmissionUsername == "seed-reader" && restored.TransmissionPassword == "private-test-password",
         "Configuration survives XML round trip with retention disabled");
+    // Review P2-2 (2026-11-28): a database at RatingLinks with "Allow grabs" off and automation on upgrades with automation off,
+    // once; a server with grabs on keeps its automation; and turning automation back on afterwards is not undone by a later start.
+    foreach (var (grabs, automation, expected) in new[] { (false, true, false), (true, true, true), (false, false, false) })
+    {
+        var settingsPath = Path.Combine(directory, $"grabswitch-{grabs}-{automation}.db");
+        await using (var database = new ModDbContext(settingsPath))
+        {
+            await database.GetService<IMigrator>().MigrateAsync("20261106131408_RatingLinks");
+            database.AcquisitionSettings.Add(new AcquisitionSettings { Enabled = grabs, AutomationEnabled = automation });
+            await database.SaveChangesAsync();
+        }
+
+        await using (var database = new ModDbContext(settingsPath))
+        {
+            await database.Database.MigrateAsync();
+            var row = await database.AcquisitionSettings.AsNoTracking().SingleAsync();
+            Assert(row.AutomationEnabled == expected,
+                $"Upgrade with grabs {(grabs ? "on" : "off")} and automation {(automation ? "on" : "off")} leaves automation {(expected ? "on" : "off")}");
+            if (!expected)
+            {
+                await database.AcquisitionSettings.ExecuteUpdateAsync(set => set.SetProperty(settings => settings.AutomationEnabled, true));
+            }
+        }
+
+        await using (var database = new ModDbContext(settingsPath))
+        {
+            await database.Database.MigrateAsync();
+            Assert((await database.AcquisitionSettings.AsNoTracking().SingleAsync()).AutomationEnabled,
+                "Automation switched on after the upgrade stays on at the next start: the step ran once");
+        }
+    }
+
     Console.WriteLine("PASS: migrations, restart persistence, health readiness/failure, configuration XML");
 }
 finally

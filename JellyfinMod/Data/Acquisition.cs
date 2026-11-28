@@ -312,7 +312,8 @@ public sealed class AcquisitionSettings
 
     /// <summary>
     /// Gets or sets the retired "Allow grabs" switch. Nothing reads or writes it since the switch was removed (user, 2026-11-25):
-    /// grabs are allowed whenever acquisition is ready. The column stays so no migration is needed and a stored false is ignored.
+    /// grabs are allowed whenever acquisition is ready. The column stays; a stored false was carried once into
+    /// <see cref="AutomationEnabled"/> by the AutomationFollowsGrabSwitch migration, so automatic grabs did not start on upgrade.
     /// </summary>
     public bool Enabled { get; set; }
 
