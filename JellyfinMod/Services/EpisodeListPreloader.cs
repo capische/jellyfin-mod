@@ -115,8 +115,9 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
                 logger.LogInformation("JellyfinMod stopped preloading episode lists: {Error}", error.Message);
                 return;
             }
-            catch (Exception error) when (error is TmdbException or HttpRequestException or InvalidOperationException or DbUpdateException or
-                OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            // One series that fails, for any reason, is skipped: an unlisted exception used to end the whole pass on every pass
+            // (review P3-5). Only stopping the pass and running out of memory end it.
+            catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 failed++;
                 logger.LogInformation("JellyfinMod could not preload the episode list of series {Entry}; the next pass tries again: {Error}", id,
