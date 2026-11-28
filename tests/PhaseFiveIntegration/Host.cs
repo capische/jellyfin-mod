@@ -507,6 +507,14 @@ internal sealed partial class NativeWorld
                 var found = Libraries.FirstOrDefault(library => library.Id == id) as BaseItem ?? _items.GetValueOrDefault(id);
                 return method.Name == "RetrieveItem" && found is not null && ItemRetrieved is { } retrieve ? retrieve(found) : found;
             case "GetItemList": return Query((InternalItemsQuery)arguments![0]!);
+            // An ids-only library listing (LibraryAccess.GetNativeItemIds) answers what that library's own listing answers.
+            case "GetItemIds":
+                var idsQuery = (InternalItemsQuery)arguments![0]!;
+                var shelf = Libraries.FirstOrDefault(value => idsQuery.AncestorIds.Contains(value.Id) || idsQuery.TopParentIds.Contains(value.Id));
+                return (shelf is null ? Query(idsQuery) : shelf.GetItemList(new InternalItemsQuery(idsQuery.User)
+                {
+                    IncludeItemTypes = idsQuery.IncludeItemTypes, Recursive = true, IsVirtualItem = false
+                })).Select(item => item.Id).ToList();
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
                 return LibraryOf((BaseItem)arguments![0]!) is { } owner ? new List<Folder> { owner } : new List<Folder>();

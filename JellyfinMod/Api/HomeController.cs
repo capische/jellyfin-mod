@@ -344,14 +344,15 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                 }.OfType<Guid>().Select(id => (Id: id, entry.TmdbId)))
                 .Concat(bound.Select(binding => (Id: binding.JellyfinItemId, TmdbId: tmdbOf[binding.EntryId])))
                 .ToLookup(item => item.Id, item => item.TmdbId);
-            var seen = candidates.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)
+            // Ids only: no item is built for a copy (New Releases speed, 2026-11-28).
+            var seen = candidates.Count == 0 ? [] : library.GetItemIds(new InternalItemsQuery(user)
             {
-                ItemIds = candidates.Select(group => group.Key).ToArray(), GroupByPresentationUniqueKey = false,
-                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
-            }).OfType<Series>();
-            foreach (var series in seen)
-                foreach (var tmdbId in candidates[series.Id])
-                    if (copies.TryGetValue("tmdb:" + tmdbId.ToString(CultureInfo.InvariantCulture), out var set)) set.Add(series.Id);
+                ItemIds = candidates.Select(group => group.Key).ToArray(), IncludeItemTypes = [BaseItemKind.Series],
+                GroupByPresentationUniqueKey = false
+            });
+            foreach (var seriesId in seen)
+                foreach (var tmdbId in candidates[seriesId])
+                    if (copies.TryGetValue("tmdb:" + tmdbId.ToString(CultureInfo.InvariantCulture), out var set)) set.Add(seriesId);
         }
 
         return copies.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<Guid>)pair.Value.ToList());

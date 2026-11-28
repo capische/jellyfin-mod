@@ -60,6 +60,13 @@ internal static class ApiSmoke
                         ? MediaBrowser.Model.Entities.CollectionTypeOptions.tvshows
                         : folder.CollectionType == Jellyfin.Data.Enums.CollectionType.movies ? MediaBrowser.Model.Entities.CollectionTypeOptions.movies : null })
                 .ToList(),
+            // An ids-only library listing (LibraryAccess.GetNativeItemIds) answers what that library's own listing answers.
+            "GetItemIds" when args?[0] is InternalItemsQuery idsQuery => new[] { libraryFolder, secondLibrary, raceLibrary, tvLibrary, secondTvLibrary }
+                .Where(folder => idsQuery.AncestorIds.Contains(folder.Id) || idsQuery.TopParentIds.Contains(folder.Id))
+                .SelectMany(folder => folder.GetItemList(new InternalItemsQuery(idsQuery.User)
+                {
+                    IncludeItemTypes = idsQuery.IncludeItemTypes, Recursive = true, IsVirtualItem = false
+                })).Select(native => native.Id).ToList(),
             "GetCollectionFolders" when args?[0] is BaseItem item => new[] { libraryFolder, secondLibrary, raceLibrary, tvLibrary, secondTvLibrary }
                 .Where(folder => folder.Items.Any(native => native.Id == item.Id)).Cast<Folder>().ToList(),
             _ => null

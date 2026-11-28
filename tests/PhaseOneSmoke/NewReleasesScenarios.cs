@@ -76,6 +76,13 @@ internal static class NewReleasesScenarios
             "GetItemList" when args?[0] is InternalItemsQuery { ItemIds.Length: > 0 } byIds =>
                 byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>()
                     .Where(item => byIds.User is not { } user || !item.Tags.Intersect(user.GetPreference(PreferenceKind.BlockedTags)).Any()).ToList(),
+            "GetItemIds" when args?[0] is InternalItemsQuery { ItemIds.Length: > 0 } byIds =>
+                byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>()
+                    .Where(item => (byIds.IncludeItemTypes.Length == 0 || item is Series) && Shown(item, byIds)).Select(item => item.Id).ToList(),
+            // An ids-only library listing (LibraryAccess.GetNativeItemIds) answers what that library's own listing answers.
+            "GetItemIds" when args?[0] is InternalItemsQuery idsQuery => new[] { tv, tvB, tvC }
+                .Where(folder => idsQuery.AncestorIds.Contains(folder.Id) || idsQuery.TopParentIds.Contains(folder.Id))
+                .SelectMany(folder => folder.Query(idsQuery)).Select(item => item.Id).ToList(),
             "GetItemList" when args?[0] is InternalItemsQuery { ParentId: var parent } && parent != Guid.Empty =>
                 items.Values.OfType<Season>().Where(season => season.SeriesId == parent).Cast<BaseItem>().ToList(),
             "GetItemList" => new List<BaseItem>(),

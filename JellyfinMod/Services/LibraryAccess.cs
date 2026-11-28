@@ -5,6 +5,7 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using JellyfinMod.Data;
+using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Globalization;
@@ -14,7 +15,8 @@ using Microsoft.EntityFrameworkCore;
 namespace JellyfinMod.Services;
 
 /// <summary>Enforces the signed-in user's native library and content visibility.</summary>
-public sealed class LibraryAccess(IUserManager users, ILibraryManager library, ILocalizationManager localization)
+public sealed class LibraryAccess(IUserManager users, ILibraryManager library, ILocalizationManager localization,
+    IServerConfigurationManager? configuration = null)
 {
     private readonly Dictionary<(Guid UserId, string MediaType), IReadOnlyList<CollectionFolder>> _libraries = new();
 
@@ -154,6 +156,36 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     }
 
     /// <summary>
+    /// The ids of <see cref="GetNativeItems"/>, without building an item for each (New Releases speed, 2026-11-28): the same
+    /// query, with what <c>Folder.QueryRecursive</c> and <c>LibraryManager.GetItemsResult</c> add to it before Jellyfin's
+    /// repository runs it (the box set grouping the server's settings ask for, then the library's top folders), passed to
+    /// <see cref="ILibraryManager.GetItemIds"/>, which adds the user's own restrictions as every user query does.
+    /// </summary>
+    public IReadOnlyList<Guid> GetNativeItemIds(User user, string mediaType, Guid? libraryId = null)
+    {
+        var kind = mediaType == "movie" ? BaseItemKind.Movie : BaseItemKind.Series;
+        return GetLibraries(user, mediaType).Where(folder => !libraryId.HasValue || folder.Id == libraryId)
+            .SelectMany(folder =>
+            {
+                var query = new InternalItemsQuery(user) { IncludeItemTypes = [kind], Recursive = true, IsVirtualItem = false };
+                // Folder.CollapseBoxSetItems for this query: none of its blocking filters is set, so the server's grouping decides.
+                var settings = configuration?.Configuration;
+                var movies = settings?.EnableGroupingMoviesIntoCollections == true;
+                var shows = settings?.EnableGroupingShowsIntoCollections == true;
+                if (kind == BaseItemKind.Movie && movies || kind == BaseItemKind.Series && shows)
+                {
+                    query.CollapseBoxSetItems = true;
+                    query.CollapseBoxSetItemTypes = movies && shows ? [] : [kind];
+                }
+
+                // LibraryManager.SetTopParentIdsOrAncestors for a library folder.
+                if (folder.PhysicalFolderIds.Length > 0) query.TopParentIds = folder.PhysicalFolderIds;
+                else query.AncestorIds = folder.GetIdsForAncestorQuery().ToArray();
+                return library.GetItemIds(query);
+            }).Distinct().ToArray();
+    }
+
+    /// <summary>
     /// The one item of <see cref="GetNativeItems"/> with this id, or null, without reading the whole library: the same query
     /// narrowed to the item's presentation key. A listing shows one item per presentation key, so when the key holds more than
     /// one item here (or the item has none) the whole listing decides, as it always did.
@@ -182,7 +214,7 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         {
             if (group.Key.MediaType is not ("movie" or "series")) continue;
             var nativeIds = group.Any(entry => entry.JellyfinItemId.HasValue)
-                ? GetNativeItems(user, group.Key.MediaType, group.Key.TargetLibraryId).Select(item => item.Id).ToHashSet()
+                ? GetNativeItemIds(user, group.Key.MediaType, group.Key.TargetLibraryId).ToHashSet()
                 : [];
             readable.UnionWith(group.Where(entry => CanRead(user, entry, nativeIds)).Select(entry => entry.Id));
         }
