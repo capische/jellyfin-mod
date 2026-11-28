@@ -84,6 +84,7 @@ try
     await VerifyHistoricalBindingSchemaAsync(folder, "20260911042407_PhaseTwoBindings");
     await VerifyHistoricalRetentionOperationsAsync(folder);
     await ApiSmoke.RunAsync(folder);
+    await NewReleasesScenarios.RunAsync(folder);
     Console.WriteLine("PASS: real SQLite migration/restart and authenticated HTTP integration workflows");
 }
 finally

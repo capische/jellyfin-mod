@@ -1,0 +1,396 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using JellyfinMod;
+using JellyfinMod.Api;
+using JellyfinMod.Data;
+using JellyfinMod.Services;
+using JellyfinMod.Services.Placeholders;
+using MediaBrowser.Common.Api;
+using MediaBrowser.Controller.Dto;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Globalization;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using JellyfinEpisode = MediaBrowser.Controller.Entities.TV.Episode;
+using ModEpisode = JellyfinMod.Data.Episode;
+
+/// <summary>
+/// New Releases (NEW-RELEASES.md, nr.t1 and nr.t2) over a real Kestrel host: production MVC, authentication, serialization and
+/// SQLite migrations, the plugin's real preloader, refresher and TMDB client against a TMDB boundary server on the same host. The
+/// native library (items, played state, access) is the fixture boundary; no running Jellyfin is contacted.
+/// </summary>
+internal static class NewReleasesScenarios
+{
+    public static async Task RunAsync(string folder)
+    {
+        var viewer = new User("viewer", "auth", "reset") { Id = Guid.NewGuid() };
+        var other = new User("other", "auth", "reset") { Id = Guid.NewGuid() };
+        var blocked = new User("blocked", "auth", "reset") { Id = Guid.NewGuid() };
+        var tv = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
+        var root = new Root(blocked.Id, [tv]);
+        var items = new Dictionary<Guid, BaseItem>();
+        var played = new Dictionary<Guid, List<JellyfinEpisode>>();
+        var library = Stub<ILibraryManager>.Create((method, args) => method.Name switch
+        {
+            "GetUserRootFolder" => root,
+            "GetItemById" when args?[0] is Guid id => items.GetValueOrDefault(id),
+            "GetNewItemId" => ItemId((string)args![0]!, (Type)args[1]!),
+            "GetItemList" when args?[0] is InternalItemsQuery { IsPlayed: true } query =>
+                played.GetValueOrDefault(query.User!.Id)?.Cast<BaseItem>().ToList() ?? [],
+            "GetItemList" when args?[0] is InternalItemsQuery { ParentId: var parent } && parent != Guid.Empty =>
+                items.Values.OfType<Season>().Where(season => season.SeriesId == parent).Cast<BaseItem>().ToList(),
+            "GetItemList" => new List<BaseItem>(),
+            "GetVirtualFolders" => new List<VirtualFolderInfo> { new() { ItemId = tv.Id.ToString(), Name = "Shows" } },
+            "get_IsScanRunning" => false,
+            _ => null
+        });
+        var users = Stub<IUserManager>.Create((method, args) => method.Name == "GetUserById"
+            ? new[] { viewer, other, blocked }.FirstOrDefault(user => user.Id == (Guid)args![0]!) : null);
+        var localization = Stub<ILocalizationManager>.Create((_, _) => null);
+        var tmdbRequests = new ConcurrentQueue<string>();
+        var dbPath = Path.Combine(folder, "new-releases.db");
+        var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions { ContentRootPath = folder, ApplicationName = typeof(HomeController).Assembly.FullName });
+        builder.WebHost.UseKestrel().UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders().AddConsole().SetMinimumLevel(LogLevel.Warning);
+        builder.Services.AddControllers().AddApplicationPart(typeof(HomeController).Assembly).AddJsonOptions(options =>
+        {
+            var defaults = Jellyfin.Extensions.Json.JsonDefaults.PascalCaseOptions;
+            options.JsonSerializerOptions.PropertyNamingPolicy = defaults.PropertyNamingPolicy;
+            options.JsonSerializerOptions.DefaultIgnoreCondition = defaults.DefaultIgnoreCondition;
+            foreach (var converter in defaults.Converters) options.JsonSerializerOptions.Converters.Add(converter);
+        });
+        builder.Services.AddAuthentication("Smoke").AddScheme<AuthenticationSchemeOptions, SmokeAuthentication>("Smoke", null);
+        builder.Services.AddAuthorization(options => options.AddPolicy(Policies.RequiresElevation, policy => policy.RequireRole("admin")));
+        builder.Services.AddScoped(_ => new ModDbContext(dbPath));
+        builder.Services.AddSingleton<DatabaseInitializer>();
+        builder.Services.AddSingleton<ReconciliationLibraryLock>();
+        builder.Services.AddSingleton(new LibraryWriteBudget(TimeSpan.FromMilliseconds(500)));
+        builder.Services.AddSingleton<RetentionExecutionGate>();
+        builder.Services.AddSingleton(library);
+        builder.Services.AddSingleton(users);
+        builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
+        builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
+            ? new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));
+        var http = new BoundaryHttpFactory();
+        var configuration = new PluginConfiguration { TmdbReadAccessToken = "private-test-token" };
+        builder.Services.AddTransient(_ => new TmdbClient(http, () => configuration, NullLogger<TmdbClient>.Instance));
+        builder.Services.AddTransient(provider => new SeriesMetadataRefresher(provider.GetRequiredService<ModDbContext>(),
+            provider.GetRequiredService<TmdbClient>(), provider.GetRequiredService<ReconciliationLibraryLock>(),
+            provider.GetRequiredService<RetentionExecutionGate>(), null, provider.GetRequiredService<LibraryWriteBudget>(),
+            provider.GetRequiredService<LibraryAccess>()));
+        builder.Services.AddSingleton(provider => new EpisodeListPreloader(provider.GetRequiredService<IServiceScopeFactory>(), library,
+            NullLogger<EpisodeListPreloader>.Instance));
+        await using var app = builder.Build();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapControllers();
+        var today = DateTime.UtcNow.Date;
+        // TMDB's boundary: a series' details with every season appended, whatever it was asked for.
+        var remote = new Dictionary<int, (string Status, int[][] Seasons)>
+        {
+            [9101] = ("Returning Series", [[-60, -53], [-20, -13]]),
+            [9103] = ("Ended", [[-90]])
+        };
+        app.MapGet("/3/tv/{id:int}", (int id) =>
+        {
+            tmdbRequests.Enqueue("tv/" + id);
+            if (!remote.TryGetValue(id, out var series)) return Results.NotFound();
+            var body = new JsonObject
+            {
+                ["id"] = id, ["name"] = "JellyfinMod NR " + id, ["first_air_date"] = Day(today.AddDays(series.Seasons[0][0])),
+                ["status"] = series.Status, ["credits"] = new JsonObject { ["cast"] = new JsonArray() },
+                ["seasons"] = new JsonArray(series.Seasons.Select((offsets, index) => (JsonNode)new JsonObject
+                {
+                    ["season_number"] = index + 1, ["name"] = $"Season {index + 1}", ["episode_count"] = offsets.Length,
+                    ["air_date"] = Day(today.AddDays(offsets[0]))
+                }).ToArray())
+            };
+            for (var season = 1; season <= series.Seasons.Length; season++)
+                body["season/" + season] = new JsonObject
+                {
+                    ["season_number"] = season,
+                    ["episodes"] = new JsonArray(series.Seasons[season - 1].Select((offset, index) => (JsonNode)new JsonObject
+                    {
+                        ["id"] = id * 100 + season * 10 + index + 1, ["season_number"] = season, ["episode_number"] = index + 1,
+                        ["name"] = $"Episode {index + 1}", ["air_date"] = Day(today.AddDays(offset))
+                    }).ToArray())
+                };
+            return Results.Text(body.ToJsonString(), "application/json");
+        });
+        await app.Services.GetRequiredService<DatabaseInitializer>().StartAsync(default);
+        await app.StartAsync();
+        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        http.BaseAddress = new Uri(address);
+
+        await PreloadAsync(app.Services, dbPath, tv.Id, today, tmdbRequests);
+        await EndpointAsync(address, dbPath, tv.Id, today, viewer, other, blocked, items, played);
+    }
+
+    /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
+    private static async Task PreloadAsync(IServiceProvider services, string dbPath, Guid libraryId, DateTime today, ConcurrentQueue<string> requests)
+    {
+        Guid returning = Guid.NewGuid(), ended = Guid.NewGuid(), unknown = Guid.NewGuid();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            foreach (var (id, tmdb, status) in new[] { (returning, 9101, "Returning Series"), (ended, 9102, "Ended"), (unknown, 9103, (string?)null) })
+            {
+                database.Entries.Add(new Entry
+                {
+                    Id = id, MediaType = "series", TmdbId = tmdb, Title = "JellyfinMod NR " + tmdb, TargetLibraryId = libraryId, Monitored = false,
+                    MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", tmdb, "JellyfinMod NR " + tmdb, null, null, null, null, null,
+                        null, false, null, null, [], [], [new TmdbSeason(1, "Season 1", 2, Day(today.AddDays(-60)), null)],
+                        EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: status))
+                });
+                // Every episode it knows has aired, so it is not "airing" and was never refreshed again before nr.t1.
+                for (var number = 1; number <= 2; number++)
+                    database.Episodes.Add(new ModEpisode
+                    {
+                        EntryId = id, TmdbId = tmdb * 100 + 10 + number, SeasonNumber = 1, EpisodeNumber = number, Title = $"Episode {number}",
+                        AirDate = today.AddDays(number == 1 ? -60 : -53), Monitored = false
+                    });
+            }
+            await database.SaveChangesAsync();
+        }
+
+        var preloader = services.GetRequiredService<EpisodeListPreloader>();
+        await preloader.StartAsync(default);
+        try
+        {
+            preloader.Kick();
+            var deadline = DateTime.UtcNow.AddSeconds(60);
+            while (true)
+            {
+                await using var database = new ModDbContext(dbPath);
+                var marked = await database.AutomationTargets.AsNoTracking().Where(row => row.MetadataRefreshedAt != null)
+                    .Select(row => row.TargetId).ToListAsync();
+                if (marked.Contains(returning) && marked.Contains(unknown)) break;
+                if (DateTime.UtcNow > deadline) throw new InvalidOperationException("The preload pass did not refresh the continuing series within 60 s");
+                await Task.Delay(250);
+            }
+
+            await using (var database = new ModDbContext(dbPath))
+            {
+                var seasonTwo = await database.Episodes.AsNoTracking().CountAsync(episode => episode.EntryId == returning && episode.SeasonNumber == 2);
+                Assert(seasonTwo == 2, $"A returning series whose known episodes have all aired gets its new season from one preload pass: {seasonTwo} of 2");
+                var unknownEntry = await database.Entries.AsNoTracking().SingleAsync(entry => entry.Id == unknown);
+                Assert(JsonSerializer.Deserialize<TmdbMetadata>(unknownEntry.MetadataJson!)!.Status == "Ended",
+                    "A series stored before its status was kept is refreshed once, which stores its status");
+                Assert(!await database.AutomationTargets.AnyAsync(row => row.TargetId == ended) && !requests.Contains("tv/9102"),
+                    "A series TMDB marked ended is not refreshed by the pass");
+                var row = await database.AutomationTargets.AsNoTracking().SingleAsync(value => value.TargetId == returning);
+                Assert(row.EntryId == returning && row.NextSearchAt == DateTime.MaxValue,
+                    "The daily mark is a series bookkeeping row that is never due for a search");
+            }
+
+            var before = requests.Count;
+            preloader.Kick();
+            await Task.Delay(TimeSpan.FromSeconds(4));
+            Assert(requests.Count == before, $"A second pass within a day asks TMDB for nothing: {requests.Count - before} request(s)");
+        }
+        finally
+        {
+            await preloader.StopAsync(default);
+        }
+
+        Console.WriteLine("PASS: New Releases preload (nr.t1): a returning series gets its new season once a day, an ended one is left, an old one stores its status");
+    }
+
+    /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
+    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, DateTime today, User viewer, User other, User blocked,
+        Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played)
+    {
+        var seriesIds = new List<Guid>();
+        Series MakeSeries(string name)
+        {
+            var series = new Series { Id = Guid.NewGuid(), Name = name };
+            items[series.Id] = series;
+            seriesIds.Add(series.Id);
+            return series;
+        }
+
+        JellyfinEpisode Native(Series series, int season, int number, bool placeholder)
+        {
+            var episode = new JellyfinEpisode
+            {
+                Id = placeholder ? ItemId(PlaceholderItems.EpisodePath(series.Id, season, number), typeof(JellyfinEpisode)) : Guid.NewGuid(),
+                Name = $"Episode {number}", SeriesId = series.Id, SeriesName = series.Name, ParentIndexNumber = season, IndexNumber = number,
+                IsPlaceHolder = placeholder, Path = placeholder ? PlaceholderItems.EpisodePath(series.Id, season, number) : $"/media/{series.Name}/S{season}E{number}.mkv"
+            };
+            items[episode.Id] = episode;
+            return episode;
+        }
+
+        void PlaceholderSeason(Series series, int number)
+        {
+            var season = new Season
+            {
+                Id = ItemId(PlaceholderItems.SeasonPath(series.Id, number), typeof(Season)), IndexNumber = number, Name = $"Season {number}",
+                SeriesId = series.Id, Path = PlaceholderItems.SeasonPath(series.Id, number)
+            };
+            items[season.Id] = season;
+        }
+
+        var full = MakeSeries("JellyfinMod NR Full");
+        var weekly = MakeSeries("JellyfinMod NR Weekly");
+        var unwatched = MakeSeries("JellyfinMod NR Unwatched");
+        var caughtUp = MakeSeries("JellyfinMod NR Caught Up");
+        // (series, tmdb, season, episode, air date offset, on disk). Full: season 1 on disk and watched, seasons 2 and 3 out in full,
+        // the third with no season date at TMDB. Weekly: season 2 airing, episode 3 today, 4 and 5 to come, a special yesterday.
+        // Unwatched: aired, nothing played. Caught up: every aired episode played (Trakt marks placeholders played).
+        var rows = new List<(Series Series, int Tmdb, int Season, int Episode, int Offset, bool OnDisk)>
+        {
+            (full, 9201, 1, 1, -400, true), (full, 9201, 1, 2, -393, true), (full, 9201, 1, 3, -386, true),
+            (full, 9201, 2, 1, -60, false), (full, 9201, 2, 2, -53, false), (full, 9201, 2, 3, -46, false), (full, 9201, 2, 4, -39, false),
+            (full, 9201, 3, 1, -20, false), (full, 9201, 3, 2, -6, false),
+            (weekly, 9202, 1, 1, -100, true), (weekly, 9202, 1, 2, -93, true), (weekly, 9202, 0, 1, -1, false),
+            (weekly, 9202, 2, 1, -14, false), (weekly, 9202, 2, 2, -7, false), (weekly, 9202, 2, 3, 0, false),
+            (weekly, 9202, 2, 4, 7, false), (weekly, 9202, 2, 5, 14, false),
+            (unwatched, 9203, 1, 1, -30, false), (unwatched, 9203, 1, 2, -23, false),
+            (caughtUp, 9204, 1, 1, -30, false), (caughtUp, 9204, 1, 2, -23, false)
+        };
+        await using (var database = new ModDbContext(dbPath))
+        {
+            foreach (var group in rows.GroupBy(row => row.Series))
+            {
+                var tmdb = group.First().Tmdb;
+                var seasons = group.Where(row => row.Season > 0).GroupBy(row => row.Season).Select(season => new TmdbSeason(season.Key, $"Season {season.Key}",
+                    season.Count(), group.Key == full && season.Key == 3 ? null : Day(today.AddDays(season.Min(row => row.Offset))), null)).ToArray();
+                // The weekly series is found through its binding alone, as most library series are (no selected copy of their own).
+                var bindingOnly = group.Key == weekly;
+                var entry = new Entry
+                {
+                    MediaType = "series", TmdbId = tmdb, Title = group.Key.Name, TargetLibraryId = libraryId,
+                    JellyfinItemId = bindingOnly ? null : group.Key.Id,
+                    MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", tmdb, group.Key.Name, null, null, null, null, null, null, false,
+                        null, null, [], [], seasons, EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: "Ended"))
+                };
+                database.Entries.Add(entry);
+                if (bindingOnly)
+                    database.EntryBindings.Add(new EntryBinding
+                    {
+                        EntryId = entry.Id, JellyfinItemId = group.Key.Id, TargetLibraryId = libraryId, VersionGroupId = Guid.NewGuid()
+                    });
+                foreach (var row in group)
+                {
+                    var native = Native(row.Series, row.Season, row.Episode, !row.OnDisk);
+                    // A placeholder exists only for an aired episode, as the placeholder sync makes them.
+                    if (!row.OnDisk && row.Offset > 0) items.Remove(native.Id);
+                    database.Episodes.Add(new ModEpisode
+                    {
+                        EntryId = entry.Id, TmdbId = tmdb * 1000 + row.Season * 100 + row.Episode, SeasonNumber = row.Season, EpisodeNumber = row.Episode,
+                        Title = $"Episode {row.Episode}", AirDate = today.AddDays(row.Offset), State = row.OnDisk ? FileState.OnDisk : FileState.None,
+                        JellyfinItemId = row.OnDisk ? native.Id : null
+                    });
+                }
+            }
+            await database.SaveChangesAsync();
+        }
+        PlaceholderSeason(full, 2);
+        PlaceholderSeason(full, 3);
+        JellyfinEpisode Find(Series series, int season, int number) => items.Values.OfType<JellyfinEpisode>()
+            .Single(episode => episode.SeriesId == series.Id && episode.ParentIndexNumber == season && episode.IndexNumber == number);
+        played[viewer.Id] = [Find(full, 1, 1), Find(full, 1, 3), Find(weekly, 1, 1), Find(weekly, 1, 2), Find(caughtUp, 1, 1), Find(caughtUp, 1, 2)];
+        played[blocked.Id] = [Find(weekly, 1, 2)];
+
+        using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
+        using (var refused = await anonymous.GetAsync("/JellyfinMod/Home/NewReleases"))
+            Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous request gets 401");
+
+        async Task<JsonElement> Read(User user, string query)
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(address) };
+            client.DefaultRequestHeaders.Add("X-Smoke-User", user.Id.ToString());
+            using var response = await client.GetAsync("/JellyfinMod/Home/NewReleases" + query);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert(response.StatusCode == HttpStatusCode.OK, $"New Releases answers {query}: {(int)response.StatusCode} {body}");
+            return JsonDocument.Parse(body).RootElement.Clone();
+        }
+
+        var answer = await Read(viewer, "");
+        var cards = answer.GetProperty("items").EnumerateArray().ToArray();
+        Assert(answer.GetProperty("total").GetInt32() == 2 && cards.Length == 2,
+            $"The viewer gets one card for each watched show with something new, and none for the unwatched or caught-up show: {answer}");
+        var first = cards[0];
+        Assert(first.GetProperty("seriesId").Id() == weekly.Id && first.GetProperty("kind").GetString() == "episode" &&
+            first.GetProperty("seasonNumber").GetInt32() == 2 && first.GetProperty("episodeNumber").GetInt32() == 3 &&
+            first.GetProperty("airDate").GetString() == Day(today) && first.GetProperty("itemId").Id() == Find(weekly, 2, 3).Id &&
+            first.GetProperty("item").GetProperty("Id").Id() == Find(weekly, 2, 3).Id,
+            $"A weekly series gives its latest aired episode not on disk, aired today, as an episode card drawn from its placeholder, newest first: {first}");
+        var second = cards[1];
+        var seasonThree = ItemId(PlaceholderItems.SeasonPath(full.Id, 3), typeof(Season));
+        Assert(second.GetProperty("seriesId").Id() == full.Id && second.GetProperty("kind").GetString() == "season" &&
+            second.GetProperty("seasonNumber").GetInt32() == 3 && !second.TryGetProperty("episodeNumber", out _) &&
+            second.GetProperty("itemId").Id() == seasonThree && second.GetProperty("episodeCount").GetInt32() == 2,
+            $"A played series with full new seasons gives one season card, for the newest season: {second}");
+        Assert(second.GetProperty("airDate").GetString() == Day(today.AddDays(-20)) && second.GetProperty("sortDate").GetString() == Day(today.AddDays(-6)),
+            $"With no season date at TMDB the card is dated by its first episode, and ordered by its last: {second}");
+        Assert(!answer.TryGetProperty("upcoming", out _), "Upcoming episodes are left out unless asked for");
+
+        var calendar = await Read(viewer, "?limit=0&upcoming=true");
+        var soon = calendar.GetProperty("upcoming").EnumerateArray().ToArray();
+        Assert(calendar.GetProperty("items").GetArrayLength() == 2 && soon.Length == 2 &&
+            soon.All(item => item.GetProperty("seriesId").Id() == weekly.Id && item.GetProperty("seasonNumber").GetInt32() == 2) &&
+            soon[0].GetProperty("episodeNumber").GetInt32() == 4 && soon[0].GetProperty("airDate").GetString() == Day(today.AddDays(7)) &&
+            soon[1].GetProperty("episodeNumber").GetInt32() == 5,
+            $"Upcoming episodes appear only with upcoming=true, oldest first, and never as cards: {calendar}");
+
+        var capped = await Read(viewer, "?limit=1");
+        Assert(capped.GetProperty("total").GetInt32() == 2 && capped.GetProperty("items").GetArrayLength() == 1,
+            "limit caps the cards and total still counts them all");
+
+        // Playing S3E1 starts the newest season: it becomes an episode card for its latest aired episode not on disk.
+        played[viewer.Id].Add(Find(full, 3, 1));
+        var started = (await Read(viewer, "")).GetProperty("items").EnumerateArray().Single(card => card.GetProperty("seriesId").Id() == full.Id);
+        Assert(started.GetProperty("kind").GetString() == "episode" && started.GetProperty("seasonNumber").GetInt32() == 3 &&
+            started.GetProperty("episodeNumber").GetInt32() == 2,
+            $"A season the user has started gives its latest aired episode not on disk, never a season card: {started}");
+        played[viewer.Id].Add(Find(full, 3, 2));
+        Assert((await Read(viewer, "")).GetProperty("items").EnumerateArray().All(card => card.GetProperty("seriesId").Id() != full.Id),
+            "Nothing at or before the furthest played episode ever shows");
+
+        Assert((await Read(other, "")).GetProperty("total").GetInt32() == 0, "Another user's answer reflects their own plays: none");
+        Assert((await Read(blocked, "")).GetProperty("total").GetInt32() == 0,
+            "A user without access to the library gets no card from it, even with a play in it");
+
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays and access");
+    }
+
+    private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);
+
+    private static string Day(DateTime date) => date.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Jellyfin's own id scheme for an item made from a path (<c>LibraryManager.GetNewItemId</c>): MD5 of the type and the key.</summary>
+    private static Guid ItemId(string key, Type type) =>
+        new(MD5.HashData(Encoding.Unicode.GetBytes(type.FullName + key.ToLowerInvariant())));
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private sealed class Root(Guid blockedUser, CollectionFolder[] libraries) : Folder
+    {
+        public override IReadOnlyList<BaseItem> GetChildren(User user, bool includeLinkedChildren, InternalItemsQuery? query = null) =>
+            user.Id == blockedUser ? [] : libraries;
+    }
+
+    private sealed class Library : CollectionFolder;
+}
