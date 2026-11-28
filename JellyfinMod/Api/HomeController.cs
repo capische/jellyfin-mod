@@ -9,6 +9,7 @@ using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
@@ -201,7 +202,8 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.Overview],
             ImageTypeLimit = 1, ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb]
         };
-        var cards = new List<NewReleaseCard>();
+        // Each card's item DTO is made only for the cards that are kept, after the de-duplication and the limit (review P2).
+        var cards = new List<(NewReleaseCard Card, Func<BaseItemDto> Item)>();
         foreach (var plan in plans)
         {
             var series = plan.Series;
@@ -214,39 +216,44 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                 var first = plan.InSeason.OrderBy(row => row.Episode).First(row => row.AirDate is not null).AirDate!.Value.Date;
                 var dated = DateTime.TryParseExact(plan.Listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None,
                     out var seasonDate) ? seasonDate : first;
-                var seasonDto = dto.GetBaseItemDto(seasonItem, options, user);
-                // A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the
-                // series' (NEW-RELEASES.md §4), as a season card on Home does.
-                if (seasonDto.SeriesPrimaryImageTag is null && (seasonDto.ImageTags is null || !seasonDto.ImageTags.ContainsKey(ImageType.Primary)) &&
-                    // No user: only the image tag is wanted, and a user would count the whole series' played episodes.
-                    dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] })
-                        .ImageTags?.TryGetValue(ImageType.Primary, out var poster) == true)
+                BaseItemDto SeasonDto()
                 {
-                    seasonDto.SeriesPrimaryImageTag = poster;
-                    seasonDto.SeriesId ??= series.Id;
+                    var seasonDto = dto.GetBaseItemDto(seasonItem, options, user);
+                    // A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the
+                    // series' (NEW-RELEASES.md §4), as a season card on Home does.
+                    if (seasonDto.SeriesPrimaryImageTag is null && (seasonDto.ImageTags is null || !seasonDto.ImageTags.ContainsKey(ImageType.Primary)) &&
+                        // No user: only the image tag is wanted, and a user would count the whole series' played episodes.
+                        dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] })
+                            .ImageTags?.TryGetValue(ImageType.Primary, out var poster) == true)
+                    {
+                        seasonDto.SeriesPrimaryImageTag = poster;
+                        seasonDto.SeriesId ??= series.Id;
+                    }
+
+                    return seasonDto;
                 }
 
-                cards.Add(new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
-                    plan.EpisodeCount, seasonDto) { SeriesIds = copies });
+                cards.Add((new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
+                    plan.EpisodeCount, null!) { SeriesIds = copies }, SeasonDto));
                 continue;
             }
 
             if (visible.GetValueOrDefault(plan.ItemId) is not { } episodeItem) continue;
             var row = plan.Episode;
-            cards.Add(new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
-                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, dto.GetBaseItemDto(episodeItem, options, user))
-                { SeriesIds = copies });
+            cards.Add((new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
+                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, null!) { SeriesIds = copies },
+                () => dto.GetBaseItemDto(episodeItem, options, user)));
         }
 
+        // One card per show also across copies of it in two libraries: the newest.
+        var ordered = cards.OrderByDescending(card => card.Card.SortDate, StringComparer.Ordinal)
+            .ThenBy(card => card.Card.SeriesName, StringComparer.OrdinalIgnoreCase).ThenBy(card => card.Card.SeriesId)
+            .DistinctBy(card => ShowKey(bySeries[card.Card.SeriesId])).ToList();
+        var kept = (limit == 0 ? ordered : ordered.Take(limit)).Select(card => card.Card with { Item = card.Item() }).ToList();
         timing.Mark("cards");
         Response.Headers["Server-Timing"] = timing.Header();
         logger?.LogDebug("JellyfinMod New Releases for {User}: {Timing}", user.Id, timing.Header());
-
-        // One card per show also across copies of it in two libraries: the newest.
-        var ordered = cards.OrderByDescending(card => card.SortDate, StringComparer.Ordinal)
-            .ThenBy(card => card.SeriesName, StringComparer.OrdinalIgnoreCase).ThenBy(card => card.SeriesId)
-            .DistinctBy(card => ShowKey(bySeries[card.SeriesId])).ToList();
-        return new NewReleasesResult(ordered.Count, limit == 0 ? ordered : ordered.Take(limit).ToList())
+        return new NewReleasesResult(ordered.Count, kept)
         {
             Upcoming = upcoming ? soon.DistinctBy(item => (ShowKey(bySeries[item.SeriesId]), item.SeasonNumber, item.EpisodeNumber)).OrderBy(item => item.AirDate, StringComparer.Ordinal).ThenBy(item => item.SeriesName, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber).ToList() : null
