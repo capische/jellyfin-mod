@@ -139,11 +139,14 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             EnableImages = true, ImageTypeLimit = 1, ImageTypes = ImageTypes
         };
         // Each library's Latest is its own read: they run side by side, and their cards are kept in the asked order.
-        var reads = libraryIds.Where(readable.Contains).Distinct().Select(libraryId => Task.Run(() => Latest(user, libraryId, options))).ToArray();
+        var known = new System.Collections.Concurrent.ConcurrentDictionary<Guid, bool>();
+        var reads = libraryIds.Where(readable.Contains).Distinct().Select(libraryId => Task.Run(() => Latest(user, libraryId, options, known)))
+            .ToArray();
         Task.WaitAll(reads);
         var found = reads.SelectMany(read => read.Result).ToList();
         timing.Mark("latest");
-        var withFile = lean is { Available: true } ? WithFile(user, found, lean) : null;
+        var withFile = lean is { Available: true } ? WithFile(user, found.Where(item => !known.ContainsKey(item.Id)).ToList(), lean) : null;
+        withFile?.UnionWith(known.Keys);
         var onDisk = found.Where(item => item.IsPlaceHolder != true && (item.Type is not (BaseItemKind.Series or BaseItemKind.Season) ||
                 (withFile?.Contains(item.Id) ?? HasFile(user, item.Id))))
             .ToList()
@@ -194,7 +197,9 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
     }
 
     /// <summary>One library's Latest as UserLibraryController.GetLatestMedia answers it, placeholders left out.</summary>
-    private List<BaseItemDto> Latest(User user, Guid libraryId, DtoOptions options)
+    /// <remarks>A group whose new items include an episode file the user may see holds a file: it goes into <paramref name="withFile"/>,
+    /// so the file check need not ask for it.</remarks>
+    private List<BaseItemDto> Latest(User user, Guid libraryId, DtoOptions options, System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> withFile)
     {
         var found = new List<BaseItemDto>();
         // UserLibraryController.GetLatestMedia: a group of more than one item is drawn as its parent, with the count.
@@ -213,6 +218,8 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             {
                 resolved[index] = parent;
                 counts[index] = children.Count;
+                if (children.Any(child => child is MediaBrowser.Controller.Entities.TV.Episode { IsPlaceHolder: false, IsVirtualItem: false }))
+                    withFile[parent.Id] = true;
             }
         }
 
