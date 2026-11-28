@@ -116,6 +116,10 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // After each catalog reconcile, every series' TMDB episode list is loaded in the background (2026-11-26).
         services.AddSingleton<EpisodeListPreloader>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<EpisodeListPreloader>());
+        // Home's New Releases, built per user and kept in memory until an event changes it (the user, 2026-11-28).
+        services.AddTransient<NewReleasesBuilder>();
+        services.AddSingleton<NewReleasesCache>();
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<NewReleasesCache>());
         // A delete in Jellyfin brings the title's placeholders back at once (P1.FU29, P4.FU12), and a real item that arrives
         // takes its placeholder's place (P1.FU30).
         services.AddSingleton<IHostedService, DeleteRepair>();

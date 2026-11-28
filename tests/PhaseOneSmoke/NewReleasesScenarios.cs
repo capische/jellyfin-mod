@@ -97,8 +97,19 @@ internal static class NewReleasesScenarios
             "get_IsScanRunning" => false,
             _ => null
         });
-        var users = Stub<IUserManager>.Create((method, args) => method.Name == "GetUserById"
-            ? new[] { viewer, other, blocked, tagged }.FirstOrDefault(user => user.Id == (Guid)args![0]!) : null);
+        // Jellyfin's own notices, as the cache hears them: a user's policy saved, a user's data saved.
+        var notices = new Notices();
+        var users = Stub<IUserManager>.Create((method, args) => method.Name switch
+        {
+            "GetUserById" => new[] { viewer, other, blocked, tagged }.FirstOrDefault(user => user.Id == (Guid)args![0]!),
+            "add_OnUserUpdated" => notices.UserUpdated += (EventHandler<Jellyfin.Data.Events.GenericEventArgs<User>>)args![0]!,
+            _ => null
+        });
+        var userData = Stub<IUserDataManager>.Create((method, args) => method.Name switch
+        {
+            "add_UserDataSaved" => notices.UserDataSaved += (EventHandler<UserDataSaveEventArgs>)args![0]!,
+            _ => null
+        });
         var localization = Stub<ILocalizationManager>.Create((_, _) => null);
         var tmdbRequests = new ConcurrentQueue<string>();
         var dbPath = Path.Combine(folder, "new-releases.db");
@@ -121,6 +132,11 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton<RetentionExecutionGate>();
         builder.Services.AddSingleton(library);
         builder.Services.AddSingleton(users);
+        builder.Services.AddSingleton(userData);
+        builder.Services.AddSingleton<TimeProvider>(notices.Time);
+        builder.Services.AddTransient<NewReleasesBuilder>();
+        builder.Services.AddSingleton<NewReleasesCache>();
+        builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<NewReleasesCache>());
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
         builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
             ? new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));
@@ -176,7 +192,7 @@ internal static class NewReleasesScenarios
         http.BaseAddress = new Uri(address);
 
         await PreloadAsync(app.Services, dbPath, tv.Id, today, tmdbRequests);
-        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, tvC.Id, today, viewer, other, blocked, tagged, items, played, seriesLibrary);
+        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, tvC.Id, today, viewer, other, blocked, tagged, items, played, seriesLibrary, notices);
     }
 
     /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
@@ -257,7 +273,7 @@ internal static class NewReleasesScenarios
 
     /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
     private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, Guid libraryB, Guid libraryC, DateTime today, User viewer, User other, User blocked, User tagged,
-        Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played, Dictionary<Guid, Guid> seriesLibrary)
+        Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played, Dictionary<Guid, Guid> seriesLibrary, Notices notices)
     {
         var seriesIds = new List<Guid>();
         Series MakeSeries(string name, Guid? inLibrary = null)
@@ -421,6 +437,7 @@ internal static class NewReleasesScenarios
             client.DefaultRequestHeaders.Add("X-Smoke-User", user.Id.ToString());
             using var response = await client.GetAsync("/JellyfinMod/Home/NewReleases" + query);
             var body = await response.Content.ReadAsStringAsync();
+            notices.LastTiming = string.Join(", ", response.Headers.GetValues("Server-Timing"));
             Assert(response.StatusCode == HttpStatusCode.OK, $"New Releases answers {query}: {(int)response.StatusCode} {body}");
             return JsonDocument.Parse(body).RootElement.Clone();
         }
@@ -463,12 +480,18 @@ internal static class NewReleasesScenarios
             "limit caps the cards and total still counts them all");
 
         // Playing S3E1 starts the newest season: it becomes an episode card for its latest aired episode not on disk.
+        // The answer is kept: the same request is now a hit. A play drops it at once (the cache hears UserDataSaved), so the next
+        // request is built again and the card follows the play (the user, 2026-11-28: cache per user).
+        await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"A second read is a hit: {notices.LastTiming}");
         played[viewer.Id].Add(Find(full, 3, 1));
+        notices.Played(viewer);
         var started = (await Read(viewer, "")).GetProperty("items").EnumerateArray().Single(card => card.GetProperty("seriesId").Id() == full.Id);
         Assert(started.GetProperty("kind").GetString() == "episode" && started.GetProperty("seasonNumber").GetInt32() == 3 &&
             started.GetProperty("episodeNumber").GetInt32() == 2,
             $"A season the user has started gives its latest aired episode not on disk, never a season card: {started}");
         played[viewer.Id].Add(Find(full, 3, 2));
+        notices.Played(viewer);
         Assert((await Read(viewer, "")).GetProperty("items").EnumerateArray().All(card => card.GetProperty("seriesId").Id() != full.Id),
             "Nothing at or before the furthest played episode ever shows");
 
@@ -485,14 +508,29 @@ internal static class NewReleasesScenarios
             open.GetProperty("upcoming").EnumerateArray().Any(item => item.GetProperty("episodeNumber").GetInt32() == 3) &&
             open.ToString().Contains("Split Coming", StringComparison.Ordinal),
             $"With nothing blocked, the restricted show's second episode is a card and its third is coming: {open}");
+        await Read(tagged, "?limit=0&upcoming=true");
+        Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The tagged user's answer is kept: {notices.LastTiming}");
+        // Blocking the tag is a policy save: the kept answer is dropped before the save returns, never served once more.
         tagged.SetPreference(PreferenceKind.BlockedTags, ["jfmod-nr-hidden"]);
+        notices.PolicySaved(tagged);
         var hidden = await Read(tagged, "?limit=0&upcoming=true");
         Assert(hidden.GetProperty("total").GetInt32() == 0 && hidden.GetProperty("upcoming").GetArrayLength() == 0 &&
             !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal) &&
             !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal),
             $"A later episode, or one still to air already in the library, that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
 
-        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access");
+        // A kept answer ends at midnight: a week on, the weekly show's fourth episode has aired and is its card. Its placeholder item
+        // is there already (the sync makes one as an episode airs), so only the day decides.
+        Native(weekly, 2, 4, true);
+        await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The viewer's answer is kept: {notices.LastTiming}");
+        notices.Time.Shift = TimeSpan.FromDays(7);
+        var later = (await Read(viewer, "")).GetProperty("items").EnumerateArray().Single(card => card.GetProperty("seriesId").Id() == weekly.Id);
+        Assert(notices.LastTiming.Contains("cache;desc=miss", StringComparison.Ordinal) && later.GetProperty("episodeNumber").GetInt32() == 4,
+            $"An episode that has aired since the answer was kept is its show's card once its day comes: {later} ({notices.LastTiming})");
+        notices.Time.Shift = TimeSpan.Zero;
+
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a blocked tag, an episode's air day)");
     }
 
     private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);
@@ -512,6 +550,30 @@ internal static class NewReleasesScenarios
     {
         public override IReadOnlyList<BaseItem> GetChildren(User user, bool includeLinkedChildren, InternalItemsQuery? query = null) =>
             user.Id == blockedUser ? [] : libraries;
+    }
+
+    /// <summary>Raises the notices Jellyfin would, and moves the clock.</summary>
+    private sealed class Notices
+    {
+        public EventHandler<Jellyfin.Data.Events.GenericEventArgs<User>>? UserUpdated;
+        public EventHandler<UserDataSaveEventArgs>? UserDataSaved;
+        public ShiftedTime Time { get; } = new();
+        public string LastTiming { get; set; } = "";
+
+        public void PolicySaved(User user) => UserUpdated?.Invoke(this, new Jellyfin.Data.Events.GenericEventArgs<User>(user));
+
+        public void Played(User user) => UserDataSaved?.Invoke(this, new UserDataSaveEventArgs
+        {
+            UserId = user.Id, SaveReason = UserDataSaveReason.TogglePlayed
+        });
+    }
+
+    /// <summary>The system clock, moved on by <see cref="Shift"/>.</summary>
+    private sealed class ShiftedTime : TimeProvider
+    {
+        public TimeSpan Shift { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Shift;
     }
 
     private sealed class Library : CollectionFolder

@@ -126,6 +126,16 @@ public class ModDbContext : DbContext
     /// </summary>
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
+        // A save that changes what New Releases reads (entries, episodes, their bindings) tells its cache, once saved.
+        var catalog = ChangeTracker.Entries().Any(entry => entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted &&
+            entry.Entity is JellyfinMod.Data.Entry or Episode or EntryBinding or EpisodeBinding);
+        var saved = await SaveWithRetryAsync(acceptAllChangesOnSuccess, cancellationToken).ConfigureAwait(false);
+        if (catalog) JellyfinMod.Services.CatalogSignals.Raise();
+        return saved;
+    }
+
+    private async Task<int> SaveWithRetryAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken)
+    {
         // Inside the caller's transaction (a Prowlarr sync's, begun IMMEDIATE) the write lock is already held, so the colours are
         // read and given under it.
         if (Database.CurrentTransaction is not null)
