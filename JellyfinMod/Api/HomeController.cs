@@ -101,31 +101,34 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         }
 
         timing.Mark("entries");
-        // Access once per library (review P2, 2026-11-28), and no library whose placeholders are turned off: its cards would be stale
-        // items an administrator has not removed yet, and its upcoming episodes have no items at all (NEW-RELEASES.md §3, API.md).
-        var disabled = PlaceholderSettings.DisabledLibraries();
+        // Access once per library (review P2, 2026-11-28).
         var usable = new Dictionary<Guid, bool>();
-        bool Usable(Guid? libraryId)
+        bool Readable(Guid? libraryId)
         {
-            if (libraryId is not { } id || disabled.Contains(id)) return false;
+            if (libraryId is not { } id) return false;
             if (!usable.TryGetValue(id, out var allowed)) usable[id] = allowed = access.CanUseLibrary(user, "series", id);
             return allowed;
         }
 
         foreach (var seriesId in bySeries.Keys.ToArray())
-            if (!Usable(bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
-        timing.Mark("access");
-        var entryIds = bySeries.Values.Select(entry => entry.Id).Distinct().ToArray();
-        // The furthest play is the show's, across its series items (a show in two libraries, played in both): an episode watched in
-        // one copy is never new in the other (review P3, 2026-11-28).
+            if (!Readable(bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
+        // The furthest play is the show's, across every readable copy, a library with placeholders off included (a show in two
+        // libraries, played in both): an episode watched in one copy is never new in the other (review P2, 2026-11-28).
         var showFurthest = bySeries.GroupBy(pair => ShowKey(pair.Value))
             .ToDictionary(group => group.Key, group => group.Max(pair => furthest[pair.Key]));
-        // Every series item of a show the user may use, so the browser matches either copy against Continue Watching (review P2).
-        var showSeries = bySeries.GroupBy(pair => ShowKey(pair.Value))
-            .ToDictionary(group => group.Key, group => (IReadOnlyList<Guid>)group.Select(pair => pair.Key).Distinct().ToList());
+        // Every series item of those shows the user may see, played or not, so the browser matches any copy against Continue
+        // Watching (review P2: a copy with only a resume point is a copy too).
+        var showSeries = await CopiesAsync(user, bySeries, cancellationToken).ConfigureAwait(false);
+        // Only then the placeholder setting: a library with placeholders off supplies no card and no upcoming episode, since its
+        // cards would be stale items an administrator has not removed yet (NEW-RELEASES.md §3, API.md).
+        var disabled = PlaceholderSettings.DisabledLibraries();
+        foreach (var seriesId in bySeries.Keys.ToArray())
+            if (bySeries[seriesId].TargetLibraryId is { } libraryId && disabled.Contains(libraryId)) bySeries.Remove(seriesId);
+        timing.Mark("access");
+        var entryIds = bySeries.Values.Select(entry => entry.Id).Distinct().ToArray();
         var episodes = (await database.Episodes.AsNoTracking().Where(episode => entryIds.Contains(episode.EntryId) && episode.SeasonNumber > 0)
-                .Select(episode => new Row(episode.EntryId, episode.TmdbId, episode.SeasonNumber, episode.EpisodeNumber, episode.Title,
-                    episode.AirDate, episode.State))
+                .Select(episode => new Row(episode.Id, episode.EntryId, episode.TmdbId, episode.SeasonNumber, episode.EpisodeNumber, episode.Title,
+                    episode.AirDate, episode.State, episode.JellyfinItemId))
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
             .GroupBy(row => row.EntryId).ToDictionary(group => group.Key, group => group.ToList());
         timing.Mark("episodes");
@@ -134,15 +137,13 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         // counts and dates, then (in one user-scoped read) whether the user may see each card's item.
         var today = DateTime.UtcNow.Date;
         var plans = new List<Plan>();
-        var soon = new List<UpcomingEpisode>();
+        var future = new List<(Guid SeriesId, Series Series, SeriesEntry Entry, Row Row)>();
         foreach (var (seriesId, entry) in bySeries)
         {
             if (!episodes.TryGetValue(entry.Id, out var rows)) continue;
             var series = seriesItems[seriesId];
             var last = showFurthest[ShowKey(entry)];
-            if (upcoming)
-                soon.AddRange(rows.Where(row => row.AirDate is { } date && date.Date > today)
-                    .Select(row => new UpcomingEpisode(seriesId, series.Name, row.Season, row.Episode, NullIfEmpty(row.Title), Day(row.AirDate!.Value))));
+            if (upcoming) future.AddRange(rows.Where(row => row.AirDate is { } date && date.Date > today).Select(row => (seriesId, series, entry, row)));
             var candidates = rows.Where(row => Aired(row, today) && row.State != FileState.OnDisk && (row.Season, row.Episode).CompareTo(last) > 0)
                 .ToList();
             if (candidates.Count == 0) continue;
@@ -154,6 +155,11 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             plans.Add(new Plan(seriesId, entry, series, season, inSeason, episode, seasonCandidate));
         }
 
+        // A coming episode already in the library follows its own item's rules (review P1, 2026-11-28): one the user may not see
+        // gives no title and no date.
+        var hidden = await HiddenEpisodesAsync(user, future.Select(item => item.Row).ToList(), cancellationToken).ConfigureAwait(false);
+        var soon = future.Where(item => !hidden.Contains(item.Row.Id)).Select(item => new UpcomingEpisode(item.SeriesId, item.Series.Name,
+            item.Row.Season, item.Row.Episode, NullIfEmpty(item.Row.Title), Day(item.Row.AirDate!.Value))).ToList();
         var listedSeasons = await SeasonsAsync(plans.Where(plan => plan.SeasonCandidate).Select(plan => (plan.Entry.Id, plan.Season)).ToList(),
             cancellationToken).ConfigureAwait(false);
         timing.Mark("seasons");
@@ -162,8 +168,7 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             // Out in full: the distinct episodes TMDB lists for the season are exactly as many as its episode count (review P2: a
             // leftover row after a renumbering must not make a season look complete).
             (int EpisodeCount, string? AirDate)? listed = listedSeasons.TryGetValue((plan.Entry.Id, plan.Season), out var found) ? found : null;
-            var tmdbEpisodes = plan.InSeason.Where(row => row.TmdbId > 0).Select(row => row.Episode).Distinct().Count();
-            plan.Full = plan.SeasonCandidate && listed is { EpisodeCount: > 0 } && tmdbEpisodes == listed.Value.EpisodeCount;
+            plan.Full = plan.SeasonCandidate && listed is { EpisodeCount: > 0 } && plan.EpisodeCount == listed.Value.EpisodeCount;
             plan.Listed = listed;
             plan.ItemId = plan.Full
                 ? library.GetNewItemId(PlaceholderItems.SeasonPath(plan.Series.Id, plan.Season), typeof(Season))
@@ -210,14 +215,14 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                 }
 
                 cards.Add(new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
-                    plan.InSeason.Count, seasonDto) { SeriesIds = copies });
+                    plan.EpisodeCount, seasonDto) { SeriesIds = copies });
                 continue;
             }
 
             if (visible.GetValueOrDefault(plan.ItemId) is not { } episodeItem) continue;
             var row = plan.Episode;
             cards.Add(new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
-                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.InSeason.Count, dto.GetBaseItemDto(episodeItem, options, user))
+                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, dto.GetBaseItemDto(episodeItem, options, user))
                 { SeriesIds = copies });
         }
 
@@ -296,7 +301,83 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         return result;
     }
 
-    private sealed record Row(Guid EntryId, int TmdbId, int Season, int Episode, string Title, DateTime? AirDate, FileState State);
+    private sealed record Row(Guid Id, Guid EntryId, int TmdbId, int Season, int Episode, string Title, DateTime? AirDate, FileState State,
+        Guid? JellyfinItemId);
+
+    /// <summary>
+    /// Every series item of each show the user may see (the same <see cref="ShowKey"/>), played or not: the show's entries in every
+    /// library, each through its selected copy, its bound copies and the plugin's own file-less series item, read as the user.
+    /// </summary>
+    private async Task<Dictionary<string, IReadOnlyList<Guid>>> CopiesAsync(Jellyfin.Database.Implementations.Entities.User user, Dictionary<Guid, SeriesEntry> bySeries,
+        CancellationToken cancellationToken)
+    {
+        var copies = bySeries.GroupBy(pair => ShowKey(pair.Value)).ToDictionary(group => group.Key, group => group.Select(pair => pair.Key).ToHashSet());
+        var tmdbIds = bySeries.Values.Where(entry => entry.TmdbId > 0).Select(entry => entry.TmdbId).Distinct().ToArray();
+        if (tmdbIds.Length > 0)
+        {
+            var entries = await database.Entries.AsNoTracking().Where(entry => entry.MediaType == "series" && tmdbIds.Contains(entry.TmdbId))
+                .Select(entry => new { entry.Id, entry.TmdbId, entry.TargetLibraryId, entry.JellyfinItemId })
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            var entryIds = entries.Select(entry => entry.Id).ToArray();
+            var bound = await database.EntryBindings.AsNoTracking().Where(binding => entryIds.Contains(binding.EntryId))
+                .Select(binding => new { binding.EntryId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var tmdbOf = entries.ToDictionary(entry => entry.Id, entry => entry.TmdbId);
+            var candidates = entries.SelectMany(entry => new[]
+                {
+                    entry.JellyfinItemId,
+                    entry.TargetLibraryId is { } libraryId
+                        ? library.GetNewItemId(PlaceholderItems.SeriesPath(libraryId, entry.TmdbId), typeof(Series))
+                        : null
+                }.OfType<Guid>().Select(id => (Id: id, entry.TmdbId)))
+                .Concat(bound.Select(binding => (Id: binding.JellyfinItemId, TmdbId: tmdbOf[binding.EntryId])))
+                .ToLookup(item => item.Id, item => item.TmdbId);
+            var seen = candidates.Count == 0 ? [] : library.GetItemList(new InternalItemsQuery(user)
+            {
+                ItemIds = candidates.Select(group => group.Key).ToArray(), GroupByPresentationUniqueKey = false,
+                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+            }).OfType<Series>();
+            foreach (var series in seen)
+                foreach (var tmdbId in candidates[series.Id])
+                    if (copies.TryGetValue("tmdb:" + tmdbId.ToString(CultureInfo.InvariantCulture), out var set)) set.Add(series.Id);
+        }
+
+        return copies.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<Guid>)pair.Value.ToList());
+    }
+
+    /// <summary>
+    /// The coming episodes the user may not see: one bound to a library item (its own row's item or an episode binding) that the
+    /// user's query does not return, as <see cref="LibraryAccess.CanReadEpisode(Jellyfin.Database.Implementations.Entities.User, JellyfinMod.Data.Episode)"/> decides (a binding to an item
+    /// Jellyfin no longer has is stale, not a restriction; a further version is read through its main episode and its own rules).
+    /// </summary>
+    private async Task<HashSet<Guid>> HiddenEpisodesAsync(Jellyfin.Database.Implementations.Entities.User user, List<Row> rows, CancellationToken cancellationToken)
+    {
+        var hidden = new HashSet<Guid>();
+        if (rows.Count == 0) return hidden;
+        var ids = rows.Select(row => row.Id).ToArray();
+        var bindings = (await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.EpisodeId))
+                .Select(binding => new { binding.EpisodeId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .Select(binding => (binding.EpisodeId, binding.JellyfinItemId))
+            .Concat(rows.Where(row => row.JellyfinItemId is not null).Select(row => (EpisodeId: row.Id, JellyfinItemId: row.JellyfinItemId!.Value)))
+            .Distinct().ToList();
+        if (bindings.Count == 0) return hidden;
+        var seen = library.GetItemList(new InternalItemsQuery(user)
+            {
+                ItemIds = bindings.Select(binding => binding.JellyfinItemId).Distinct().ToArray(), GroupByPresentationUniqueKey = false,
+                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+            }).Select(item => item.Id).ToHashSet();
+        foreach (var (episodeId, itemId) in bindings)
+        {
+            if (seen.Contains(itemId) ? access.CanSeeVersion(user, itemId) : library.GetItemById(itemId) is null) continue;
+            // Not returned: a further version is readable through its main episode, if the user may see both.
+            if (!seen.Contains(itemId) && access.MainVersionOf(itemId) is { } main && library.GetItemList(new InternalItemsQuery(user)
+                    { ItemIds = [main], GroupByPresentationUniqueKey = false, DtoOptions = new DtoOptions(false) }).Count > 0 &&
+                access.CanSeeVersion(user, itemId))
+                continue;
+            hidden.Add(episodeId);
+        }
+
+        return hidden;
+    }
 
     /// <summary>What one show's card will be, before its season facts and its item's visibility are read.</summary>
     private sealed class Plan(Guid seriesId, SeriesEntry entry, Series series, int season, List<Row> inSeason, Row episode, bool seasonCandidate)
@@ -309,6 +390,9 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         public Row Episode { get; } = episode;
         public bool SeasonCandidate { get; } = seasonCandidate;
         public bool Full { get; set; }
+
+        /// <summary>The distinct TMDB episodes listed for the season: what decides "out in full" and the count the card shows.</summary>
+        public int EpisodeCount { get; } = inSeason.Where(row => row.TmdbId > 0).Select(row => row.Episode).Distinct().Count();
         public (int EpisodeCount, string? AirDate)? Listed { get; set; }
         public Guid ItemId { get; set; }
     }
