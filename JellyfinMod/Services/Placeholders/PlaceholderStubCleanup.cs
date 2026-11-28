@@ -34,6 +34,9 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
 
     private static readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    /// <summary>Every library location, read at the start of a run (<see cref="HoldsLibraryRoot"/>).</summary>
+    private string[] libraryRoots = [];
+
     /// <summary>Whether the clean-up has run (or had nothing to do); until then no placeholder item is made.</summary>
     public static bool IsDone => Finished.Task.IsCompleted;
 
@@ -119,7 +122,12 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     private (int Removed, int Failed) RemoveAll()
     {
         int removed = 0, failed = 0;
-        foreach (var folder in library.GetVirtualFolders() ?? [])
+        var folders = library.GetVirtualFolders() ?? [];
+        // Every configured library location, of every library: a folder that is one, or holds one, is never dropped, even when
+        // another library's walk reaches it as a title (overlapping locations; review P1, 2026-11-28).
+        libraryRoots = folders.SelectMany(folder => folder.Locations ?? []).Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(Normalize).Distinct(StringComparer.Ordinal).ToArray();
+        foreach (var folder in folders)
         {
             if (folder.CollectionType is not (CollectionTypeOptions.tvshows or CollectionTypeOptions.movies)) continue;
             foreach (var root in folder.Locations ?? [])
@@ -200,11 +208,28 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         return here;
     }
 
+    /// <summary>A path without a trailing separator, made absolute, so locations and folders compare as strings.</summary>
+    private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+
+    /// <summary>Whether a folder is a configured library location or holds one.</summary>
+    private bool HoldsLibraryRoot(string folder)
+    {
+        var path = Normalize(folder);
+        return libraryRoots.Any(root => root.Equals(path, StringComparison.Ordinal) ||
+            root.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+    }
+
     /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it; true when it was removed.</summary>
     private bool DropFolder(string folder)
     {
         try
         {
+            if (HoldsLibraryRoot(folder))
+            {
+                logger.LogInformation("JellyfinMod left the folder {Folder} of its old stubs: it is a library location", folder);
+                return false;
+            }
+
             if (Directory.EnumerateFileSystemEntries(folder).Any()) return false;
             var item = Find(folder, true);
             Directory.Delete(folder, false);

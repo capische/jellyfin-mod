@@ -102,6 +102,40 @@ internal static class PlaceholderItemsScenarios
         Directory.Delete(userSeason);
         Directory.Delete(userFilm);
 
+        // Overlapping library locations (review P1, 2026-11-28): a title folder the movies library walks that is also another
+        // library's own location, and a season folder that is one. Their last stubs go; neither folder is ever dropped, while an
+        // ordinary season folder beside them still is.
+        var overlapFilm = Path.Combine(world.Movies.Location, "Overlap Film (2022) [tmdbid-772]");
+        var overlapSeries = Path.Combine(world.Tv.Location, "Overlap Show [tmdbid-773]");
+        var overlapSeason = Path.Combine(overlapSeries, "Season 01");
+        var plainSeason = Path.Combine(overlapSeries, "Season 02");
+        foreach (var folder in new[] { overlapFilm, overlapSeason, plainSeason }) Directory.CreateDirectory(folder);
+        var overlapStubs = new[] { Path.Combine(overlapFilm, "Overlap Film (2022) [tmdbid-772].disc"), Path.Combine(overlapSeason, "Overlap Show S01E01.disc"),
+            Path.Combine(plainSeason, "Overlap Show S02E01.disc") };
+        foreach (var stub in overlapStubs) await File.WriteAllTextAsync(stub, stubBody);
+        world.Native.VirtualFoldersHook = folders => folders.Concat(new[]
+        {
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Film Root", Locations = [overlapFilm], CollectionType = CollectionTypeOptions.movies },
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Season Root", Locations = [overlapSeason], CollectionType = CollectionTypeOptions.tvshows }
+        }).ToList();
+        // The host has no plugin instance, so the clean-up's done flag is never set here and it runs again.
+        try
+        {
+            var (overlapRemoved, overlapFailed) = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(overlapRemoved == 3 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
+                $"With overlapping library locations the clean-up still removes the three marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
+            Assert(Directory.Exists(overlapFilm) && Directory.Exists(overlapSeason),
+                "It never removes a folder that is a library location, though the walk of another library reaches it as a title or a season");
+            Assert(!Directory.Exists(plainSeason) && Directory.Exists(overlapSeries),
+                "It still removes an ordinary season folder it emptied, and keeps the series folder that holds a library location");
+        }
+        finally
+        {
+            world.Native.VirtualFoldersHook = null;
+            Directory.Delete(overlapFilm, true);
+            Directory.Delete(overlapSeries, true);
+        }
+
         // The real episode beside the stubs is a title the library holds, so the catalog backfills Old Stubs with it; waiting for
         // that keeps the clean-up below the same on every run.
         async Task<Entry?> OldStubsAsync()
