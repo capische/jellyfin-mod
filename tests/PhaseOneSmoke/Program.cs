@@ -85,6 +85,7 @@ try
     await VerifyHistoricalRetentionOperationsAsync(folder);
     await ApiSmoke.RunAsync(folder);
     await NewReleasesScenarios.RunAsync(folder);
+    await HomeRowsScenarios.RunAsync(folder);
     Console.WriteLine("PASS: real SQLite migration/restart and authenticated HTTP integration workflows");
 }
 finally

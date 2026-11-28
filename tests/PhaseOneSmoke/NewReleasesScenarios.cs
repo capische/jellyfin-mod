@@ -145,8 +145,8 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton(userData);
         builder.Services.AddSingleton<TimeProvider>(notices.Time);
         builder.Services.AddTransient<NewReleasesBuilder>();
-        builder.Services.AddSingleton<NewReleasesCache>();
-        builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<NewReleasesCache>());
+        builder.Services.AddSingleton<HomeRowsCache>();
+        builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
         builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
             ? new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));

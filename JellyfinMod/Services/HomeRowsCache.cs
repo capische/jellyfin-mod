@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
@@ -13,16 +12,32 @@ using User = Jellyfin.Database.Implementations.Entities.User;
 
 namespace JellyfinMod.Services;
 
+/// <summary>A Home row the server builds and keeps per user (nr.t2, nr.t5).</summary>
+public enum HomeRow
+{
+    /// <summary>New Releases (<see cref="NewReleasesBuilder"/>).</summary>
+    NewReleases,
+
+    /// <summary>Continue Watching: resume points and Next Up merged (<see cref="HomeRowsBuilder"/>).</summary>
+    ContinueWatching,
+
+    /// <summary>Start Watching: the libraries' Latest items on disk (<see cref="HomeRowsBuilder"/>).</summary>
+    StartWatching
+}
+
+/// <summary>One built row: the answer as the endpoint returns it, and how long each step took (a Server-Timing value).</summary>
+public sealed record HomeAnswer(object Result, string Timing);
+
 /// <summary>
-/// The New Releases answer per user, kept in memory (the user, 2026-11-28: "cache per user ... .25 is only okay for cache miss").
-/// One answer per user and <c>upcoming</c> flag, every card in it (a request's limit is a slice). Every event that can change an
-/// answer drops it at once, before the event returns, so no answer older than the event is ever served; the answers of users who
-/// asked recently are then built again in the background, a moment after the last event, so the next request is usually a hit.
-/// One build per user at a time. An answer also ends at the next midnight (UTC, when an episode's date becomes aired, and the
-/// server's local one).
+/// Home's rows per user, kept in memory (the user, 2026-11-28: "cache per user ... .25 is only okay for cache miss"; "also cache
+/// Continue Watching and Start Watching the same way"). One answer per user and row, for the parameters it was last asked with (the
+/// client's settings are part of the key; other parameters replace it). Every event that can change an answer drops it at once,
+/// before the event returns, so no answer older than the event is ever served; the answers of users who asked recently are then
+/// built again in the background, a moment after the last event, so the next request is usually a hit. One build per user and row
+/// at a time. An answer also ends at the next midnight (UTC, when an episode's date becomes aired, and the server's local one).
 /// </summary>
-public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManager library, IUserManager users, IUserDataManager userData,
-    TimeProvider time, ILogger<NewReleasesCache> logger) : IHostedService, IDisposable
+public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager library, IUserManager users, IUserDataManager userData,
+    TimeProvider time, ILogger<HomeRowsCache> logger) : IHostedService, IDisposable
 {
     /// <summary>How long the background rebuild waits after the last event, so a library scan's many events give one rebuild.</summary>
     public static readonly TimeSpan RebuildDelay = TimeSpan.FromSeconds(2);
@@ -30,45 +45,52 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
     /// <summary>A user who has not asked for this long is not rebuilt in the background.</summary>
     private static readonly TimeSpan RecentlyAsked = TimeSpan.FromDays(2);
 
-    private readonly ConcurrentDictionary<(Guid User, bool Upcoming), Slot> _slots = new();
-    private readonly ConcurrentDictionary<(Guid User, bool Upcoming), DateTimeOffset> _asked = new();
-    private readonly ConcurrentDictionary<Guid, long> _userDroppedAt = new();
-    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _gates = new();
+    private static readonly HomeRow[] AllRows = Enum.GetValues<HomeRow>();
+
+    private readonly ConcurrentDictionary<(Guid User, HomeRow Row), Slot> _slots = new();
+    private readonly ConcurrentDictionary<(Guid User, HomeRow Row), Asked> _asked = new();
+    private readonly ConcurrentDictionary<(Guid User, HomeRow Row), long> _userDroppedAt = new();
+    private readonly ConcurrentDictionary<HomeRow, long> _rowDroppedAt = new();
+    private readonly ConcurrentDictionary<(Guid User, HomeRow Row), SemaphoreSlim> _gates = new();
     private long _counter;
-    private long _allDroppedAt;
     private ITimer? _rebuild;
     private ITimer? _midnight;
     private int _rebuilding;
 
-    private sealed record Slot(NewReleasesBuild Build, DateTimeOffset ExpiresAt, long Stamp, string Access);
+    private sealed record Slot(HomeAnswer Answer, string Parameters, DateTimeOffset ExpiresAt, long Stamp, string Access);
 
-    /// <summary>The user's answer: from memory when it is current, else built now (and kept).</summary>
-    public async Task<(NewReleasesBuild Build, bool Hit)> GetAsync(User user, bool upcoming, CancellationToken cancellationToken)
+    private sealed record Asked(DateTimeOffset At, string Parameters, Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> Build);
+
+    /// <summary>
+    /// The user's row for these parameters: from memory when it is current, else built now with <paramref name="build"/> (in its own
+    /// scope) and kept.
+    /// </summary>
+    public async Task<(HomeAnswer Answer, bool Hit)> GetAsync(User user, HomeRow row, string parameters,
+        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
     {
-        var key = (user.Id, upcoming);
-        _asked[key] = time.GetUtcNow();
+        var key = (user.Id, row);
+        _asked[key] = new Asked(time.GetUtcNow(), parameters, build);
         // The user as this request read them, so an answer built for an older policy is never served (AccessOf).
         var access = AccessOf(user);
-        if (Current(key, access) is { } hit) return (hit.Build, true);
-        var gate = _gates.GetOrAdd(user.Id, _ => new SemaphoreSlim(1, 1));
+        if (Current(key, parameters, access) is { } hit) return (hit.Answer, true);
+        var gate = _gates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // Built by another request or the background while this one waited.
-            if (Current(key, access) is { } built) return (built.Build, true);
-            NewReleasesBuild? last = null;
+            if (Current(key, parameters, access) is { } built) return (built.Answer, true);
+            HomeAnswer? last = null;
             // An event during the build makes it old before it is kept: build again (at most twice more, then answer uncached).
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var stamp = Interlocked.Read(ref _counter);
                 using var scope = scopes.CreateScope();
-                last = await scope.ServiceProvider.GetRequiredService<NewReleasesBuilder>().BuildAsync(user, upcoming, cancellationToken)
-                    .ConfigureAwait(false);
-                var slot = new Slot(last, NextMidnight(), stamp, access);
+                last = await build(scope.ServiceProvider, user, cancellationToken).ConfigureAwait(false);
+                var slot = new Slot(last, parameters, NextMidnight(), stamp, access);
                 _slots[key] = slot;
                 // Kept first, then checked: an event that came meanwhile has already raised its mark, so a reader rejects the slot.
-                if (Valid(key.Item1, stamp)) return (last, false);
-                _slots.TryRemove(new KeyValuePair<(Guid, bool), Slot>(key, slot));
+                if (Valid(key, stamp)) return (last, false);
+                _slots.TryRemove(new KeyValuePair<(Guid, HomeRow), Slot>(key, slot));
             }
 
             return (last!, false);
@@ -79,26 +101,40 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         }
     }
 
-    /// <summary>Drops one user's answers now (their plays, a rename) and rebuilds them shortly. A policy save has no event; AccessOf sees it.</summary>
-    public void Drop(Guid userId, bool rebuild = true)
+    /// <summary>Drops one user's answers of these rows now; <paramref name="rebuild"/> builds them again shortly.</summary>
+    public void Drop(Guid userId, IReadOnlyCollection<HomeRow> rows, bool rebuild = true)
     {
-        _userDroppedAt[userId] = Interlocked.Increment(ref _counter);
-        _slots.TryRemove((userId, false), out _);
-        _slots.TryRemove((userId, true), out _);
+        var mark = Interlocked.Increment(ref _counter);
+        foreach (var row in rows)
+        {
+            _userDroppedAt[(userId, row)] = mark;
+            _slots.TryRemove((userId, row), out _);
+        }
+
         if (rebuild) ScheduleRebuild();
     }
 
-    /// <summary>Drops every answer now (an item, a library, the catalog, the settings, midnight) and rebuilds them shortly.</summary>
-    public void DropAll()
+    /// <summary>Drops every user's answers of these rows now (an item, a library, the catalog, the settings, midnight).</summary>
+    public void DropRows(IReadOnlyCollection<HomeRow> rows)
     {
-        Interlocked.Exchange(ref _allDroppedAt, Interlocked.Increment(ref _counter));
-        _slots.Clear();
+        var mark = Interlocked.Increment(ref _counter);
+        foreach (var row in rows) _rowDroppedAt[row] = mark;
+        foreach (var key in _slots.Keys)
+            if (rows.Contains(key.Row)) _slots.TryRemove(key, out _);
         ScheduleRebuild();
     }
 
-    private Slot? Current((Guid User, bool Upcoming) key, string access) =>
-        _slots.TryGetValue(key, out var slot) && time.GetUtcNow() < slot.ExpiresAt && Valid(key.User, slot.Stamp) &&
-        string.Equals(slot.Access, access, StringComparison.Ordinal) ? slot : null;
+    /// <summary>Drops every answer now.</summary>
+    public void DropAll() => DropRows(AllRows);
+
+    private Slot? Current((Guid User, HomeRow Row) key, string parameters, string access) =>
+        _slots.TryGetValue(key, out var slot) && time.GetUtcNow() < slot.ExpiresAt && Valid(key, slot.Stamp) &&
+        string.Equals(slot.Parameters, parameters, StringComparison.Ordinal) && string.Equals(slot.Access, access, StringComparison.Ordinal)
+            ? slot
+            : null;
+
+    private bool Valid((Guid User, HomeRow Row) key, long stamp) =>
+        stamp >= _rowDroppedAt.GetValueOrDefault(key.Row) && stamp >= _userDroppedAt.GetValueOrDefault(key);
 
     /// <summary>
     /// Everything about the user an answer depends on: the policy (parental rating, blocked and allowed tags, blocked unrated items,
@@ -121,9 +157,6 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         foreach (var view in library.GetUserRootFolder().GetChildren(user, true).Select(view => view.Id).Order()) text.Append(view.ToString("N"));
         return text.ToString();
     }
-
-    private bool Valid(Guid userId, long stamp) =>
-        stamp >= Interlocked.Read(ref _allDroppedAt) && stamp >= _userDroppedAt.GetValueOrDefault(userId);
 
     /// <summary>The next midnight, UTC or the server's local one, whichever comes first.</summary>
     private DateTimeOffset NextMidnight()
@@ -154,9 +187,9 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         try
         {
             var now = time.GetUtcNow();
-            foreach (var (key, at) in _asked.ToArray())
+            foreach (var (key, asked) in _asked.ToArray())
             {
-                if (now - at > RecentlyAsked)
+                if (now - asked.At > RecentlyAsked)
                 {
                     _asked.TryRemove(key, out _);
                     continue;
@@ -170,13 +203,16 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
                     continue;
                 }
 
-                if (Current(key, AccessOf(user)) is not null) continue;
-                await GetAsync(user, key.Upcoming, CancellationToken.None).ConfigureAwait(false);
+                if (Current(key, asked.Parameters, AccessOf(user)) is not null) continue;
+                try
+                {
+                    await GetAsync(user, key.Row, asked.Parameters, asked.Build, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    logger.LogDebug(error, "JellyfinMod could not build {Row} ahead; the next request builds it", key.Row);
+                }
             }
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            logger.LogDebug(error, "JellyfinMod could not build New Releases ahead; the next request builds it");
         }
         finally
         {
@@ -202,7 +238,7 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         userData.UserDataSaved += OnUserData;
         users.OnUserUpdated += OnUser;
         CollectionFolder.LibraryOptionsUpdated += OnLibraryOptions;
-        CatalogSignals.Changed += DropAll;
+        CatalogSignals.Changed += OnCatalog;
         if (Plugin.Instance is { } plugin) plugin.ConfigurationChanged += OnConfiguration;
         return Task.CompletedTask;
     }
@@ -216,41 +252,45 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         userData.UserDataSaved -= OnUserData;
         users.OnUserUpdated -= OnUser;
         CollectionFolder.LibraryOptionsUpdated -= OnLibraryOptions;
-        CatalogSignals.Changed -= DropAll;
+        CatalogSignals.Changed -= OnCatalog;
         if (Plugin.Instance is { } plugin) plugin.ConfigurationChanged -= OnConfiguration;
         return Task.CompletedTask;
     }
 
     /// <summary>
-    /// Any item change drops every answer (a new or deleted file, a refresh's metadata, tags or rating), except for the kinds New
-    /// Releases never reads: movies, music, photos, books and the people, studios and genres a refresh touches. An item of any
-    /// other kind counts, so an item that cannot be told apart is treated as one that can narrow what a user sees.
+    /// Any item change drops every answer (a new or deleted file, a refresh's metadata, tags or rating), except for the kinds no row
+    /// reads: music, photos, books and the people, studios and genres a refresh touches. A movie drops only the rows that hold movies
+    /// (New Releases has none). An item of any other kind counts, so an item that cannot be told apart is treated as one that can
+    /// narrow what a user sees.
     /// </summary>
     private void OnItem(object? sender, ItemChangeEventArgs args)
     {
-        if (args.Item is Movie or Audio or MusicAlbum or MusicArtist or Photo or PhotoAlbum or Book or Person or Studio or Genre or MusicGenre
-            or Year) return;
-        DropAll();
+        if (args.Item is Audio or MusicAlbum or MusicArtist or Photo or PhotoAlbum or Book or Person or Studio or Genre or MusicGenre or Year) return;
+        if (args.Item is Movie) DropRows([HomeRow.ContinueWatching, HomeRow.StartWatching]);
+        else DropAll();
     }
 
     /// <summary>
-    /// A play, an unplay or a watched mark changes that user's answer; a playback position alone does not. A progress report past
-    /// the server's resume limit is a play too (Jellyfin 12's <c>UserDataManager.UpdatePlayState</c> marks the item played then,
-    /// and a client that never reports the stop sends no other save): it drops the answer, but builds nothing ahead, since
-    /// a play reports its progress every few seconds.
+    /// A play, an unplay, a watched mark or a favourite changes every row of that user (their cards carry the user's data). A progress
+    /// report changes Continue Watching's resume position at once; it is a play too when it went past the server's resume limit
+    /// (Jellyfin 12's <c>UserDataManager.UpdatePlayState</c> marks the item played then, and a client that never reports the stop
+    /// sends no other save). Progress builds nothing ahead, since a play reports its progress every few seconds.
     /// </summary>
     private void OnUserData(object? sender, UserDataSaveEventArgs args)
     {
         if (args.SaveReason == UserDataSaveReason.PlaybackProgress)
         {
-            if (args.UserData?.Played == true) Drop(args.UserId, rebuild: false);
+            Drop(args.UserId, args.UserData?.Played == true ? AllRows : [HomeRow.ContinueWatching], rebuild: false);
             return;
         }
 
-        Drop(args.UserId);
+        Drop(args.UserId, AllRows);
     }
 
-    private void OnUser(object? sender, Jellyfin.Data.Events.GenericEventArgs<User> args) => Drop(args.Argument.Id);
+    private void OnUser(object? sender, Jellyfin.Data.Events.GenericEventArgs<User> args) => Drop(args.Argument.Id, AllRows);
+
+    /// <summary>Only New Releases reads the catalog (entries, episodes, bindings).</summary>
+    private void OnCatalog() => DropRows([HomeRow.NewReleases]);
 
     private void OnLibraryOptions(object? sender, LibraryOptionsUpdatedEventArgs args) => DropAll();
 

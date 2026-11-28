@@ -25,7 +25,7 @@ public sealed record NewReleasesBuild(NewReleasesResult Result, string Timing);
 /// <summary>
 /// Builds Home's New Releases for a user (nr.t2, plan NEW-RELEASES.md §2–§3): the aired seasons and episodes not on disk of the
 /// shows the user has played an episode of, after the furthest episode they played, every card (a request's limit is a slice of
-/// the answer <see cref="NewReleasesCache"/> keeps). Read-only.
+/// the answer <see cref="HomeRowsCache"/> keeps). Read-only.
 /// </summary>
 public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess access, ILibraryManager library, IDtoService dto,
     TimeProvider time, ILogger<NewReleasesBuilder>? logger = null)
