@@ -110,22 +110,31 @@ internal static class PlaceholderItemsScenarios
         var overlapSeason = Path.Combine(overlapSeries, "Season 01");
         var plainSeason = Path.Combine(overlapSeries, "Season 02");
         foreach (var folder in new[] { overlapFilm, overlapSeason, plainSeason }) Directory.CreateDirectory(folder);
+        // And one reached through a link (review P1 of the delta, 2026-11-28): a library whose location is a link to a title folder
+        // the movies library walks; the strings differ, the folder is the same.
+        var aliasFilm = Path.Combine(world.Movies.Location, "Alias Film (2023) [tmdbid-774]");
+        var aliasLink = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "kids-alias");
+        Directory.CreateDirectory(aliasFilm);
+        Directory.CreateSymbolicLink(aliasLink, aliasFilm);
         var overlapStubs = new[] { Path.Combine(overlapFilm, "Overlap Film (2022) [tmdbid-772].disc"), Path.Combine(overlapSeason, "Overlap Show S01E01.disc"),
-            Path.Combine(plainSeason, "Overlap Show S02E01.disc") };
+            Path.Combine(plainSeason, "Overlap Show S02E01.disc"), Path.Combine(aliasFilm, "Alias Film (2023) [tmdbid-774].disc") };
         foreach (var stub in overlapStubs) await File.WriteAllTextAsync(stub, stubBody);
         world.Native.VirtualFoldersHook = folders => folders.Concat(new[]
         {
             new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Film Root", Locations = [overlapFilm], CollectionType = CollectionTypeOptions.movies },
-            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Season Root", Locations = [overlapSeason], CollectionType = CollectionTypeOptions.tvshows }
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Season Root", Locations = [overlapSeason], CollectionType = CollectionTypeOptions.tvshows },
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Kids", Locations = [aliasLink], CollectionType = CollectionTypeOptions.movies }
         }).ToList();
         // The host has no plugin instance, so the clean-up's done flag is never set here and it runs again.
         try
         {
             var (overlapRemoved, overlapFailed) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(overlapRemoved == 3 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
-                $"With overlapping library locations the clean-up still removes the three marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
+            Assert(overlapRemoved == 4 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
+                $"With overlapping library locations the clean-up still removes the four marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
             Assert(Directory.Exists(overlapFilm) && Directory.Exists(overlapSeason),
                 "It never removes a folder that is a library location, though the walk of another library reaches it as a title or a season");
+            Assert(Directory.Exists(aliasFilm) && Directory.Exists(aliasLink),
+                "It never removes a title folder that another library's location reaches through a link");
             Assert(!Directory.Exists(plainSeason) && Directory.Exists(overlapSeries),
                 "It still removes an ordinary season folder it emptied, and keeps the series folder that holds a library location");
         }
@@ -134,6 +143,8 @@ internal static class PlaceholderItemsScenarios
             world.Native.VirtualFoldersHook = null;
             Directory.Delete(overlapFilm, true);
             Directory.Delete(overlapSeries, true);
+            if (Directory.Exists(aliasLink)) Directory.Delete(aliasLink);
+            if (Directory.Exists(aliasFilm)) Directory.Delete(aliasFilm, true);
         }
 
         // The real episode beside the stubs is a title the library holds, so the catalog backfills Old Stubs with it; waiting for

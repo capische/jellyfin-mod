@@ -123,10 +123,11 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     {
         int removed = 0, failed = 0;
         var folders = library.GetVirtualFolders() ?? [];
-        // Every configured library location, of every library: a folder that is one, or holds one, is never dropped, even when
-        // another library's walk reaches it as a title (overlapping locations; review P1, 2026-11-28).
+        // Every configured library location, of every library, by its real path (links followed) and as written: a folder that
+        // is one, or holds one, is never dropped, even when another library's walk reaches it as a title (overlapping locations,
+        // or a location that is a link into another library's folder; review P1, 2026-11-28).
         libraryRoots = folders.SelectMany(folder => folder.Locations ?? []).Where(path => !string.IsNullOrWhiteSpace(path))
-            .Select(Normalize).Distinct(StringComparer.Ordinal).ToArray();
+            .SelectMany(path => new[] { RealPath(path), Normalize(path) }).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (var folder in folders)
         {
             if (folder.CollectionType is not (CollectionTypeOptions.tvshows or CollectionTypeOptions.movies)) continue;
@@ -208,15 +209,64 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         return here;
     }
 
-    /// <summary>A path without a trailing separator, made absolute, so locations and folders compare as strings.</summary>
+    /// <summary>A path without a trailing separator, made absolute.</summary>
     private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    /// <summary>Whether a folder is a configured library location or holds one.</summary>
+    /// <summary>
+    /// A path's real location: every link along it followed, component by component, as the filesystem resolves it; null when it
+    /// cannot be resolved (a loop, a broken link, an error).
+    /// </summary>
+    internal static string? RealPath(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full) ?? string.Empty;
+            var current = root;
+            var parts = new Queue<string>(full[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries));
+            var hops = 0;
+            while (parts.Count > 0)
+            {
+                var next = Path.Combine(current, parts.Dequeue());
+                if (new DirectoryInfo(next).LinkTarget is { } target)
+                {
+                    if (++hops > 40) return null;
+                    var resolved = Path.GetFullPath(target, current);
+                    var resolvedRoot = Path.GetPathRoot(resolved) ?? string.Empty;
+                    parts = new Queue<string>(resolved[resolvedRoot.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
+                        .Concat(parts));
+                    current = resolvedRoot;
+                    continue;
+                }
+
+                current = next;
+            }
+
+            return Path.TrimEndingDirectorySeparator(current);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _ = error;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Whether a folder is a configured library location or holds one, by real path and ignoring case to stay on the safe side;
+    /// a folder whose real path cannot be read counts as one, so it stays.
+    /// </summary>
     private bool HoldsLibraryRoot(string folder)
     {
-        var path = Normalize(folder);
-        return libraryRoots.Any(root => root.Equals(path, StringComparison.Ordinal) ||
-            root.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.Ordinal));
+        var real = RealPath(folder);
+        if (real is null) return true;
+        foreach (var path in new[] { real, Normalize(folder) })
+        {
+            if (libraryRoots.Any(root => root.Equals(path, StringComparison.OrdinalIgnoreCase) ||
+                root.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+
+        return false;
     }
 
     /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it; true when it was removed.</summary>
