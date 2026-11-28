@@ -50,9 +50,11 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         // last number of a multi-episode file included (LibraryAccess.LastPlayedEpisode's rule). Placeholders count: marking one
         // played moves the user past it.
         var furthest = new Dictionary<Guid, (int Season, int Episode)>();
+        // A lean read: no images, user data or extra fields are loaded for these items, only their numbers and series.
         foreach (var played in library.GetItemList(new InternalItemsQuery(user)
                  {
-                     IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false
+                     IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false,
+                     DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
                  }).OfType<JellyfinEpisode>())
         {
             if (played.ParentIndexNumber is not > 0 || played.IndexNumber is not { } number || played.SeriesId == Guid.Empty) continue;
@@ -66,14 +68,21 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         // 2. Their series entries, found as the entries list finds one by item (P1.P11): the entry's selected copy, any bound copy
         // (EntryBindings; most library series have no selected copy of their own), or the plugin's own file-less series item (its
         // path names the TMDB id and the library); in a library this user can read.
-        var seriesItems = furthest.Keys.Select(id => library.GetItemById(id)).OfType<Series>().ToDictionary(series => series.Id);
+        // One read for every series, not one by id each.
+        var seriesItems = library.GetItemList(new InternalItemsQuery
+            {
+                ItemIds = furthest.Keys.ToArray(), GroupByPresentationUniqueKey = false,
+                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+            }).OfType<Series>().DistinctBy(series => series.Id).ToDictionary(series => series.Id);
         var seriesIds = seriesItems.Keys.ToArray();
         var bindings = await database.EntryBindings.AsNoTracking().Where(binding => seriesIds.Contains(binding.JellyfinItemId))
             .Select(binding => new { binding.JellyfinItemId, binding.EntryId }).ToListAsync(cancellationToken).ConfigureAwait(false);
         var boundEntryIds = bindings.Select(binding => binding.EntryId).Distinct().ToArray();
+        // Without their metadata JSON (cast, ratings, seasons): only a season-card candidate reads its seasons, below.
         var entries = await database.Entries.AsNoTracking()
             .Where(entry => entry.MediaType == "series" && (entry.JellyfinItemId != null && seriesIds.Contains(entry.JellyfinItemId.Value) ||
                 boundEntryIds.Contains(entry.Id)))
+            .Select(entry => new SeriesEntry(entry.Id, entry.TmdbId, entry.TargetLibraryId, entry.JellyfinItemId))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         var bySeries = entries.Where(entry => entry.JellyfinItemId is { } id && seriesItems.ContainsKey(id))
             .GroupBy(entry => entry.JellyfinItemId!.Value).ToDictionary(group => group.Key, group => group.First());
@@ -83,8 +92,10 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         foreach (var series in seriesItems.Values.Where(series => !bySeries.ContainsKey(series.Id) && PlaceholderItems.IsOwn(series)))
         {
             if (PlaceholderItems.TmdbIdOfPath(series.Path) is not { } tmdbId || LibraryOfPath(series.Path) is not { } libraryId) continue;
-            if (await database.Entries.AsNoTracking().FirstOrDefaultAsync(entry => entry.MediaType == "series" && entry.TmdbId == tmdbId &&
-                    entry.TargetLibraryId == libraryId, cancellationToken).ConfigureAwait(false) is { } entry)
+            if (await database.Entries.AsNoTracking().Where(entry => entry.MediaType == "series" && entry.TmdbId == tmdbId &&
+                        entry.TargetLibraryId == libraryId)
+                    .Select(entry => new SeriesEntry(entry.Id, entry.TmdbId, entry.TargetLibraryId, entry.JellyfinItemId))
+                    .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false) is { } entry)
                 bySeries[series.Id] = entry;
         }
 
@@ -92,6 +103,10 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         foreach (var seriesId in bySeries.Keys.ToArray())
             if (!access.CanUseLibrary(user, "series", bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
         var entryIds = bySeries.Values.Select(entry => entry.Id).Distinct().ToArray();
+        // The furthest play is the show's, across its series items (a show in two libraries, played in both): an episode watched in
+        // one copy is never new in the other (review P3, 2026-11-28).
+        var showFurthest = bySeries.GroupBy(pair => ShowKey(pair.Value))
+            .ToDictionary(group => group.Key, group => group.Max(pair => furthest[pair.Key]));
         var episodes = (await database.Episodes.AsNoTracking().Where(episode => entryIds.Contains(episode.EntryId) && episode.SeasonNumber > 0)
                 .Select(episode => new Row(episode.EntryId, episode.SeasonNumber, episode.EpisodeNumber, episode.Title, episode.AirDate,
                     episode.State))
@@ -112,7 +127,7 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         {
             if (!episodes.TryGetValue(entry.Id, out var rows)) continue;
             var series = seriesItems[seriesId];
-            var last = furthest[seriesId];
+            var last = showFurthest[ShowKey(entry)];
             if (upcoming)
                 soon.AddRange(rows.Where(row => row.AirDate is { } date && date.Date > today)
                     .Select(row => new UpcomingEpisode(seriesId, series.Name, row.Season, row.Episode, NullIfEmpty(row.Title), Day(row.AirDate!.Value))));
@@ -121,20 +136,23 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             if (candidates.Count == 0) continue;
             var season = candidates.Max(row => row.Season);
             var inSeason = rows.Where(row => row.Season == season).ToList();
-            var listed = Metadata(entry.MetadataJson)?.Seasons.FirstOrDefault(value => value.Number == season);
-            var full = listed is { EpisodeCount: > 0 } && inSeason.Count >= listed.EpisodeCount && inSeason.All(row => Aired(row, today));
+            // A season card needs the season untouched and every listed episode aired; only then are its TMDB count and date read.
+            var candidate = last.Season < season && inSeason.All(row => row.State != FileState.OnDisk && Aired(row, today));
+            var listed = candidate ? await SeasonAsync(entry.Id, season, cancellationToken).ConfigureAwait(false) : null;
+            var full = listed is { EpisodeCount: > 0 } && inSeason.Count >= listed.Value.EpisodeCount;
             var latest = inSeason.Where(row => Aired(row, today)).Max(row => row.AirDate!.Value.Date);
-            if (full && last.Season < season && inSeason.All(row => row.State != FileState.OnDisk))
+            if (full)
             {
                 if (SeasonItem(series, season) is not { } seasonItem) continue;
                 var first = inSeason.OrderBy(row => row.Episode).First(row => row.AirDate is not null).AirDate!.Value.Date;
-                var dated = DateTime.TryParseExact(listed!.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var seasonDate)
+                var dated = DateTime.TryParseExact(listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var seasonDate)
                     ? seasonDate : first;
                 var seasonDto = dto.GetBaseItemDto(seasonItem, options, user);
                 // A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the
                 // series' (NEW-RELEASES.md §4), as a season card on Home does.
                 if (seasonDto.SeriesPrimaryImageTag is null && (seasonDto.ImageTags is null || !seasonDto.ImageTags.ContainsKey(ImageType.Primary)) &&
-                    dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] }, user)
+                    // No user: only the image tag is wanted, and a user would count the whole series' played episodes.
+                    dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] })
                         .ImageTags?.TryGetValue(ImageType.Primary, out var poster) == true)
                 {
                     seasonDto.SeriesPrimaryImageTag = poster;
@@ -159,10 +177,10 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         // One card per show also across copies of it in two libraries: the newest.
         var ordered = cards.OrderByDescending(card => card.SortDate, StringComparer.Ordinal)
             .ThenBy(card => card.SeriesName, StringComparer.OrdinalIgnoreCase).ThenBy(card => card.SeriesId)
-            .DistinctBy(card => bySeries[card.SeriesId].TmdbId).ToList();
+            .DistinctBy(card => ShowKey(bySeries[card.SeriesId])).ToList();
         return new NewReleasesResult(ordered.Count, limit == 0 ? ordered : ordered.Take(limit).ToList())
         {
-            Upcoming = upcoming ? soon.OrderBy(item => item.AirDate, StringComparer.Ordinal).ThenBy(item => item.SeriesName, StringComparer.OrdinalIgnoreCase)
+            Upcoming = upcoming ? soon.DistinctBy(item => (ShowKey(bySeries[item.SeriesId]), item.SeasonNumber, item.EpisodeNumber)).OrderBy(item => item.AirDate, StringComparer.Ordinal).ThenBy(item => item.SeriesName, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber).ToList() : null
         };
     }
@@ -184,6 +202,39 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         public string Header() => string.Join(", ", _steps.Append(string.Create(CultureInfo.InvariantCulture, $"total;dur={_clock.ElapsedMilliseconds}")));
     }
 
+    private sealed record SeriesEntry(Guid Id, int TmdbId, Guid? TargetLibraryId, Guid? JellyfinItemId);
+
+    /// <summary>One show across libraries: its TMDB id, or its own entry when it has none (review P3, 2026-11-28).</summary>
+    private static string ShowKey(SeriesEntry entry) => entry.TmdbId > 0
+        ? "tmdb:" + entry.TmdbId.ToString(CultureInfo.InvariantCulture)
+        : "entry:" + entry.Id.ToString("N");
+
+    /// <summary>A season's TMDB episode count and air date, read from its entry's stored metadata only when a season card needs them.</summary>
+    private async Task<(int EpisodeCount, string? AirDate)?> SeasonAsync(Guid entryId, int number, CancellationToken cancellationToken)
+    {
+        var json = await database.Entries.AsNoTracking().Where(entry => entry.Id == entryId).Select(entry => entry.MetadataJson)
+            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (json is null) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("seasons", out var seasons) || seasons.ValueKind != JsonValueKind.Array) return null;
+            foreach (var season in seasons.EnumerateArray())
+            {
+                if (!season.TryGetProperty("number", out var value) || !value.TryGetInt32(out var seasonNumber) || seasonNumber != number) continue;
+                var count = season.TryGetProperty("episodeCount", out var episodes) && episodes.TryGetInt32(out var parsed) ? parsed : 0;
+                var date = season.TryGetProperty("airDate", out var aired) && aired.ValueKind == JsonValueKind.String ? aired.GetString() : null;
+                return (count, date);
+            }
+
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private sealed record Row(Guid EntryId, int Season, int Episode, string Title, DateTime? AirDate, FileState State);
 
     /// <summary>Aired: TMDB's date on or before today's UTC date, the placeholders' own test (PlaceholderService.Items).</summary>
@@ -192,19 +243,6 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
     private static string Day(DateTime date) => date.ToString(DateFormat, CultureInfo.InvariantCulture);
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
-
-    private static TmdbMetadata? Metadata(string? json)
-    {
-        if (json is null) return null;
-        try
-        {
-            return JsonSerializer.Deserialize<TmdbMetadata>(json);
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
 
     /// <summary>The library a file-less series' placeholder path names (<see cref="PlaceholderItems.SeriesPath"/>).</summary>
     private static Guid? LibraryOfPath(string? path)

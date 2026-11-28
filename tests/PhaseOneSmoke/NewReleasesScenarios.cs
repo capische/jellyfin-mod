@@ -55,6 +55,8 @@ internal static class NewReleasesScenarios
             "GetNewItemId" => ItemId((string)args![0]!, (Type)args[1]!),
             "GetItemList" when args?[0] is InternalItemsQuery { IsPlayed: true } query =>
                 played.GetValueOrDefault(query.User!.Id)?.Cast<BaseItem>().ToList() ?? [],
+            "GetItemList" when args?[0] is InternalItemsQuery { ItemIds.Length: > 0 } byIds =>
+                byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>().ToList(),
             "GetItemList" when args?[0] is InternalItemsQuery { ParentId: var parent } && parent != Guid.Empty =>
                 items.Values.OfType<Season>().Where(season => season.SeriesId == parent).Cast<BaseItem>().ToList(),
             "GetItemList" => new List<BaseItem>(),
