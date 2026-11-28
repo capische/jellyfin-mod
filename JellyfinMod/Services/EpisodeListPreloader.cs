@@ -144,8 +144,11 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
             catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 failed++;
-                logger.LogInformation("JellyfinMod could not preload the episode list of series {Entry}; the next pass tries again: {Error}", id,
-                    error.Message);
+                logger.LogInformation("JellyfinMod could not preload the episode list of series {Entry}; {When}: {Error}", id,
+                    listed ? "it is tried again in a day" : "the next pass tries again", error.Message);
+                // A listed series that fails (a TMDB id that went away, an answer that cannot be read) waits a day like a refreshed
+                // one, rather than asking TMDB again on every pass (review P3-9, 2026-11-28). One never loaded keeps trying each pass.
+                if (listed) await MarkFailedAsync(id, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -185,6 +188,19 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
 
         row.MetadataRefreshedAt = DateTime.UtcNow;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task MarkFailedAsync(Guid seriesId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            await MarkRefreshedAsync(scope.ServiceProvider.GetRequiredService<ModDbContext>(), seriesId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException && error is not OperationCanceledException)
+        {
+            logger.LogDebug(error, "JellyfinMod could not record the failed refresh of series {Entry}", seriesId);
+        }
     }
 
     private async Task WaitForScanAsync(CancellationToken cancellationToken)

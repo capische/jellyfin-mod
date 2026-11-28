@@ -149,10 +149,12 @@ internal static class NewReleasesScenarios
     /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
     private static async Task PreloadAsync(IServiceProvider services, string dbPath, Guid libraryId, DateTime today, ConcurrentQueue<string> requests)
     {
-        Guid returning = Guid.NewGuid(), ended = Guid.NewGuid(), unknown = Guid.NewGuid();
+        Guid returning = Guid.NewGuid(), ended = Guid.NewGuid(), unknown = Guid.NewGuid(), gone = Guid.NewGuid();
         await using (var database = new ModDbContext(dbPath))
         {
-            foreach (var (id, tmdb, status) in new[] { (returning, 9101, "Returning Series"), (ended, 9102, "Ended"), (unknown, 9103, (string?)null) })
+            // 9105 is a series TMDB no longer answers for (its refresh fails).
+            foreach (var (id, tmdb, status) in new[] { (returning, 9101, "Returning Series"), (ended, 9102, "Ended"), (unknown, 9103, (string?)null),
+                         (gone, 9105, "Returning Series") })
             {
                 database.Entries.Add(new Entry
                 {
@@ -183,7 +185,7 @@ internal static class NewReleasesScenarios
                 await using var database = new ModDbContext(dbPath);
                 var marked = await database.AutomationTargets.AsNoTracking().Where(row => row.MetadataRefreshedAt != null)
                     .Select(row => row.TargetId).ToListAsync();
-                if (marked.Contains(returning) && marked.Contains(unknown)) break;
+                if (marked.Contains(returning) && marked.Contains(unknown) && marked.Contains(gone)) break;
                 if (DateTime.UtcNow > deadline) throw new InvalidOperationException("The preload pass did not refresh the continuing series within 60 s");
                 await Task.Delay(250);
             }
@@ -205,14 +207,14 @@ internal static class NewReleasesScenarios
             var before = requests.Count;
             preloader.Kick();
             await Task.Delay(TimeSpan.FromSeconds(4));
-            Assert(requests.Count == before, $"A second pass within a day asks TMDB for nothing: {requests.Count - before} request(s)");
+            Assert(requests.Count == before, $"A second pass within a day asks TMDB for nothing, not even for the series whose refresh failed: {requests.Count - before} request(s)");
         }
         finally
         {
             await preloader.StopAsync(default);
         }
 
-        Console.WriteLine("PASS: New Releases preload (nr.t1): a returning series gets its new season once a day, an ended one is left, an old one stores its status");
+        Console.WriteLine("PASS: New Releases preload (nr.t1): a returning series gets its new season once a day, an ended one is left, an old one stores its status, a failed one waits a day");
     }
 
     /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
