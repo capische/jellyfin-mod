@@ -218,6 +218,9 @@ public static class PlaceholderBackfill
         return idle < BusyInterval ? BusyInterval : idle;
     }
 
+    /// <summary>The libraries whose never-refreshed placeholders this process requeued already, after their first complete sync.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> RequeuedLibraries = new();
+
     /// <summary>
     /// Runs one batch over every TV and movie library that needs it, unless one already runs (then null: never two at once).
     /// Libraries with the switch off only remove stale placeholders.
@@ -240,10 +243,15 @@ public static class PlaceholderBackfill
                 {
                     if (service.NeedsSync(libraries[index]))
                         plans.Add(await service.SyncBatchAsync(libraries[index], cancellationToken).ConfigureAwait(false));
-                    var requeued = PlaceholderItems.RequeueUnrefreshed(library, libraries[index]);
-                    if (requeued > 0)
-                        logger.LogInformation("JellyfinMod queued the metadata and image refresh again of {Count} placeholder item(s) Jellyfin never refreshed in library {Library}",
-                            requeued, libraries[index]);
+                    // Once per process and library, after its first complete sync: the requeue lists every item of four kinds, too
+                    // much for every backfill run (review P3-7); a restart is what drops the refreshes it requeues.
+                    if (!service.NeedsSync(libraries[index]) && RequeuedLibraries.TryAdd(libraries[index], 0))
+                    {
+                        var requeued = PlaceholderItems.RequeueUnrefreshed(library, libraries[index]);
+                        if (requeued > 0)
+                            logger.LogInformation("JellyfinMod queued the metadata and image refresh again of {Count} placeholder item(s) Jellyfin never refreshed in library {Library}",
+                                requeued, libraries[index]);
+                    }
                 }
                 catch (KeyNotFoundException)
                 {
