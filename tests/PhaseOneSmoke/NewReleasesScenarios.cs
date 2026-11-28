@@ -148,8 +148,12 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton<HomeRowsCache>();
         builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
-        builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
-            ? new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));
+        builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name switch
+        {
+            "GetBaseItemDto" => new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },
+            "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => new BaseItemDto { Id = item.Id, Name = item.Name }).ToList(),
+            _ => null
+        }));
         var http = new BoundaryHttpFactory();
         var configuration = new PluginConfiguration { TmdbReadAccessToken = "private-test-token" };
         builder.Services.AddTransient(_ => new TmdbClient(http, () => configuration, NullLogger<TmdbClient>.Instance));

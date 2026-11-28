@@ -187,7 +187,7 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             ImageTypeLimit = 1, ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb]
         };
         // Each card's item DTO is made only for the cards that are kept, after the de-duplication and the limit (review P2).
-        var cards = new List<(NewReleaseCard Card, Func<BaseItemDto> Item)>();
+        var cards = new List<(NewReleaseCard Card, BaseItem Item, Series? SeasonOf)>();
         foreach (var plan in plans)
         {
             var series = plan.Series;
@@ -200,25 +200,8 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 var first = plan.InSeason.OrderBy(row => row.Episode).First(row => row.AirDate is not null).AirDate!.Value.Date;
                 var dated = DateTime.TryParseExact(plan.Listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None,
                     out var seasonDate) ? seasonDate : first;
-                BaseItemDto SeasonDto()
-                {
-                    var seasonDto = dto.GetBaseItemDto(seasonItem, options, user);
-                    // A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the
-                    // series' (NEW-RELEASES.md §4), as a season card on Home does.
-                    if (seasonDto.SeriesPrimaryImageTag is null && (seasonDto.ImageTags is null || !seasonDto.ImageTags.ContainsKey(ImageType.Primary)) &&
-                        // No user: only the image tag is wanted, and a user would count the whole series' played episodes.
-                        dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] })
-                            .ImageTags?.TryGetValue(ImageType.Primary, out var poster) == true)
-                    {
-                        seasonDto.SeriesPrimaryImageTag = poster;
-                        seasonDto.SeriesId ??= series.Id;
-                    }
-
-                    return seasonDto;
-                }
-
                 cards.Add((new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
-                    plan.EpisodeCount, null!) { SeriesIds = copies }, SeasonDto));
+                    plan.EpisodeCount, null!) { SeriesIds = copies }, seasonItem, series));
                 continue;
             }
 
@@ -226,14 +209,17 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             var row = plan.Episode;
             cards.Add((new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
                 Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, null!) { SeriesIds = copies },
-                () => dto.GetBaseItemDto(episodeItem, options, user)));
+                episodeItem, null));
         }
 
         // One card per show also across copies of it in two libraries: the newest.
         var ordered = cards.OrderByDescending(card => card.Card.SortDate, StringComparer.Ordinal)
             .ThenBy(card => card.Card.SeriesName, StringComparer.OrdinalIgnoreCase).ThenBy(card => card.Card.SeriesId)
             .DistinctBy(card => ShowKey(bySeries[card.Card.SeriesId])).ToList();
-        var kept = ordered.Select(card => card.Card with { Item = card.Item() }).ToList();
+        // Every kept card's DTO in one call; each item was already read as the user (nr.t2 speed, 2026-11-28).
+        var dtos = dto.GetBaseItemDtos(ordered.Select(card => card.Item).ToList(), options, user, skipVisibilityCheck: true);
+        var kept = ordered.Select((card, index) => card.Card with { Item = card.SeasonOf is { } owner ? WithSeriesPoster(dtos[index], owner) : dtos[index] })
+            .ToList();
         timing.Mark("cards");
         logger?.LogDebug("JellyfinMod New Releases for {User}: {Timing}", user.Id, timing.Header());
         return new NewReleasesBuild(new NewReleasesResult(ordered.Count, kept)
@@ -296,6 +282,24 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
         }
 
         return furthest;
+    }
+
+    /// <summary>
+    /// A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the series'
+    /// (NEW-RELEASES.md §4), as a season card on Home does.
+    /// </summary>
+    private BaseItemDto WithSeriesPoster(BaseItemDto seasonDto, Series series)
+    {
+        if (seasonDto.SeriesPrimaryImageTag is null && (seasonDto.ImageTags is null || !seasonDto.ImageTags.ContainsKey(ImageType.Primary)) &&
+            // No user: only the image tag is wanted, and a user would count the whole series' played episodes.
+            dto.GetBaseItemDto(series, new DtoOptions { Fields = [], ImageTypeLimit = 1, ImageTypes = [ImageType.Primary] })
+                .ImageTags?.TryGetValue(ImageType.Primary, out var poster) == true)
+        {
+            seasonDto.SeriesPrimaryImageTag = poster;
+            seasonDto.SeriesId ??= series.Id;
+        }
+
+        return seasonDto;
     }
 
     /// <summary>Milliseconds per step, as a Server-Timing header value.</summary>
