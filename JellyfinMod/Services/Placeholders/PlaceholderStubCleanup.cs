@@ -18,10 +18,14 @@ namespace JellyfinMod.Services.Placeholders;
 /// items of the removed stubs and folders. Nothing else is ever touched: a <c>.disc</c> without the marker, a link, a file over
 /// 4 KB, a folder with anything left in it, a library folder, and an empty folder the clean-up did not empty itself (the user's
 /// own empty season folders on a production copy, 2026-11-25: only folders a removed stub was in, or a title folder whose
-/// season folders it dropped, are ever deleted). Done once: recorded in the configuration; a run that could not remove
-/// every stub runs again at the next start, and until then the title source still never takes a marked stub for media.
+/// season folders it dropped, are ever deleted). A folder that is itself a configured library location, under whatever name,
+/// is never deleted either: folders are compared by filesystem identity (device and inode, links followed by the kernel), never
+/// by path (review P1, 2026-11-28), and a run that cannot identify every location drops no folder at all (off Linux, every
+/// run: the identity is read with statx). Done once: recorded in the configuration; a run that could not remove every stub runs
+/// again at the next start, and until then the title source still never takes a marked stub for media.
 /// </summary>
-public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<PlaceholderStubCleanup> logger) : IHostedService
+public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInspector files, ILogger<PlaceholderStubCleanup> logger)
+    : IHostedService
 {
     /// <summary>The first line of every stub the stubs line wrote; a file without it is never the plugin's.</summary>
     public const string Marker = "<!-- JellyfinMod placeholder v1 -->";
@@ -34,8 +38,11 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
 
     private static readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Every library location, read at the start of a run (<see cref="HoldsLibraryRoot"/>).</summary>
-    private string[] libraryRoots = [];
+    /// <summary>
+    /// The identity of every configured library location, read at the start of a run; null when one could not be identified, and
+    /// then the run drops no folder (<see cref="IsLibraryLocation"/>).
+    /// </summary>
+    private HashSet<string>? locationIds;
 
     /// <summary>Whether the clean-up has run (or had nothing to do); until then no placeholder item is made.</summary>
     public static bool IsDone => Finished.Task.IsCompleted;
@@ -123,11 +130,25 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     {
         int removed = 0, failed = 0;
         var folders = library.GetVirtualFolders() ?? [];
-        // Every configured library location, of every library, by its real path (links followed) and as written: a folder that
-        // is one, or holds one, is never dropped, even when another library's walk reaches it as a title (overlapping locations,
-        // or a location that is a link into another library's folder; review P1, 2026-11-28).
-        libraryRoots = folders.SelectMany(folder => folder.Locations ?? []).Where(path => !string.IsNullOrWhiteSpace(path))
-            .SelectMany(path => new[] { RealPath(path), Normalize(path) }).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        // Every configured location of every library, by filesystem identity: a folder that is one is never dropped, whatever name
+        // another library's walk reaches it by (overlapping locations, a link, a bind mount; review P1, 2026-11-28). A folder that
+        // holds one is never empty, so it never goes either. The location is stat'ed as written, so the kernel resolves its links
+        // and "..". One that cannot be identified leaves every folder of this run in place; the marked stubs still go.
+        locationIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var location in folders.SelectMany(folder => folder.Locations ?? []).Where(path => !string.IsNullOrWhiteSpace(path)))
+        {
+            if (files.TryGetDirectoryId(location, out var id))
+            {
+                locationIds.Add(id);
+                continue;
+            }
+
+            logger.LogInformation("JellyfinMod could not identify the library location {Location}; it removes its old placeholder stubs but leaves every folder of them",
+                location);
+            locationIds = null;
+            break;
+        }
+
         foreach (var folder in folders)
         {
             if (folder.CollectionType is not (CollectionTypeOptions.tvshows or CollectionTypeOptions.movies)) continue;
@@ -209,74 +230,22 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         return here;
     }
 
-    /// <summary>A path without a trailing separator, made absolute.</summary>
-    private static string Normalize(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-
     /// <summary>
-    /// A path's real location: every link along it followed, component by component, as the filesystem resolves it; null when it
-    /// cannot be resolved (a loop, a broken link, an error).
+    /// Whether a folder is a configured library location, by device and inode; a folder whose identity cannot be read counts as
+    /// one, and so does every folder of a run that could not identify every location, so it stays.
     /// </summary>
-    internal static string? RealPath(string path)
-    {
-        try
-        {
-            var full = Path.GetFullPath(path);
-            var root = Path.GetPathRoot(full) ?? string.Empty;
-            var current = root;
-            var parts = new Queue<string>(full[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries));
-            var hops = 0;
-            while (parts.Count > 0)
-            {
-                var next = Path.Combine(current, parts.Dequeue());
-                if (new DirectoryInfo(next).LinkTarget is { } target)
-                {
-                    if (++hops > 40) return null;
-                    var resolved = Path.GetFullPath(target, current);
-                    var resolvedRoot = Path.GetPathRoot(resolved) ?? string.Empty;
-                    parts = new Queue<string>(resolved[resolvedRoot.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
-                        .Concat(parts));
-                    current = resolvedRoot;
-                    continue;
-                }
-
-                current = next;
-            }
-
-            return Path.TrimEndingDirectorySeparator(current);
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            _ = error;
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Whether a folder is a configured library location or holds one, by real path and ignoring case to stay on the safe side;
-    /// a folder whose real path cannot be read counts as one, so it stays.
-    /// </summary>
-    private bool HoldsLibraryRoot(string folder)
-    {
-        var real = RealPath(folder);
-        if (real is null) return true;
-        foreach (var path in new[] { real, Normalize(folder) })
-        {
-            if (libraryRoots.Any(root => root.Equals(path, StringComparison.OrdinalIgnoreCase) ||
-                root.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
-                return true;
-        }
-
-        return false;
-    }
+    private bool IsLibraryLocation(string folder) =>
+        locationIds is null || !files.TryGetDirectoryId(folder, out var id) || locationIds.Contains(id);
 
     /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it; true when it was removed.</summary>
     private bool DropFolder(string folder)
     {
         try
         {
-            if (HoldsLibraryRoot(folder))
+            if (IsLibraryLocation(folder))
             {
-                logger.LogInformation("JellyfinMod left the folder {Folder} of its old stubs: it is a library location", folder);
+                // Said once for the whole run when a location could not be identified (RemoveAll).
+                if (locationIds is not null) logger.LogInformation("JellyfinMod left the folder {Folder} of its old stubs: it is, or may be, a library location", folder);
                 return false;
             }
 
