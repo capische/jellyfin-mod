@@ -178,9 +178,11 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         if (request.Ids is not { Length: <= MaxCastIds } ids || library is null) return BadRequest();
         var cast = new Dictionary<string, string>(StringComparer.Ordinal);
         if (ids.Length == 0) return cast;
-        // Jellyfin's own visibility, as /Items applies it for this user.
+        // Jellyfin's own visibility for one item by id, as its /Items/{id} applies it: the item's ratings and tags, its parents' and
+        // the user's library access (IsVisibleStandalone). An ids query skips the user's library filter, so IsVisible alone let a
+        // user limited to some libraries read the cast of a title in another (review P1, 2026-11-28).
         var items = library.GetItemList(new InternalItemsQuery(user) { ItemIds = ids.Distinct().ToArray() })
-            .Where(item => item.IsVisible(user)).ToArray();
+            .Where(item => item.IsVisibleStandalone(user)).ToArray();
         var people = library.GetPeopleByItems(items.Where(item => item.SupportsPeople).Select(item => item.Id).ToArray());
         IEnumerable<PersonInfo> Actors(BaseItem item) => (people.GetValueOrDefault(item.Id) ?? [])
             .Where(person => person.Type == Jellyfin.Data.Enums.PersonKind.Actor)
