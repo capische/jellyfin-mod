@@ -28,7 +28,12 @@ public sealed record NewReleaseCard(
     [property: JsonPropertyName("seriesName")] string SeriesName,
     [property: JsonPropertyName("title")] string? Title,
     [property: JsonPropertyName("episodeCount")] int EpisodeCount,
-    [property: JsonPropertyName("item")] BaseItemDto Item);
+    [property: JsonPropertyName("item")] BaseItemDto Item)
+{
+    /// <summary>Every series item of the show the user may use (one per library holding a copy), <c>seriesId</c> among them.</summary>
+    [JsonPropertyName("seriesIds")]
+    public IReadOnlyList<Guid> SeriesIds { get; init; } = [];
+}
 
 /// <summary>An episode of a watched show still to air: no Jellyfin item yet, so the series and the numbers stand for it.</summary>
 public sealed record UpcomingEpisode(

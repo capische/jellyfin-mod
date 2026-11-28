@@ -4,8 +4,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Jellyfin.Data;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using JellyfinMod;
 using JellyfinMod.Api;
 using JellyfinMod.Data;
@@ -44,6 +46,8 @@ internal static class NewReleasesScenarios
         var viewer = new User("viewer", "auth", "reset") { Id = Guid.NewGuid() };
         var other = new User("other", "auth", "reset") { Id = Guid.NewGuid() };
         var blocked = new User("blocked", "auth", "reset") { Id = Guid.NewGuid() };
+        // Reads the library, but a later episode of a show it watches carries a tag it may not see (review P1, 2026-11-28).
+        var tagged = new User("tagged", "auth", "reset") { Id = Guid.NewGuid() };
         var tv = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         var root = new Root(blocked.Id, [tv]);
         var items = new Dictionary<Guid, BaseItem>();
@@ -55,8 +59,10 @@ internal static class NewReleasesScenarios
             "GetNewItemId" => ItemId((string)args![0]!, (Type)args[1]!),
             "GetItemList" when args?[0] is InternalItemsQuery { IsPlayed: true } query =>
                 played.GetValueOrDefault(query.User!.Id)?.Cast<BaseItem>().ToList() ?? [],
+            // As Jellyfin's own query does for a user: an item carrying one of the user's blocked tags is left out.
             "GetItemList" when args?[0] is InternalItemsQuery { ItemIds.Length: > 0 } byIds =>
-                byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>().ToList(),
+                byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>()
+                    .Where(item => byIds.User is not { } user || !item.Tags.Intersect(user.GetPreference(PreferenceKind.BlockedTags)).Any()).ToList(),
             "GetItemList" when args?[0] is InternalItemsQuery { ParentId: var parent } && parent != Guid.Empty =>
                 items.Values.OfType<Season>().Where(season => season.SeriesId == parent).Cast<BaseItem>().ToList(),
             "GetItemList" => new List<BaseItem>(),
@@ -65,7 +71,7 @@ internal static class NewReleasesScenarios
             _ => null
         });
         var users = Stub<IUserManager>.Create((method, args) => method.Name == "GetUserById"
-            ? new[] { viewer, other, blocked }.FirstOrDefault(user => user.Id == (Guid)args![0]!) : null);
+            ? new[] { viewer, other, blocked, tagged }.FirstOrDefault(user => user.Id == (Guid)args![0]!) : null);
         var localization = Stub<ILocalizationManager>.Create((_, _) => null);
         var tmdbRequests = new ConcurrentQueue<string>();
         var dbPath = Path.Combine(folder, "new-releases.db");
@@ -143,7 +149,7 @@ internal static class NewReleasesScenarios
         http.BaseAddress = new Uri(address);
 
         await PreloadAsync(app.Services, dbPath, tv.Id, today, tmdbRequests);
-        await EndpointAsync(address, dbPath, tv.Id, today, viewer, other, blocked, items, played);
+        await EndpointAsync(address, dbPath, tv.Id, today, viewer, other, blocked, tagged, items, played);
     }
 
     /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
@@ -223,7 +229,7 @@ internal static class NewReleasesScenarios
     }
 
     /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
-    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, DateTime today, User viewer, User other, User blocked,
+    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, DateTime today, User viewer, User other, User blocked, User tagged,
         Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played)
     {
         var seriesIds = new List<Guid>();
@@ -261,6 +267,8 @@ internal static class NewReleasesScenarios
         var weekly = MakeSeries("JellyfinMod NR Weekly");
         var unwatched = MakeSeries("JellyfinMod NR Unwatched");
         var caughtUp = MakeSeries("JellyfinMod NR Caught Up");
+        var renumbered = MakeSeries("JellyfinMod NR Renumbered");
+        var restricted = MakeSeries("JellyfinMod NR Restricted");
         // (series, tmdb, season, episode, air date offset, on disk). Full: season 1 on disk and watched, seasons 2 and 3 out in full,
         // the third with no season date at TMDB. Weekly: season 2 airing, episode 3 today, 4 and 5 to come, a special yesterday.
         // Unwatched: aired, nothing played. Caught up: every aired episode played (Trakt marks placeholders played).
@@ -273,7 +281,12 @@ internal static class NewReleasesScenarios
             (weekly, 9202, 2, 1, -14, false), (weekly, 9202, 2, 2, -7, false), (weekly, 9202, 2, 3, 0, false),
             (weekly, 9202, 2, 4, 7, false), (weekly, 9202, 2, 5, 14, false),
             (unwatched, 9203, 1, 1, -30, false), (unwatched, 9203, 1, 2, -23, false),
-            (caughtUp, 9204, 1, 1, -30, false), (caughtUp, 9204, 1, 2, -23, false)
+            (caughtUp, 9204, 1, 1, -30, false), (caughtUp, 9204, 1, 2, -23, false),
+            // Renumbered: season 2 holds three aired rows while TMDB counts two (a leftover after a renumbering): not out in full.
+            (renumbered, 9206, 1, 1, -200, true), (renumbered, 9206, 2, 1, -50, false), (renumbered, 9206, 2, 2, -45, false),
+            (renumbered, 9206, 2, 3, -40, false),
+            // Restricted: an allowed pilot on disk, and an aired second episode with a tag the tagged user may not see.
+            (restricted, 9207, 1, 1, -20, true), (restricted, 9207, 1, 2, -10, false)
         };
         await using (var database = new ModDbContext(dbPath))
         {
@@ -281,7 +294,8 @@ internal static class NewReleasesScenarios
             {
                 var tmdb = group.First().Tmdb;
                 var seasons = group.Where(row => row.Season > 0).GroupBy(row => row.Season).Select(season => new TmdbSeason(season.Key, $"Season {season.Key}",
-                    season.Count(), group.Key == full && season.Key == 3 ? null : Day(today.AddDays(season.Min(row => row.Offset))), null)).ToArray();
+                    group.Key == renumbered && season.Key == 2 ? season.Count() - 1 : season.Count(),
+                    group.Key == full && season.Key == 3 ? null : Day(today.AddDays(season.Min(row => row.Offset))), null)).ToArray();
                 // The weekly series is found through its binding alone, as most library series are (no selected copy of their own).
                 var bindingOnly = group.Key == weekly;
                 var entry = new Entry
@@ -318,6 +332,8 @@ internal static class NewReleasesScenarios
             .Single(episode => episode.SeriesId == series.Id && episode.ParentIndexNumber == season && episode.IndexNumber == number);
         played[viewer.Id] = [Find(full, 1, 1), Find(full, 1, 3), Find(weekly, 1, 1), Find(weekly, 1, 2), Find(caughtUp, 1, 1), Find(caughtUp, 1, 2)];
         played[blocked.Id] = [Find(weekly, 1, 2)];
+        played[viewer.Id].Add(Find(renumbered, 1, 1));
+        played[tagged.Id] = [Find(restricted, 1, 1)];
 
         using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
         using (var refused = await anonymous.GetAsync("/JellyfinMod/Home/NewReleases"))
@@ -335,13 +351,14 @@ internal static class NewReleasesScenarios
 
         var answer = await Read(viewer, "");
         var cards = answer.GetProperty("items").EnumerateArray().ToArray();
-        Assert(answer.GetProperty("total").GetInt32() == 2 && cards.Length == 2,
+        Assert(answer.GetProperty("total").GetInt32() == 3 && cards.Length == 3,
             $"The viewer gets one card for each watched show with something new, and none for the unwatched or caught-up show: {answer}");
         var first = cards[0];
         Assert(first.GetProperty("seriesId").Id() == weekly.Id && first.GetProperty("kind").GetString() == "episode" &&
             first.GetProperty("seasonNumber").GetInt32() == 2 && first.GetProperty("episodeNumber").GetInt32() == 3 &&
             first.GetProperty("airDate").GetString() == Day(today) && first.GetProperty("itemId").Id() == Find(weekly, 2, 3).Id &&
-            first.GetProperty("item").GetProperty("Id").Id() == Find(weekly, 2, 3).Id,
+            first.GetProperty("item").GetProperty("Id").Id() == Find(weekly, 2, 3).Id &&
+            first.GetProperty("seriesIds").EnumerateArray().Select(value => value.Id()).SequenceEqual([weekly.Id]),
             $"A weekly series gives its latest aired episode not on disk, aired today, as an episode card drawn from its placeholder, newest first: {first}");
         var second = cards[1];
         var seasonThree = ItemId(PlaceholderItems.SeasonPath(full.Id, 3), typeof(Season));
@@ -352,17 +369,21 @@ internal static class NewReleasesScenarios
         Assert(second.GetProperty("airDate").GetString() == Day(today.AddDays(-20)) && second.GetProperty("sortDate").GetString() == Day(today.AddDays(-6)),
             $"With no season date at TMDB the card is dated by its first episode, and ordered by its last: {second}");
         Assert(!answer.TryGetProperty("upcoming", out _), "Upcoming episodes are left out unless asked for");
+        var third = cards[2];
+        Assert(third.GetProperty("seriesId").Id() == renumbered.Id && third.GetProperty("kind").GetString() == "episode" &&
+            third.GetProperty("seasonNumber").GetInt32() == 2 && third.GetProperty("episodeNumber").GetInt32() == 3,
+            $"A season whose listed episodes outnumber TMDB's count is not out in full: its latest aired episode is the card: {third}");
 
         var calendar = await Read(viewer, "?limit=0&upcoming=true");
         var soon = calendar.GetProperty("upcoming").EnumerateArray().ToArray();
-        Assert(calendar.GetProperty("items").GetArrayLength() == 2 && soon.Length == 2 &&
+        Assert(calendar.GetProperty("items").GetArrayLength() == 3 && soon.Length == 2 &&
             soon.All(item => item.GetProperty("seriesId").Id() == weekly.Id && item.GetProperty("seasonNumber").GetInt32() == 2) &&
             soon[0].GetProperty("episodeNumber").GetInt32() == 4 && soon[0].GetProperty("airDate").GetString() == Day(today.AddDays(7)) &&
             soon[1].GetProperty("episodeNumber").GetInt32() == 5,
             $"Upcoming episodes appear only with upcoming=true, oldest first, and never as cards: {calendar}");
 
         var capped = await Read(viewer, "?limit=1");
-        Assert(capped.GetProperty("total").GetInt32() == 2 && capped.GetProperty("items").GetArrayLength() == 1,
+        Assert(capped.GetProperty("total").GetInt32() == 3 && capped.GetProperty("items").GetArrayLength() == 1,
             "limit caps the cards and total still counts them all");
 
         // Playing S3E1 starts the newest season: it becomes an episode card for its latest aired episode not on disk.
@@ -379,7 +400,18 @@ internal static class NewReleasesScenarios
         Assert((await Read(blocked, "")).GetProperty("total").GetInt32() == 0,
             "A user without access to the library gets no card from it, even with a play in it");
 
-        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays and access");
+        // An allowed pilot reveals no later episode the user may not see (review P1): with the tag the card is there, once the user
+        // blocks the tag it is gone, and the episode's title is nowhere in the answer.
+        Find(restricted, 1, 2).Tags = ["jfmod-nr-hidden"];
+        var open = await Read(tagged, "?limit=0&upcoming=true");
+        Assert(open.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == restricted.Id),
+            $"With nothing blocked, the restricted show's second episode is a card: {open}");
+        tagged.SetPreference(PreferenceKind.BlockedTags, ["jfmod-nr-hidden"]);
+        var hidden = await Read(tagged, "?limit=0&upcoming=true");
+        Assert(hidden.GetProperty("total").GetInt32() == 0 && !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal),
+            $"A later episode the user may not see gives no card and no title, though the pilot in the same library is allowed: {hidden}");
+
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access");
     }
 
     private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);

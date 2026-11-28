@@ -69,7 +69,8 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         // (EntryBindings; most library series have no selected copy of their own), or the plugin's own file-less series item (its
         // path names the TMDB id and the library); in a library this user can read.
         // One read for every series, not one by id each.
-        var seriesItems = library.GetItemList(new InternalItemsQuery
+        // Read as the user: a series the user may not see (a rating, a tag) gives no card and no upcoming episode.
+        var seriesItems = library.GetItemList(new InternalItemsQuery(user)
             {
                 ItemIds = furthest.Keys.ToArray(), GroupByPresentationUniqueKey = false,
                 DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
@@ -100,28 +101,39 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         }
 
         timing.Mark("entries");
+        // Access once per library (review P2, 2026-11-28), and no library whose placeholders are turned off: its cards would be stale
+        // items an administrator has not removed yet, and its upcoming episodes have no items at all (NEW-RELEASES.md §3, API.md).
+        var disabled = PlaceholderSettings.DisabledLibraries();
+        var usable = new Dictionary<Guid, bool>();
+        bool Usable(Guid? libraryId)
+        {
+            if (libraryId is not { } id || disabled.Contains(id)) return false;
+            if (!usable.TryGetValue(id, out var allowed)) usable[id] = allowed = access.CanUseLibrary(user, "series", id);
+            return allowed;
+        }
+
         foreach (var seriesId in bySeries.Keys.ToArray())
-            if (!access.CanUseLibrary(user, "series", bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
+            if (!Usable(bySeries[seriesId].TargetLibraryId)) bySeries.Remove(seriesId);
+        timing.Mark("access");
         var entryIds = bySeries.Values.Select(entry => entry.Id).Distinct().ToArray();
         // The furthest play is the show's, across its series items (a show in two libraries, played in both): an episode watched in
         // one copy is never new in the other (review P3, 2026-11-28).
         var showFurthest = bySeries.GroupBy(pair => ShowKey(pair.Value))
             .ToDictionary(group => group.Key, group => group.Max(pair => furthest[pair.Key]));
+        // Every series item of a show the user may use, so the browser matches either copy against Continue Watching (review P2).
+        var showSeries = bySeries.GroupBy(pair => ShowKey(pair.Value))
+            .ToDictionary(group => group.Key, group => (IReadOnlyList<Guid>)group.Select(pair => pair.Key).Distinct().ToList());
         var episodes = (await database.Episodes.AsNoTracking().Where(episode => entryIds.Contains(episode.EntryId) && episode.SeasonNumber > 0)
-                .Select(episode => new Row(episode.EntryId, episode.SeasonNumber, episode.EpisodeNumber, episode.Title, episode.AirDate,
-                    episode.State))
+                .Select(episode => new Row(episode.EntryId, episode.TmdbId, episode.SeasonNumber, episode.EpisodeNumber, episode.Title,
+                    episode.AirDate, episode.State))
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
             .GroupBy(row => row.EntryId).ToDictionary(group => group.Key, group => group.ToList());
         timing.Mark("episodes");
 
-        // 3. The rules of §2, one card per show.
+        // 3. The rules of §2, one plan per show: first which season and episode, then (in one read) the season-card candidates' TMDB
+        // counts and dates, then (in one user-scoped read) whether the user may see each card's item.
         var today = DateTime.UtcNow.Date;
-        var options = new DtoOptions
-        {
-            Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.Overview],
-            ImageTypeLimit = 1, ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb]
-        };
-        var cards = new List<NewReleaseCard>();
+        var plans = new List<Plan>();
         var soon = new List<UpcomingEpisode>();
         foreach (var (seriesId, entry) in bySeries)
         {
@@ -136,17 +148,55 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
             if (candidates.Count == 0) continue;
             var season = candidates.Max(row => row.Season);
             var inSeason = rows.Where(row => row.Season == season).ToList();
+            var episode = candidates.Where(row => row.Season == season).OrderByDescending(row => row.AirDate).ThenByDescending(row => row.Episode).First();
             // A season card needs the season untouched and every listed episode aired; only then are its TMDB count and date read.
-            var candidate = last.Season < season && inSeason.All(row => row.State != FileState.OnDisk && Aired(row, today));
-            var listed = candidate ? await SeasonAsync(entry.Id, season, cancellationToken).ConfigureAwait(false) : null;
-            var full = listed is { EpisodeCount: > 0 } && inSeason.Count >= listed.Value.EpisodeCount;
-            var latest = inSeason.Where(row => Aired(row, today)).Max(row => row.AirDate!.Value.Date);
-            if (full)
+            var seasonCandidate = last.Season < season && inSeason.All(row => row.State != FileState.OnDisk && Aired(row, today));
+            plans.Add(new Plan(seriesId, entry, series, season, inSeason, episode, seasonCandidate));
+        }
+
+        var listedSeasons = await SeasonsAsync(plans.Where(plan => plan.SeasonCandidate).Select(plan => (plan.Entry.Id, plan.Season)).ToList(),
+            cancellationToken).ConfigureAwait(false);
+        timing.Mark("seasons");
+        foreach (var plan in plans)
+        {
+            // Out in full: the distinct episodes TMDB lists for the season are exactly as many as its episode count (review P2: a
+            // leftover row after a renumbering must not make a season look complete).
+            (int EpisodeCount, string? AirDate)? listed = listedSeasons.TryGetValue((plan.Entry.Id, plan.Season), out var found) ? found : null;
+            var tmdbEpisodes = plan.InSeason.Where(row => row.TmdbId > 0).Select(row => row.Episode).Distinct().Count();
+            plan.Full = plan.SeasonCandidate && listed is { EpisodeCount: > 0 } && tmdbEpisodes == listed.Value.EpisodeCount;
+            plan.Listed = listed;
+            plan.ItemId = plan.Full
+                ? library.GetNewItemId(PlaceholderItems.SeasonPath(plan.Series.Id, plan.Season), typeof(Season))
+                : library.GetNewItemId(PlaceholderItems.EpisodePath(plan.Series.Id, plan.Episode.Season, plan.Episode.Episode), typeof(JellyfinEpisode));
+        }
+
+        // The items this user may see, as Jellyfin's own queries decide (library, parental rating, blocked and allowed tags): a play
+        // on an allowed pilot never reveals a later episode the user may not see (review P1, 2026-11-28).
+        var visible = plans.Count == 0 ? new Dictionary<Guid, BaseItem>() : library.GetItemList(new InternalItemsQuery(user)
             {
-                if (SeasonItem(series, season) is not { } seasonItem) continue;
-                var first = inSeason.OrderBy(row => row.Episode).First(row => row.AirDate is not null).AirDate!.Value.Date;
-                var dated = DateTime.TryParseExact(listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var seasonDate)
-                    ? seasonDate : first;
+                ItemIds = plans.Select(plan => plan.ItemId).ToArray(), GroupByPresentationUniqueKey = false,
+                DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+            }).DistinctBy(item => item.Id).ToDictionary(item => item.Id);
+        timing.Mark("visible");
+
+        var options = new DtoOptions
+        {
+            Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.Overview],
+            ImageTypeLimit = 1, ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb]
+        };
+        var cards = new List<NewReleaseCard>();
+        foreach (var plan in plans)
+        {
+            var series = plan.Series;
+            var copies = showSeries[ShowKey(plan.Entry)];
+            var latest = plan.InSeason.Where(row => Aired(row, today)).Max(row => row.AirDate!.Value.Date);
+            if (plan.Full)
+            {
+                // The placeholder season, else the series' own season of that number, if the user may see it.
+                if ((visible.GetValueOrDefault(plan.ItemId) ?? RealSeason(user, series, plan.Season)) is not { } seasonItem) continue;
+                var first = plan.InSeason.OrderBy(row => row.Episode).First(row => row.AirDate is not null).AirDate!.Value.Date;
+                var dated = DateTime.TryParseExact(plan.Listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None,
+                    out var seasonDate) ? seasonDate : first;
                 var seasonDto = dto.GetBaseItemDto(seasonItem, options, user);
                 // A placeholder season has no poster of its own and Jellyfin gives it no series poster either: the card draws the
                 // series' (NEW-RELEASES.md §4), as a season card on Home does.
@@ -159,15 +209,16 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
                     seasonDto.SeriesId ??= series.Id;
                 }
 
-                cards.Add(new NewReleaseCard(seriesId, seasonItem.Id, "season", season, null, Day(dated), Day(latest), series.Name, null,
-                    inSeason.Count, seasonDto));
+                cards.Add(new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
+                    plan.InSeason.Count, seasonDto) { SeriesIds = copies });
                 continue;
             }
 
-            var episode = candidates.Where(row => row.Season == season).OrderByDescending(row => row.AirDate).ThenByDescending(row => row.Episode).First();
-            if (EpisodeItem(series, episode.Season, episode.Episode) is not { } episodeItem) continue;
-            cards.Add(new NewReleaseCard(seriesId, episodeItem.Id, "episode", season, episode.Episode, Day(episode.AirDate!.Value),
-                Day(episode.AirDate!.Value), series.Name, NullIfEmpty(episode.Title), inSeason.Count, dto.GetBaseItemDto(episodeItem, options, user)));
+            if (visible.GetValueOrDefault(plan.ItemId) is not { } episodeItem) continue;
+            var row = plan.Episode;
+            cards.Add(new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
+                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.InSeason.Count, dto.GetBaseItemDto(episodeItem, options, user))
+                { SeriesIds = copies });
         }
 
         timing.Mark("cards");
@@ -209,33 +260,58 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         ? "tmdb:" + entry.TmdbId.ToString(CultureInfo.InvariantCulture)
         : "entry:" + entry.Id.ToString("N");
 
-    /// <summary>A season's TMDB episode count and air date, read from its entry's stored metadata only when a season card needs them.</summary>
-    private async Task<(int EpisodeCount, string? AirDate)?> SeasonAsync(Guid entryId, int number, CancellationToken cancellationToken)
+    /// <summary>
+    /// The TMDB episode count and air date of each season-card candidate's season, from its entry's stored metadata, in one read
+    /// (review P2, 2026-11-28).
+    /// </summary>
+    private async Task<Dictionary<(Guid EntryId, int Season), (int EpisodeCount, string? AirDate)>> SeasonsAsync(
+        IReadOnlyList<(Guid EntryId, int Season)> wanted, CancellationToken cancellationToken)
     {
-        var json = await database.Entries.AsNoTracking().Where(entry => entry.Id == entryId).Select(entry => entry.MetadataJson)
-            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (json is null) return null;
-        try
+        var result = new Dictionary<(Guid EntryId, int Season), (int EpisodeCount, string? AirDate)>();
+        if (wanted.Count == 0) return result;
+        var ids = wanted.Select(item => item.EntryId).Distinct().ToArray();
+        var documents = await database.Entries.AsNoTracking().Where(entry => ids.Contains(entry.Id))
+            .Select(entry => new { entry.Id, entry.MetadataJson }).ToListAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var document in documents)
         {
-            using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("seasons", out var seasons) || seasons.ValueKind != JsonValueKind.Array) return null;
-            foreach (var season in seasons.EnumerateArray())
+            if (document.MetadataJson is null) continue;
+            var seasonsWanted = wanted.Where(item => item.EntryId == document.Id).Select(item => item.Season).ToHashSet();
+            try
             {
-                if (!season.TryGetProperty("number", out var value) || !value.TryGetInt32(out var seasonNumber) || seasonNumber != number) continue;
-                var count = season.TryGetProperty("episodeCount", out var episodes) && episodes.TryGetInt32(out var parsed) ? parsed : 0;
-                var date = season.TryGetProperty("airDate", out var aired) && aired.ValueKind == JsonValueKind.String ? aired.GetString() : null;
-                return (count, date);
+                using var json = JsonDocument.Parse(document.MetadataJson);
+                if (!json.RootElement.TryGetProperty("seasons", out var seasons) || seasons.ValueKind != JsonValueKind.Array) continue;
+                foreach (var season in seasons.EnumerateArray())
+                {
+                    if (!season.TryGetProperty("number", out var value) || !value.TryGetInt32(out var number) || !seasonsWanted.Contains(number)) continue;
+                    var count = season.TryGetProperty("episodeCount", out var episodes) && episodes.TryGetInt32(out var parsed) ? parsed : 0;
+                    var date = season.TryGetProperty("airDate", out var aired) && aired.ValueKind == JsonValueKind.String ? aired.GetString() : null;
+                    result[(document.Id, number)] = (count, date);
+                }
             }
+            catch (JsonException)
+            {
+            }
+        }
 
-            return null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
+        return result;
     }
 
-    private sealed record Row(Guid EntryId, int Season, int Episode, string Title, DateTime? AirDate, FileState State);
+    private sealed record Row(Guid EntryId, int TmdbId, int Season, int Episode, string Title, DateTime? AirDate, FileState State);
+
+    /// <summary>What one show's card will be, before its season facts and its item's visibility are read.</summary>
+    private sealed class Plan(Guid seriesId, SeriesEntry entry, Series series, int season, List<Row> inSeason, Row episode, bool seasonCandidate)
+    {
+        public Guid SeriesId { get; } = seriesId;
+        public SeriesEntry Entry { get; } = entry;
+        public Series Series { get; } = series;
+        public int Season { get; } = season;
+        public List<Row> InSeason { get; } = inSeason;
+        public Row Episode { get; } = episode;
+        public bool SeasonCandidate { get; } = seasonCandidate;
+        public bool Full { get; set; }
+        public (int EpisodeCount, string? AirDate)? Listed { get; set; }
+        public Guid ItemId { get; set; }
+    }
 
     /// <summary>Aired: TMDB's date on or before today's UTC date, the placeholders' own test (PlaceholderService.Items).</summary>
     private static bool Aired(Row row, DateTime today) => row.AirDate is { } date && date.Date <= today;
@@ -251,15 +327,10 @@ public sealed class HomeController(ModDbContext database, DatabaseInitializer re
         return parts is { Length: >= 2 } && Guid.TryParseExact(parts[^2], "N", out var id) ? id : null;
     }
 
-    /// <summary>The placeholder item of a missing episode under this series, as the placeholder sync makes it.</summary>
-    private BaseItem? EpisodeItem(Series series, int season, int episode) =>
-        library.GetItemById(library.GetNewItemId(PlaceholderItems.EpisodePath(series.Id, season, episode), typeof(JellyfinEpisode)));
-
-    /// <summary>The season's item: the placeholder season, else the series' own season of that number.</summary>
-    private BaseItem? SeasonItem(Series series, int number) =>
-        library.GetItemById(library.GetNewItemId(PlaceholderItems.SeasonPath(series.Id, number), typeof(Season))) as Season ??
-        library.GetItemList(new InternalItemsQuery
+    /// <summary>The series' own (real) season of that number, when the user may see it: the season card when no placeholder season is there.</summary>
+    private Season? RealSeason(Jellyfin.Database.Implementations.Entities.User user, Series series, int number) =>
+        library.GetItemList(new InternalItemsQuery(user)
         {
-            Parent = series, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false, GroupByPresentationUniqueKey = false
+            ParentId = series.Id, IncludeItemTypes = [BaseItemKind.Season], IsVirtualItem = false, GroupByPresentationUniqueKey = false
         }).OfType<Season>().FirstOrDefault(value => value.IndexNumber == number);
 }
