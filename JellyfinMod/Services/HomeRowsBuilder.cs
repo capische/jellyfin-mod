@@ -41,32 +41,15 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.Overview],
             EnableImages = true, ImageTypeLimit = 1, ImageTypes = ImageTypes
         };
-        IReadOnlyList<BaseItem> resumed = [];
-        if (resume)
-        {
-            // ItemsController.GetResumeItems, then PlaceholderFilter's Resume shape (a placeholder cannot be resumed).
-            var excluded = user.GetPreferenceValues<Guid>(PreferenceKind.LatestItemExcludes);
-            var ancestors = excluded.Length == 0 ? [] : library.GetUserRootFolder().GetChildren(user, true)
-                .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
-            resumed = library.GetItemsResult(new InternalItemsQuery(user)
-            {
-                OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], IsResumable = true, Limit = 12, Recursive = true,
-                DtoOptions = options, MediaTypes = [MediaType.Video], IsVirtualItem = false, CollapseBoxSetItems = false,
-                IncludeOwnedItems = true, EnableTotalRecordCount = false, AncestorIds = ancestors
-            }).Items.Where(item => !IsPlaceholder(item)).ToList();
-        }
-
-        timing.Mark("resume");
-        // TvShowsController.GetNextUp as jfmodPlaceholders=true asks it: placeholders kept for display.
-        IReadOnlyList<BaseItem> next = nextUp
-            ? tv.GetNextUp(new NextUpQuery
-            {
-                User = user, Limit = 24, EnableTotalRecordCount = false, NextUpDateCutoff = nextUpDateCutoff ?? DateTime.MinValue,
-                EnableResumable = false, EnableRewatching = rewatching
-            }, options).Items
-            : [];
-        timing.Mark("nextup");
-
+        // Resume and Next Up are independent reads: they run side by side (each step's own time in Server-Timing).
+        var resumeRead = Task.Run(() => Timed(() => Resume(user, resume, options)));
+        var nextRead = Task.Run(() => Timed(() => NextUp(user, nextUp, nextUpDateCutoff, rewatching, options)));
+        Task.WaitAll(resumeRead, nextRead);
+        var (resumed, resumeMs) = resumeRead.Result;
+        var (next, nextMs) = nextRead.Result;
+        timing.Add("resume", resumeMs);
+        timing.Add("nextup", nextMs);
+        timing.Mark("feeds");
         // When the user last played each show, from their most recently played episodes; a show cut off from a batch full of dated
         // plays is read on its own.
         var showPlayed = new Dictionary<Guid, DateTime>();
@@ -155,37 +138,10 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.ProviderIds],
             EnableImages = true, ImageTypeLimit = 1, ImageTypes = ImageTypes
         };
-        var found = new List<BaseItemDto>();
-        foreach (var libraryId in libraryIds.Where(readable.Contains).Distinct())
-        {
-            // UserLibraryController.GetLatestMedia: a group of more than one item is drawn as its parent, with the count.
-            var latest = views.GetLatestItems(new LatestItemsQuery
-            {
-                GroupItems = true, Limit = 16, ParentId = libraryId, User = user, IsPlayed = user.HidePlayedInLatest ? false : null,
-                IncludeItemTypes = []
-            }, options);
-            var resolved = new BaseItem[latest.Count];
-            var counts = new int[latest.Count];
-            for (var index = 0; index < latest.Count; index++)
-            {
-                var (parent, children) = (latest[index].Item1, latest[index].Item2);
-                resolved[index] = children[0];
-                if (parent is not null && (children.Count > 1 || parent is MediaBrowser.Controller.Entities.Audio.MusicAlbum))
-                {
-                    resolved[index] = parent;
-                    counts[index] = children.Count;
-                }
-            }
-
-            var dtos = dto.GetBaseItemDtos(resolved, options, user, skipVisibilityCheck: true);
-            for (var index = 0; index < dtos.Count; index++)
-            {
-                if (counts[index] > 0) dtos[index].ChildCount = counts[index];
-                // PlaceholderFilter's Latest shape: a placeholder is not newly added media.
-                if (resolved[index] is not Video { IsPlaceHolder: true } video || !PlaceholderItems.IsOwn(video.Path)) found.Add(dtos[index]);
-            }
-        }
-
+        // Each library's Latest is its own read: they run side by side, and their cards are kept in the asked order.
+        var reads = libraryIds.Where(readable.Contains).Distinct().Select(libraryId => Task.Run(() => Latest(user, libraryId, options))).ToArray();
+        Task.WaitAll(reads);
+        var found = reads.SelectMany(read => read.Result).ToList();
         timing.Mark("latest");
         var withFile = lean is { Available: true } ? WithFile(user, found, lean) : null;
         var onDisk = found.Where(item => item.IsPlaceHolder != true && (item.Type is not (BaseItemKind.Series or BaseItemKind.Season) ||
@@ -237,6 +193,72 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         return rows.SelectMany(row => new[] { row.SeriesId, row.SeasonId }).OfType<Guid>().Where(folders.Contains).ToHashSet();
     }
 
+    /// <summary>One library's Latest as UserLibraryController.GetLatestMedia answers it, placeholders left out.</summary>
+    private List<BaseItemDto> Latest(User user, Guid libraryId, DtoOptions options)
+    {
+        var found = new List<BaseItemDto>();
+        // UserLibraryController.GetLatestMedia: a group of more than one item is drawn as its parent, with the count.
+        var latest = views.GetLatestItems(new LatestItemsQuery
+        {
+            GroupItems = true, Limit = 16, ParentId = libraryId, User = user, IsPlayed = user.HidePlayedInLatest ? false : null,
+            IncludeItemTypes = []
+        }, options);
+        var resolved = new BaseItem[latest.Count];
+        var counts = new int[latest.Count];
+        for (var index = 0; index < latest.Count; index++)
+        {
+            var (parent, children) = (latest[index].Item1, latest[index].Item2);
+            resolved[index] = children[0];
+            if (parent is not null && (children.Count > 1 || parent is MediaBrowser.Controller.Entities.Audio.MusicAlbum))
+            {
+                resolved[index] = parent;
+                counts[index] = children.Count;
+            }
+        }
+
+        var dtos = dto.GetBaseItemDtos(resolved, options, user, skipVisibilityCheck: true);
+        for (var index = 0; index < dtos.Count; index++)
+        {
+            if (counts[index] > 0) dtos[index].ChildCount = counts[index];
+            // PlaceholderFilter's Latest shape: a placeholder is not newly added media.
+            if (resolved[index] is not Video { IsPlaceHolder: true } video || !PlaceholderItems.IsOwn(video.Path)) found.Add(dtos[index]);
+        }
+
+        return found;
+    }
+
+    /// <summary>ItemsController.GetResumeItems, then PlaceholderFilter's Resume shape (a placeholder cannot be resumed).</summary>
+    private IReadOnlyList<BaseItem> Resume(User user, bool resume, DtoOptions options)
+    {
+        if (!resume) return [];
+        var excluded = user.GetPreferenceValues<Guid>(PreferenceKind.LatestItemExcludes);
+        var ancestors = excluded.Length == 0 ? [] : library.GetUserRootFolder().GetChildren(user, true)
+            .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
+        return library.GetItemsResult(new InternalItemsQuery(user)
+        {
+            OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], IsResumable = true, Limit = 12, Recursive = true,
+            DtoOptions = options, MediaTypes = [MediaType.Video], IsVirtualItem = false, CollapseBoxSetItems = false,
+            IncludeOwnedItems = true, EnableTotalRecordCount = false, AncestorIds = ancestors
+        }).Items.Where(item => !IsPlaceholder(item)).ToList();
+    }
+
+    /// <summary>TvShowsController.GetNextUp as jfmodPlaceholders=true asks it: placeholders kept for display.</summary>
+    private IReadOnlyList<BaseItem> NextUp(User user, bool nextUp, DateTime? cutoff, bool rewatching, DtoOptions options) => nextUp
+        ? tv.GetNextUp(new NextUpQuery
+        {
+            User = user, Limit = 24, EnableTotalRecordCount = false, NextUpDateCutoff = cutoff ?? DateTime.MinValue,
+            EnableResumable = false, EnableRewatching = rewatching
+        }, options).Items
+        : [];
+
+    /// <summary>The value and how long it took, in milliseconds.</summary>
+    private static (T Value, long Milliseconds) Timed<T>(Func<T> read)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var value = read();
+        return (value, clock.ElapsedMilliseconds);
+    }
+
     private static bool IsPlaceholder(BaseItem item) => item is Video { IsPlaceHolder: true } video && PlaceholderItems.IsOwn(video.Path);
 
     private DateTime? LastPlayed(User user, BaseItem item) => userData.GetUserData(user, item)?.LastPlayedDate;
@@ -252,6 +274,10 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
         private readonly List<string> _steps = [];
         private long _last;
+
+        /// <summary>A step that ran beside others, with its own time.</summary>
+        public void Add(string step, long milliseconds) =>
+            _steps.Add(string.Create(CultureInfo.InvariantCulture, $"{step};dur={milliseconds}"));
 
         public void Mark(string step)
         {
