@@ -130,8 +130,25 @@ public class ModDbContext : DbContext
         var catalog = ChangeTracker.Entries().Any(entry => entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted &&
             entry.Entity is JellyfinMod.Data.Entry or Episode or EntryBinding or EpisodeBinding);
         var saved = await SaveWithRetryAsync(acceptAllChangesOnSuccess, cancellationToken).ConfigureAwait(false);
-        if (catalog) JellyfinMod.Services.CatalogSignals.Raise();
+        if (catalog)
+        {
+            // Inside a transaction another reader still sees the old rows until the commit, so a build started now would keep them as
+            // current: the commit tells the cache again (CatalogCommitInterceptor).
+            if (Database.CurrentTransaction is not null) _catalogUncommitted = true;
+            JellyfinMod.Services.CatalogSignals.Raise();
+        }
+
         return saved;
+    }
+
+    private bool _catalogUncommitted;
+
+    /// <summary>Whether a save in the transaction just ended changed the catalog; reading it clears it.</summary>
+    internal bool TakeCatalogUncommitted()
+    {
+        var pending = _catalogUncommitted;
+        _catalogUncommitted = false;
+        return pending;
     }
 
     private async Task<int> SaveWithRetryAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken)
@@ -192,7 +209,7 @@ public class ModDbContext : DbContext
     /// <inheritdoc />
     protected override void OnConfiguring(DbContextOptionsBuilder options)
         => options.UseSqlite(new SqliteConnectionStringBuilder { DataSource = _dbPath }.ToString())
-            .AddInterceptors(SqliteWriteDiagnostics.Interceptors);
+            .AddInterceptors(SqliteWriteDiagnostics.Interceptors).AddInterceptors(CatalogCommitInterceptor.Instance);
 
     /// <inheritdoc />
     protected override void OnModelCreating(ModelBuilder b)
@@ -426,5 +443,37 @@ public class ModDbContext : DbContext
             e.HasIndex(x => new { x.UserId, x.ItemId, x.Direction });
             e.HasIndex(x => x.At);
         });
+    }
+}
+
+/// <summary>Tells New Releases' cache once a transaction that changed the catalog has committed (its saves told it before the commit).</summary>
+internal sealed class CatalogCommitInterceptor : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
+{
+    public static CatalogCommitInterceptor Instance { get; } = new();
+
+    public override void TransactionCommitted(System.Data.Common.DbTransaction transaction,
+        Microsoft.EntityFrameworkCore.Diagnostics.TransactionEndEventData eventData)
+    {
+        if (eventData.Context is ModDbContext context && context.TakeCatalogUncommitted()) JellyfinMod.Services.CatalogSignals.Raise();
+    }
+
+    public override Task TransactionCommittedAsync(System.Data.Common.DbTransaction transaction,
+        Microsoft.EntityFrameworkCore.Diagnostics.TransactionEndEventData eventData, CancellationToken cancellationToken = default)
+    {
+        TransactionCommitted(transaction, eventData);
+        return Task.CompletedTask;
+    }
+
+    public override void TransactionRolledBack(System.Data.Common.DbTransaction transaction,
+        Microsoft.EntityFrameworkCore.Diagnostics.TransactionEndEventData eventData)
+    {
+        if (eventData.Context is ModDbContext context) context.TakeCatalogUncommitted();
+    }
+
+    public override Task TransactionRolledBackAsync(System.Data.Common.DbTransaction transaction,
+        Microsoft.EntityFrameworkCore.Diagnostics.TransactionEndEventData eventData, CancellationToken cancellationToken = default)
+    {
+        TransactionRolledBack(transaction, eventData);
+        return Task.CompletedTask;
     }
 }

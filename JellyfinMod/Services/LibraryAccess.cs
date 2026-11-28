@@ -5,7 +5,6 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using JellyfinMod.Data;
-using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Globalization;
@@ -15,8 +14,7 @@ using Microsoft.EntityFrameworkCore;
 namespace JellyfinMod.Services;
 
 /// <summary>Enforces the signed-in user's native library and content visibility.</summary>
-public sealed class LibraryAccess(IUserManager users, ILibraryManager library, ILocalizationManager localization,
-    IServerConfigurationManager? configuration = null)
+public sealed class LibraryAccess(IUserManager users, ILibraryManager library, ILocalizationManager localization)
 {
     private readonly Dictionary<(Guid UserId, string MediaType), IReadOnlyList<CollectionFolder>> _libraries = new();
 
@@ -146,7 +144,12 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
                 (score.SubScore ?? 0) <= user.MaxParentalRatingSubScore.Value)));
     }
 
-    /// <summary>Gets accessible native items in a validated library using Jellyfin's own restrictions.</summary>
+    /// <summary>
+    /// Gets accessible native items in a validated library using Jellyfin's own restrictions. Never grouped into collections: with
+    /// the server's "group shows/movies into collections" on, Jellyfin 12's listing answers a box set in place of each title in
+    /// it (<c>Folder.QueryRecursive</c>), which would make every readable title in a collection look hidden (nr.t2, 2026-11-28).
+    /// A caller that draws the library as Jellyfin does (Browse) asks for the server's grouping again in <paramref name="configure"/>.
+    /// </summary>
     public IReadOnlyList<BaseItem> GetNativeItems(User user, string mediaType, Guid? libraryId = null, Action<InternalItemsQuery>? configure = null)
     {
         return GetLibraries(user, mediaType).Where(folder => !libraryId.HasValue || folder.Id == libraryId)
@@ -156,7 +159,8 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
                 {
                     IncludeItemTypes = [mediaType == "movie" ? BaseItemKind.Movie : BaseItemKind.Series],
                     Recursive = true,
-                    IsVirtualItem = false
+                    IsVirtualItem = false,
+                    CollapseBoxSetItems = false
                 };
                 configure?.Invoke(query);
                 return folder.GetItemList(query);
@@ -165,9 +169,9 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
 
     /// <summary>
     /// The ids of <see cref="GetNativeItems"/>, without building an item for each (New Releases speed, 2026-11-28): the same
-    /// query, with what <c>Folder.QueryRecursive</c> and <c>LibraryManager.GetItemsResult</c> add to it before Jellyfin's
-    /// repository runs it (the box set grouping the server's settings ask for, then the library's top folders), passed to
-    /// <see cref="ILibraryManager.GetItemIds"/>, which adds the user's own restrictions as every user query does.
+    /// query, with the library's top folders <c>LibraryManager.GetItemsResult</c> adds to it, passed to
+    /// <see cref="ILibraryManager.GetItemIds"/>, which adds the user's own restrictions as every user query does. Not grouped into
+    /// collections, as <see cref="GetNativeItems"/> (a series in a box set is still its own id).
     /// </summary>
     public IReadOnlyList<Guid> GetNativeItemIds(User user, string mediaType, Guid? libraryId = null)
     {
@@ -176,16 +180,6 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
             .SelectMany(folder =>
             {
                 var query = new InternalItemsQuery(user) { IncludeItemTypes = [kind], Recursive = true, IsVirtualItem = false };
-                // Folder.CollapseBoxSetItems for this query: none of its blocking filters is set, so the server's grouping decides.
-                var settings = configuration?.Configuration;
-                var movies = settings?.EnableGroupingMoviesIntoCollections == true;
-                var shows = settings?.EnableGroupingShowsIntoCollections == true;
-                if (kind == BaseItemKind.Movie && movies || kind == BaseItemKind.Series && shows)
-                {
-                    query.CollapseBoxSetItems = true;
-                    query.CollapseBoxSetItemTypes = movies && shows ? [] : [kind];
-                }
-
                 // LibraryManager.SetTopParentIdsOrAncestors for a library folder.
                 if (folder.PhysicalFolderIds.Length > 0) query.TopParentIds = folder.PhysicalFolderIds;
                 else query.AncestorIds = folder.GetIdsForAncestorQuery().ToArray();

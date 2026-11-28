@@ -61,19 +61,28 @@ internal static class NewReleasesScenarios
         var seriesLibrary = new Dictionary<Guid, Guid>();
         bool Shown(BaseItem item, InternalItemsQuery query) =>
             query.User is not { } user || !item.Tags.Intersect(user.GetPreference(PreferenceKind.BlockedTags)).Any();
+        // The server groups shows into collections, as production does (EnableGroupingShowsIntoCollections): Jellyfin 12's library
+        // listing (Folder.QueryRecursive) then answers a box set in place of each series in it, unless the query says not to, and
+        // its repository collapses an ids-only query only when asked (BaseItemRepository.ApplyBoxSetCollapsing).
+        BaseItem Collapsed(BaseItem item, bool collapse) =>
+            collapse && InBoxSet.TryGetValue(item.Id, out var set) ? new MediaBrowser.Controller.Entities.Movies.BoxSet { Id = set, Name = "Box set" } : item;
         foreach (var shelf in new[] { tv, tvB, tvC, tvD })
             shelf.Query = query => items.Values.OfType<Series>()
-                .Where(series => seriesLibrary.GetValueOrDefault(series.Id) == shelf.Id && Shown(series, query)).Cast<BaseItem>().ToList();
+                .Where(series => seriesLibrary.GetValueOrDefault(series.Id) == shelf.Id && Shown(series, query))
+                .Select(series => Collapsed(series, !query.ForceDirect && (query.CollapseBoxSetItems ?? true))).DistinctBy(item => item.Id).ToList();
         NrSeries.Episodes = (series, query) => items.Values.OfType<JellyfinEpisode>()
             .Where(episode => episode.SeriesId == series.Id && Shown(episode, query)).Cast<BaseItem>().ToList();
         var played = new Dictionary<Guid, List<JellyfinEpisode>>();
+        // Jellyfin's own notices, as the cache hears them: a rename, a user's data saved.
+        var notices = new Notices();
         var library = Stub<ILibraryManager>.Create((method, args) => method.Name switch
         {
             "GetUserRootFolder" => root,
             "GetItemById" when args?[0] is Guid id => items.GetValueOrDefault(id),
             "GetNewItemId" => ItemId((string)args![0]!, (Type)args[1]!),
-            "GetItemList" when args?[0] is InternalItemsQuery { IsPlayed: true } query =>
-                played.GetValueOrDefault(query.User!.Id)?.Cast<BaseItem>().ToList() ?? [],
+            // A notice can come while a build is running: after the plays are read, before the answer is kept.
+            "GetItemList" when args?[0] is InternalItemsQuery { IsPlayed: true } query => notices.WhileBuilding(
+                played.GetValueOrDefault(query.User!.Id)?.Cast<BaseItem>().ToList() ?? []),
             // As Jellyfin's own query does for a user: an item carrying one of the user's blocked tags is left out.
             "GetItemList" when args?[0] is InternalItemsQuery { ItemIds.Length: > 0 } byIds =>
                 byIds.ItemIds.Select(id => items.GetValueOrDefault(id)).OfType<BaseItem>()
@@ -84,7 +93,8 @@ internal static class NewReleasesScenarios
             // An ids-only library listing (LibraryAccess.GetNativeItemIds) answers what that library's own listing answers.
             "GetItemIds" when args?[0] is InternalItemsQuery idsQuery => new[] { tv, tvB, tvC, tvD }
                 .Where(folder => idsQuery.AncestorIds.Contains(folder.Id) || idsQuery.TopParentIds.Contains(folder.Id))
-                .SelectMany(folder => folder.Query(idsQuery)).Select(item => item.Id).ToList(),
+                .SelectMany(folder => folder.Query(new InternalItemsQuery(idsQuery.User) { IncludeItemTypes = idsQuery.IncludeItemTypes, ForceDirect = true }))
+                .Select(item => Collapsed(item, idsQuery.CollapseBoxSetItems == true).Id).Distinct().ToList(),
             "GetItemList" when args?[0] is InternalItemsQuery { ParentId: var parent } && parent != Guid.Empty =>
                 items.Values.OfType<Season>().Where(season => season.SeriesId == parent).Cast<BaseItem>().ToList(),
             "GetItemList" => new List<BaseItem>(),
@@ -99,8 +109,6 @@ internal static class NewReleasesScenarios
             "get_IsScanRunning" => false,
             _ => null
         });
-        // Jellyfin's own notices, as the cache hears them: a user's policy saved, a user's data saved.
-        var notices = new Notices();
         var users = Stub<IUserManager>.Create((method, args) => method.Name switch
         {
             "GetUserById" => new[] { viewer, other, blocked, tagged }.FirstOrDefault(user => user.Id == (Guid)args![0]!),
@@ -314,6 +322,8 @@ internal static class NewReleasesScenarios
         var unwatched = MakeSeries("JellyfinMod NR Unwatched");
         var caughtUp = MakeSeries("JellyfinMod NR Caught Up");
         var renumbered = MakeSeries("JellyfinMod NR Renumbered");
+        // In a collection, with the server grouping shows into collections: still a show the viewer may read (review, 2026-11-28).
+        InBoxSet[renumbered.Id] = Guid.NewGuid();
         var restricted = MakeSeries("JellyfinMod NR Restricted");
         // (series, tmdb, season, episode, air date offset, on disk). Full: season 1 on disk and watched, seasons 2 and 3 out in full,
         // the third with no season date at TMDB. Weekly: season 2 airing, episode 3 today, 4 and 5 to come, a special yesterday.
@@ -542,14 +552,83 @@ internal static class NewReleasesScenarios
             $"With nothing blocked, the restricted show's second episode is a card and its third is coming: {open}");
         await Read(tagged, "?limit=0&upcoming=true");
         Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The tagged user's answer is kept: {notices.LastTiming}");
-        // Blocking the tag is a policy save: the kept answer is dropped before the save returns, never served once more.
+        // Blocking the tag is a policy save, which Jellyfin 12 announces to no one (UserManager.UpdatePolicyAsync raises no event): the
+        // kept answer was built for the user as they were, so it is never served once more.
         tagged.SetPreference(PreferenceKind.BlockedTags, ["jfmod-nr-hidden"]);
-        notices.PolicySaved(tagged);
         var hidden = await Read(tagged, "?limit=0&upcoming=true");
         Assert(hidden.GetProperty("total").GetInt32() == 0 && hidden.GetProperty("upcoming").GetArrayLength() == 0 &&
             !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal) &&
             !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal) && !hidden.ToString().Contains("Bound Hidden", StringComparison.Ordinal),
             $"A later episode, or one still to air already in the library, that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
+
+        // A notice during a build (review, 2026-11-28): the viewer plays the weekly show's newest episode after the build read the
+        // plays and before it kept its answer. That answer is never kept: the next read holds the play.
+        await Read(viewer, "");
+        notices.DuringBuild = () =>
+        {
+            played[viewer.Id].Add(Find(weekly, 2, 3));
+            notices.Played(viewer);
+        };
+        played[viewer.Id].Add(Find(full, 1, 2));
+        notices.Played(viewer);
+        await Read(viewer, "");
+        var afterRace = await Read(viewer, "");
+        Assert(notices.DuringBuild is null && notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal) &&
+            afterRace.GetProperty("items").EnumerateArray().All(card => card.GetProperty("seriesId").Id() != weekly.Id),
+            $"An answer built before a play that came during its build is never kept: the kept one holds the play: {afterRace} ({notices.LastTiming})");
+
+        // A show in a collection, with the server grouping shows into collections, is still the viewer's show: Jellyfin's listing
+        // answers its box set in its place only when grouping is asked for, and the access helpers never ask (review, 2026-11-28).
+        Assert(afterRace.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == renumbered.Id),
+            $"A readable show in a box set keeps its card: {afterRace}");
+
+        // A save in a transaction (reconciliation, an import, a metadata refresh) tells the cache at the save, while other readers
+        // still see the old rows, and again at the commit: an answer built in between is not kept past the commit.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await using var transaction = await database.Database.BeginTransactionAsync();
+            var thirdRow = await database.Episodes.SingleAsync(episode => episode.TmdbId == 9206203);
+            thirdRow.State = FileState.OnDisk;
+            await database.SaveChangesAsync();
+            var during = (await Read(viewer, "")).GetProperty("items").EnumerateArray().Single(card => card.GetProperty("seriesId").Id() == renumbered.Id);
+            Assert(during.GetProperty("episodeNumber").GetInt32() == 3, $"Before the commit a build still reads the old rows: {during}");
+            await transaction.CommitAsync();
+        }
+
+        var committed = (await Read(viewer, "")).GetProperty("items").EnumerateArray().Single(card => card.GetProperty("seriesId").Id() == renumbered.Id);
+        Assert(notices.LastTiming.Contains("cache;desc=miss", StringComparison.Ordinal) && committed.GetProperty("episodeNumber").GetInt32() == 2,
+            $"After the commit the answer is built again from the committed rows: {committed} ({notices.LastTiming})");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            (await database.Episodes.SingleAsync(episode => episode.TmdbId == 9206203)).State = FileState.None;
+            await database.SaveChangesAsync();
+        }
+
+        // A progress report is no play, unless it went past the resume limit, when Jellyfin marks the episode played in it and a
+        // client that is closed sends nothing more: the renumbered show's newest episode, played that way, ends its card at once.
+        await Read(viewer, "");
+        notices.Progress(viewer, played: false);
+        await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"A position alone keeps the answer: {notices.LastTiming}");
+        played[viewer.Id].Add(Find(renumbered, 2, 3));
+        notices.Progress(viewer, played: true);
+        var finished = await Read(viewer, "");
+        Assert(finished.GetProperty("items").EnumerateArray().All(card => card.GetProperty("seriesId").Id() != renumbered.Id),
+            $"A progress report that played the episode drops the answer: {finished} ({notices.LastTiming})");
+        played[viewer.Id].Remove(Find(renumbered, 2, 3));
+        notices.Played(viewer);
+
+        // A library the viewer no longer sees (removed, or taken out of their policy), with no notice of it: no card from it is
+        // served once more.
+        await Read(viewer, "");
+        await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The viewer's answer is kept: {notices.LastTiming}");
+        Root.Gone.Add((viewer.Id, libraryId));
+        var withoutLibrary = await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=miss", StringComparison.Ordinal) && withoutLibrary.GetProperty("total").GetInt32() == 0,
+            $"Once the viewer cannot see the library, its cards are gone at once: {withoutLibrary} ({notices.LastTiming})");
+        Root.Gone.Clear();
+        await Read(viewer, "");
 
         // A kept answer ends at midnight: a week on, the weekly show's fourth episode has aired and is its card. Its placeholder item
         // is there already (the sync makes one as an episode airs), so only the day decides.
@@ -562,7 +641,7 @@ internal static class NewReleasesScenarios
             $"An episode that has aired since the answer was kept is its show's card once its day comes: {later} ({notices.LastTiming})");
         notices.Time.Shift = TimeSpan.Zero;
 
-        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a blocked tag, an episode's air day)");
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a play during a build, a progress that plays, a blocked tag with no notice, a library gone with no notice, a show in a box set, a transaction's commit, an episode's air day)");
     }
 
     private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);
@@ -578,10 +657,16 @@ internal static class NewReleasesScenarios
         if (!condition) throw new InvalidOperationException(message);
     }
 
+    /// <summary>Series the server groups into a box set (fixture), by series id.</summary>
+    private static readonly Dictionary<Guid, Guid> InBoxSet = new();
+
     private sealed class Root(Guid blockedUser, CollectionFolder[] libraries) : Folder
     {
+        /// <summary>Libraries a user no longer sees (a removed library, a changed policy), with no notice of it.</summary>
+        public static HashSet<(Guid User, Guid Library)> Gone { get; } = [];
+
         public override IReadOnlyList<BaseItem> GetChildren(User user, bool includeLinkedChildren, InternalItemsQuery? query = null) =>
-            user.Id == blockedUser ? [] : libraries;
+            user.Id == blockedUser ? [] : libraries.Where(library => !Gone.Contains((user.Id, library.Id))).ToArray();
     }
 
     /// <summary>Raises the notices Jellyfin would, and moves the clock.</summary>
@@ -592,11 +677,26 @@ internal static class NewReleasesScenarios
         public ShiftedTime Time { get; } = new();
         public string LastTiming { get; set; } = "";
 
-        public void PolicySaved(User user) => UserUpdated?.Invoke(this, new Jellyfin.Data.Events.GenericEventArgs<User>(user));
+        /// <summary>Runs once, in the next build, after it has read the plays and before it keeps its answer.</summary>
+        public Action? DuringBuild { get; set; }
+
+        public List<BaseItem> WhileBuilding(List<BaseItem> read)
+        {
+            var during = DuringBuild;
+            DuringBuild = null;
+            during?.Invoke();
+            return read;
+        }
 
         public void Played(User user) => UserDataSaved?.Invoke(this, new UserDataSaveEventArgs
         {
             UserId = user.Id, SaveReason = UserDataSaveReason.TogglePlayed
+        });
+
+        /// <summary>A progress report; past the resume limit Jellyfin has marked the item played in it.</summary>
+        public void Progress(User user, bool played) => UserDataSaved?.Invoke(this, new UserDataSaveEventArgs
+        {
+            UserId = user.Id, SaveReason = UserDataSaveReason.PlaybackProgress, UserData = new UserItemData { Key = "progress", Played = played }
         });
     }
 

@@ -40,20 +40,22 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
     private ITimer? _midnight;
     private int _rebuilding;
 
-    private sealed record Slot(NewReleasesBuild Build, DateTimeOffset ExpiresAt, long Stamp);
+    private sealed record Slot(NewReleasesBuild Build, DateTimeOffset ExpiresAt, long Stamp, string Access);
 
     /// <summary>The user's answer: from memory when it is current, else built now (and kept).</summary>
     public async Task<(NewReleasesBuild Build, bool Hit)> GetAsync(User user, bool upcoming, CancellationToken cancellationToken)
     {
         var key = (user.Id, upcoming);
         _asked[key] = time.GetUtcNow();
-        if (Current(key) is { } hit) return (hit.Build, true);
+        // The user as this request read them, so an answer built for an older policy is never served (AccessOf).
+        var access = AccessOf(user);
+        if (Current(key, access) is { } hit) return (hit.Build, true);
         var gate = _gates.GetOrAdd(user.Id, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // Built by another request or the background while this one waited.
-            if (Current(key) is { } built) return (built.Build, true);
+            if (Current(key, access) is { } built) return (built.Build, true);
             NewReleasesBuild? last = null;
             // An event during the build makes it old before it is kept: build again (at most twice more, then answer uncached).
             for (var attempt = 0; attempt < 3; attempt++)
@@ -62,7 +64,7 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
                 using var scope = scopes.CreateScope();
                 last = await scope.ServiceProvider.GetRequiredService<NewReleasesBuilder>().BuildAsync(user, upcoming, cancellationToken)
                     .ConfigureAwait(false);
-                var slot = new Slot(last, NextMidnight(), stamp);
+                var slot = new Slot(last, NextMidnight(), stamp, access);
                 _slots[key] = slot;
                 // Kept first, then checked: an event that came meanwhile has already raised its mark, so a reader rejects the slot.
                 if (Valid(key.Item1, stamp)) return (last, false);
@@ -77,13 +79,13 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         }
     }
 
-    /// <summary>Drops one user's answers now (their plays, their policy: access, tags, rating) and rebuilds them shortly.</summary>
-    public void Drop(Guid userId)
+    /// <summary>Drops one user's answers now (their plays, a rename) and rebuilds them shortly. A policy save has no event; AccessOf sees it.</summary>
+    public void Drop(Guid userId, bool rebuild = true)
     {
         _userDroppedAt[userId] = Interlocked.Increment(ref _counter);
         _slots.TryRemove((userId, false), out _);
         _slots.TryRemove((userId, true), out _);
-        ScheduleRebuild();
+        if (rebuild) ScheduleRebuild();
     }
 
     /// <summary>Drops every answer now (an item, a library, the catalog, the settings, midnight) and rebuilds them shortly.</summary>
@@ -94,8 +96,31 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         ScheduleRebuild();
     }
 
-    private Slot? Current((Guid User, bool Upcoming) key) =>
-        _slots.TryGetValue(key, out var slot) && time.GetUtcNow() < slot.ExpiresAt && Valid(key.User, slot.Stamp) ? slot : null;
+    private Slot? Current((Guid User, bool Upcoming) key, string access) =>
+        _slots.TryGetValue(key, out var slot) && time.GetUtcNow() < slot.ExpiresAt && Valid(key.User, slot.Stamp) &&
+        string.Equals(slot.Access, access, StringComparison.Ordinal) ? slot : null;
+
+    /// <summary>
+    /// Everything about the user an answer depends on: the policy (parental rating, blocked and allowed tags, blocked unrated items,
+    /// libraries), the settings and permissions, and the libraries Jellyfin shows them now. Jellyfin 12 raises no event when a
+    /// policy or a configuration is saved (<c>UserManager.UpdatePolicyAsync</c> and <c>UpdateConfigurationAsync</c>; its
+    /// <c>OnUserUpdated</c> is raised only on a rename), and a removed library leaves the user's views without an event of its own,
+    /// so every read compares the user it read from Jellyfin's database with the one the answer was built for (review, 2026-11-28).
+    /// </summary>
+    private string AccessOf(User user)
+    {
+        var text = new System.Text.StringBuilder();
+        text.Append(user.MaxParentalRatingScore).Append('/').Append(user.MaxParentalRatingSubScore).Append('|').Append(user.HidePlayedInLatest)
+            .Append(user.DisplayMissingEpisodes).Append(user.DisplayCollectionsView).Append('|');
+        foreach (var permission in user.Permissions.OrderBy(permission => permission.Kind))
+            text.Append((int)permission.Kind).Append(permission.Value ? '+' : '-');
+        text.Append('|');
+        foreach (var preference in user.Preferences.OrderBy(preference => preference.Kind))
+            text.Append((int)preference.Kind).Append('=').Append(preference.Value).Append(';');
+        text.Append('|');
+        foreach (var view in library.GetUserRootFolder().GetChildren(user, true).Select(view => view.Id).Order()) text.Append(view.ToString("N"));
+        return text.ToString();
+    }
 
     private bool Valid(Guid userId, long stamp) =>
         stamp >= Interlocked.Read(ref _allDroppedAt) && stamp >= _userDroppedAt.GetValueOrDefault(userId);
@@ -137,7 +162,15 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
                     continue;
                 }
 
-                if (Current(key) is not null || users.GetUserById(key.User) is not { } user) continue;
+                if (users.GetUserById(key.User) is not { } user)
+                {
+                    // A deleted user: nothing of theirs is kept or built again.
+                    _asked.TryRemove(key, out _);
+                    _slots.TryRemove(key, out _);
+                    continue;
+                }
+
+                if (Current(key, AccessOf(user)) is not null) continue;
                 await GetAsync(user, key.Upcoming, CancellationToken.None).ConfigureAwait(false);
             }
         }
@@ -200,10 +233,20 @@ public sealed class NewReleasesCache(IServiceScopeFactory scopes, ILibraryManage
         DropAll();
     }
 
-    /// <summary>A play, an unplay or a watched mark changes that user's answer; a playback position alone does not.</summary>
+    /// <summary>
+    /// A play, an unplay or a watched mark changes that user's answer; a playback position alone does not. A progress report past
+    /// the server's resume limit is a play too (Jellyfin 12's <c>UserDataManager.UpdatePlayState</c> marks the item played then,
+    /// and a client that never reports the stop sends no other save): it drops the answer, but builds nothing ahead, since
+    /// a play reports its progress every few seconds.
+    /// </summary>
     private void OnUserData(object? sender, UserDataSaveEventArgs args)
     {
-        if (args.SaveReason == UserDataSaveReason.PlaybackProgress) return;
+        if (args.SaveReason == UserDataSaveReason.PlaybackProgress)
+        {
+            if (args.UserData?.Played == true) Drop(args.UserId, rebuild: false);
+            return;
+        }
+
         Drop(args.UserId);
     }
 

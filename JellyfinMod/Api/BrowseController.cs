@@ -46,7 +46,8 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             filters.VideoBasicFilter.Any(value => value is not ("IsSD" or "IsHD" or "Is4K" or "Is3D"))) return BadRequest();
         var query = database.Entries.AsNoTracking().Where(entry => entry.MediaType == request.MediaType);
         if (request.TargetLibraryId.HasValue) query = query.Where(entry => entry.TargetLibraryId == request.TargetLibraryId);
-        var native = access.GetNativeItems(user, request.MediaType, request.TargetLibraryId);
+        // The grid draws the library as Jellyfin does: with the server's grouping into collections (LibraryAccess.GetNativeItems).
+        var native = access.GetNativeItems(user, request.MediaType, request.TargetLibraryId, query => query.CollapseBoxSetItems = null);
         var nativeIds = native.Select(item => item.Id).ToHashSet();
         var entries = (await query.ToListAsync(cancellationToken)).Where(entry => access.CanRead(user, entry, nativeIds)).ToArray();
         var entryIds = entries.Select(entry => entry.Id).ToArray();
@@ -70,6 +71,7 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             seriesPlayed }.Any(values => values.Length > 0);
         var nativeMatches = (hasNativeQueryFilters ? access.GetNativeItems(user, request.MediaType, request.TargetLibraryId, query =>
         {
+            query.CollapseBoxSetItems = null;
             query.Genres = filters.Genres;
             query.Years = filters.Years;
             query.OfficialRatings = filters.OfficialRatings;
