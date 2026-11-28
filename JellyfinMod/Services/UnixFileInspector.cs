@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace JellyfinMod.Services;
 
@@ -356,6 +357,126 @@ public sealed partial class UnixFileInspector
         }
     }
 
+    private const int ErrorNotDirectory = 20;
+    private const int ErrorLoop = 40;
+
+    private static bool IsX86 => RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.X86;
+
+    // O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC: a link is refused, and a FIFO or device opens without waiting for a writer.
+    private static int MarkedFileFlags => (IsX86 ? 0x20000 : 0x8000) | 0x800 | 0x80000;
+
+    // O_PATH | O_DIRECTORY | O_CLOEXEC: a configured library folder, its links followed as the library itself reads it.
+    private static int LocationFlags => OpenPath | (IsX86 ? 0x10000 : 0x4000) | 0x80000;
+
+    /// <summary>
+    /// Whether the file at <paramref name="path"/> is a regular file (not a link, FIFO or device) of at most
+    /// <paramref name="maxBytes"/> whose first bytes are <paramref name="head"/>, read through one no-follow, non-blocking handle.
+    /// Null when it could not be read (off Linux, every file). Nothing is changed.
+    /// </summary>
+    public bool? ReadsAsMarked(string path, ReadOnlySpan<byte> head, long maxBytes)
+    {
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(path)) return null;
+        var file = NativeMethods.Open(path, MarkedFileFlags, 0);
+        if (file < 0) return Marshal.GetLastPInvokeError() is ErrorNoEntry or ErrorLoop ? false : null;
+        using var handle = new SafeFileHandle(file, true);
+        return ReadMarked(handle, head, maxBytes, false, out _);
+    }
+
+    /// <summary>
+    /// Removes <paramref name="name"/> in the folders <paramref name="folders"/> under the library location
+    /// <paramref name="location"/> when it is a marked file: the location is opened as configured, each folder below it relative
+    /// to its parent without following a link, and the file without following one and without blocking; on that one handle it
+    /// must be a regular file with one link, at most <paramref name="maxBytes"/>, starting with <paramref name="head"/>. The name
+    /// is read again just before the unlink, so a file put in its place since the open is kept.
+    /// </summary>
+    /// <remarks>
+    /// That last check and the unlink are two system calls (<c>statx</c>, then <c>unlinkat</c> on the same folder descriptor), as
+    /// in <see cref="UnlinkPinned"/>: a replacement made in that instant is unlinked instead.
+    /// </remarks>
+    public MarkedRemoval RemoveMarked(string location, IReadOnlyList<string> folders, string name, ReadOnlySpan<byte> head, long maxBytes)
+    {
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(location)) return MarkedRemoval.Failed;
+        if (folders.Append(name).Any(segment => segment.Length == 0 || segment is "." or ".." || segment.Contains('/')))
+            return MarkedRemoval.Kept;
+        var directory = NativeMethods.Open(location, LocationFlags, 0);
+        if (directory < 0) return MarkedRemoval.Failed;
+        try
+        {
+            foreach (var folder in folders)
+            {
+                var next = NativeMethods.OpenAt(directory, folder, DirectoryFlags, 0);
+                var error = Marshal.GetLastPInvokeError();
+                NativeMethods.Close(directory);
+                directory = next;
+                // A folder gone, or now a link (refused, never followed), holds nothing of this walk.
+                if (directory < 0) return error is ErrorNoEntry or ErrorNotDirectory ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+            }
+
+            var file = NativeMethods.OpenAt(directory, name, MarkedFileFlags, 0);
+            if (file < 0) return Marshal.GetLastPInvokeError() is ErrorNoEntry or ErrorLoop ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+            string identity;
+            using (var handle = new SafeFileHandle(file, true))
+            {
+                switch (ReadMarked(handle, head, maxBytes, true, out identity))
+                {
+                    case null: return MarkedRemoval.Failed;
+                    case false: return MarkedRemoval.Kept;
+                }
+            }
+
+            if (!TryReadIdentity(directory, name, out var current, out var isRegular) || !isRegular ||
+                !string.Equals(current, identity, StringComparison.Ordinal))
+                return MarkedRemoval.Kept;
+            if (NativeMethods.UnlinkAt(directory, name, 0) == 0) return MarkedRemoval.Removed;
+            return Marshal.GetLastPInvokeError() == ErrorNoEntry ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+        }
+        finally
+        {
+            if (directory >= 0) NativeMethods.Close(directory);
+        }
+    }
+
+    /// <summary>Whether an open file is a regular file (with one link, when asked) of at most a size, starting with the given bytes; null when unreadable.</summary>
+    private static bool? ReadMarked(SafeFileHandle handle, ReadOnlySpan<byte> head, long maxBytes, bool singleLink, out string identity)
+    {
+        identity = string.Empty;
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+            if (NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath | AtSymlinkNoFollow,
+                    StatxBasicStats | StatxBirthTime, buffer) != 0)
+                return null;
+            var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
+            var links = unchecked((uint)Marshal.ReadInt32(buffer, 16));
+            var size = Marshal.ReadInt64(buffer, 40);
+            if ((mode & 0xF000) != 0x8000 || size > maxBytes || size < head.Length || (singleLink && links != 1)) return false;
+            identity = Identity(buffer);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+
+        try
+        {
+            var read = new byte[head.Length];
+            var total = 0;
+            while (total < read.Length)
+            {
+                var count = RandomAccess.Read(handle, read.AsSpan(total), total);
+                if (count == 0) return false;
+                total += count;
+            }
+
+            return read.AsSpan().SequenceEqual(head);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The device and inode of a directory, following links, for comparing folders reached under different names.</summary>
     public bool TryGetDirectoryId(string path, out string id)
     {
@@ -542,6 +663,19 @@ public readonly record struct PinnedUnlinkResult(bool Removed, bool IsReplacemen
 
     /// <summary>The unlink could not be attempted or failed; nothing was removed.</summary>
     public static PinnedUnlinkResult Failed(string detail) => new(false, false, detail);
+}
+
+/// <summary>The outcome of removing a marked file (<see cref="UnixFileInspector.RemoveMarked"/>).</summary>
+public enum MarkedRemoval
+{
+    /// <summary>The marked file was unlinked.</summary>
+    Removed,
+
+    /// <summary>Nothing was removed: the file is not a marked regular file with one link, is gone, or was replaced.</summary>
+    Kept,
+
+    /// <summary>The file or a folder on its way could not be read; nothing was removed.</summary>
+    Failed
 }
 
 /// <summary>Whether a path exists, is gone, or could not be determined.</summary>

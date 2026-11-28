@@ -14,11 +14,23 @@ namespace JellyfinMod.Services.Placeholders;
 /// file and every stubbed episode would get a second placeholder. So at start, before this line makes any item
 /// (<see cref="WaitAsync"/>), every <c>.disc</c> file in a title or season folder of a TV or movie library whose first line is the
 /// stubs' marker is removed, with Jellyfin's item of each removed stub. Only marked stub files are ever deleted: never a folder,
-/// even one the removal left empty (user, 2026-11-29: "never delete folders, only delete stub files (for now)"), nor a
-/// <c>.disc</c> without the marker, a link or a file over 4 KB. Done once: recorded in the configuration; a run that could not
-/// remove every stub runs again at the next start, and until then the title source still never takes a marked stub for media.
+/// even one the removal left empty (user, 2026-11-29: "never delete folders, only delete stub files (for now)").
+/// <para>
+/// A stub is checked and removed through one handle (<see cref="UnixFileInspector.RemoveMarked"/>): the title and season folders
+/// are opened below the library location without following a link, and the file without following one and without blocking; it
+/// must be a regular file with one link, at most 4 KB, starting with the marker line. Its name is read again just before the
+/// unlink, so a file put in its place is kept, except one put there in the instant between that check and the unlink (two system
+/// calls). Jellyfin's own removal of an item deletes the trickplay folder named like its file beside it (<c>Film.disc</c> and
+/// <c>Film.mkv</c> share <c>Film.trickplay</c>) and promotes or deletes the other versions of a version group
+/// (LibraryManager.DeleteItem, 12.2), and so does its scan when the file is gone: a stub with such a folder beside it, or whose
+/// item has another version, stays with its item. Jellyfin's own per-item folders of a removed stub's item (its metadata and
+/// extracted data under the configuration) go with that item.
+/// </para>
+/// Done once: recorded in the configuration only after every location was walked and every candidate read; a run that could not
+/// do that, or could not remove a stub, runs again at the next start, and until then the title source never takes a marked stub
+/// for media.
 /// </summary>
-public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<PlaceholderStubCleanup> logger)
+public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInspector files, ILogger<PlaceholderStubCleanup> logger)
     : IHostedService
 {
     /// <summary>The first line of every stub the stubs line wrote; a file without it is never the plugin's.</summary>
@@ -31,6 +43,11 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(60);
 
     private static readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>The marker and the line break the stubs line always wrote after it.</summary>
+    private static readonly byte[] Head = Encoding.UTF8.GetBytes(Marker + "\n");
+
+    private static readonly UnixFileInspector Inspector = new();
 
     /// <summary>Whether the clean-up has run (or had nothing to do); until then no placeholder item is made.</summary>
     public static bool IsDone => Finished.Task.IsCompleted;
@@ -50,34 +67,11 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     }
 
     /// <summary>
-    /// Whether the file at <paramref name="path"/> is one of the stubs line's stubs: a regular <c>.disc</c> file (not a link) of at
-    /// most 4 KB whose first line is the marker. Read only; an unreadable file is not a stub.
+    /// Whether the file at <paramref name="path"/> is one of the stubs line's stubs: a regular <c>.disc</c> file (not a link, FIFO
+    /// or device) of at most 4 KB whose first line is the marker. Read only; an unreadable file is not a stub.
     /// </summary>
-    public static bool IsStubFile(string? path)
-    {
-        if (path is null || !path.EndsWith(".disc", StringComparison.OrdinalIgnoreCase)) return false;
-        try
-        {
-            var info = new FileInfo(path);
-            if (!info.Exists || info.LinkTarget is not null || info.Length > MaxBytes) return false;
-            var expected = Encoding.UTF8.GetBytes(Marker);
-            var buffer = new byte[expected.Length];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
-            var read = 0;
-            while (read < buffer.Length)
-            {
-                var count = stream.Read(buffer, read, buffer.Length - read);
-                if (count == 0) return false;
-                read += count;
-            }
-
-            return buffer.AsSpan().SequenceEqual(expected);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return false;
-        }
-    }
+    public static bool IsStubFile(string? path) =>
+        path is not null && path.EndsWith(".disc", StringComparison.OrdinalIgnoreCase) && Inspector.ReadsAsMarked(path, Head, MaxBytes) == true;
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
@@ -89,24 +83,27 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
     /// <inheritdoc />
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
-    /// <summary>Runs the clean-up now unless it was done before; returns the stubs removed and those that could not be.</summary>
-    public (int Removed, int Failed) Run()
+    /// <summary>
+    /// Runs the clean-up now unless it was done before; returns the stubs removed, those that could not be removed or read, and
+    /// whether every location and folder could be walked (only then, with none failed, is it recorded as done).
+    /// </summary>
+    public (int Removed, int Failed, bool Complete) Run()
     {
         try
         {
-            if (PlaceholderSettings.StubsRemoved()) return (0, 0);
-            var (removed, failed) = RemoveAll();
-            if (failed == 0) PlaceholderSettings.MarkStubsRemoved();
-            if (removed + failed > 0)
-                logger.LogInformation("JellyfinMod removed {Removed} placeholder stub file(s) of its earlier stubs line, {Failed} could not be removed{Again}",
-                    removed, failed, failed > 0 ? " (tried again at the next start)" : string.Empty);
-            return (removed, failed);
+            if (PlaceholderSettings.StubsRemoved()) return (0, 0, true);
+            var (removed, failed, complete) = RemoveAll();
+            if (failed == 0 && complete) PlaceholderSettings.MarkStubsRemoved();
+            if (removed + failed > 0 || !complete)
+                logger.LogInformation("JellyfinMod removed {Removed} placeholder stub file(s) of its earlier stubs line, {Failed} could not be removed or read{Again}",
+                    removed, failed, failed > 0 || !complete ? " (tried again at the next start)" : string.Empty);
+            return (removed, failed, complete);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             logger.LogWarning("JellyfinMod could not clean up the stub files of its earlier stubs line; it tries again at the next start: {Error}",
                 error.Message);
-            return (0, 1);
+            return (0, 1, false);
         }
         finally
         {
@@ -114,30 +111,55 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         }
     }
 
-    private (int Removed, int Failed) RemoveAll()
+    private (int Removed, int Failed, bool Complete) RemoveAll()
     {
         int removed = 0, failed = 0;
+        var complete = true;
         foreach (var folder in library.GetVirtualFolders() ?? [])
         {
             if (folder.CollectionType is not (CollectionTypeOptions.tvshows or CollectionTypeOptions.movies)) continue;
-            foreach (var root in folder.Locations ?? [])
+            foreach (var location in folder.Locations ?? [])
             {
-                if (!Directory.Exists(root)) continue;
+                // A location that is not there now (an unmounted disk, a blank entry) is walked again at the next start.
+                if (string.IsNullOrEmpty(location) || !Path.IsPathFullyQualified(location) || !Directory.Exists(location))
+                {
+                    logger.LogInformation("JellyfinMod could not look for old placeholder stubs in the library location {Location}; it looks again at the next start",
+                        location);
+                    complete = false;
+                    continue;
+                }
+
                 // A stub lies in a title's folder (a movie, or a series beside its seasons) or in a season folder: never deeper,
                 // never loose in the library folder. Only the stub files go; every folder stays.
-                foreach (var title in Folders(root))
+                if (Folders(location) is not { } titles)
                 {
-                    foreach (var season in Folders(title)) Clean(season, ref removed, ref failed);
-                    Clean(title, ref removed, ref failed);
+                    complete = false;
+                    continue;
+                }
+
+                foreach (var title in titles)
+                {
+                    var titleName = Path.GetFileName(title);
+                    if (Folders(title) is { } seasons)
+                    {
+                        foreach (var season in seasons)
+                            complete &= Clean(location, [titleName, Path.GetFileName(season)], season, ref removed, ref failed);
+                    }
+                    else
+                    {
+                        complete = false;
+                    }
+
+                    complete &= Clean(location, [titleName], title, ref removed, ref failed);
                 }
             }
         }
 
-        return (removed, failed);
+        return (removed, failed, complete);
     }
 
-    /// <summary>The real folders inside a folder (no links out of it).</summary>
-    private IEnumerable<string> Folders(string parent)
+    /// <summary>The real folders inside a folder (no links out of it); null when it could not be listed.</summary>
+    private string[]? Folders(string parent)
     {
         try
         {
@@ -145,55 +167,112 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, ILogger<Plac
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            logger.LogDebug("JellyfinMod could not list {Folder} for stub files: {Error}", parent, error.Message);
-            return [];
+            logger.LogInformation("JellyfinMod could not list {Folder} for old placeholder stubs; it looks again at the next start: {Error}",
+                parent, error.Message);
+            return null;
         }
     }
 
-    /// <summary>Removes the marked stubs in one folder, and Jellyfin's items for them.</summary>
-    private void Clean(string folder, ref int removed, ref int failed)
+    /// <summary>
+    /// Removes the marked stubs in one folder, <paramref name="folders"/> below <paramref name="location"/>, and Jellyfin's items for
+    /// them; false when the folder could not be listed.
+    /// </summary>
+    private bool Clean(string location, string[] folders, string folder, ref int removed, ref int failed)
     {
-        string[] stubs;
+        string[] candidates;
         try
         {
-            stubs = Directory.EnumerateFiles(folder, "*.disc").Where(IsStubFile).ToArray();
+            candidates = Directory.EnumerateFiles(folder, "*.disc").ToArray();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return;
+            logger.LogInformation("JellyfinMod could not list {Folder} for old placeholder stubs; it looks again at the next start: {Error}",
+                folder, error.Message);
+            return false;
         }
 
-        foreach (var stub in stubs)
+        foreach (var path in candidates)
         {
-            var item = Find(stub);
-            try
+            switch (Inspector.ReadsAsMarked(path, Head, MaxBytes))
             {
-                // Checked again just before: only a marked stub is ever deleted.
-                if (!IsStubFile(stub)) continue;
-                File.Delete(stub);
-                removed++;
+                case false: continue;
+                case null:
+                    failed++;
+                    logger.LogWarning("JellyfinMod could not read {Path} to tell whether it is one of its old placeholder stubs", path);
+                    continue;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+
+            // Jellyfin, whether this removes its item or its scan does once the file is gone, would delete that folder.
+            if (Directory.Exists(Path.ChangeExtension(path, ".trickplay")))
             {
-                failed++;
-                logger.LogWarning("JellyfinMod could not remove its old placeholder stub {Path}: {Error}", stub, error.Message);
+                logger.LogInformation("JellyfinMod left its old placeholder stub {Path}: removing its Jellyfin item would delete the trickplay folder beside it",
+                    path);
                 continue;
             }
 
-            if (item is Video { IsPlaceHolder: true }) DeleteItem(item);
+            // A lookup that failed is no answer: the stub stays and the run is tried again at the next start.
+            if (!TryFind(path, out var item) || (item is Video video ? HasOtherVersion(video) : false) is not { } grouped)
+            {
+                failed++;
+                logger.LogWarning("JellyfinMod could not read the Jellyfin item of {Path} to tell whether it can remove that old placeholder stub", path);
+                continue;
+            }
+
+            if (grouped)
+            {
+                logger.LogInformation("JellyfinMod left its old placeholder stub {Path}: its Jellyfin item has another version, which removing it would change",
+                    path);
+                continue;
+            }
+
+            switch (files.RemoveMarked(location, folders, Path.GetFileName(path), Head, MaxBytes))
+            {
+                case MarkedRemoval.Removed:
+                    removed++;
+                    if (item is Video { IsPlaceHolder: true }) DeleteItem(item);
+                    break;
+                case MarkedRemoval.Failed:
+                    failed++;
+                    logger.LogWarning("JellyfinMod could not remove its old placeholder stub {Path}", path);
+                    break;
+            }
         }
+
+        return true;
     }
 
-    private BaseItem? Find(string path)
+    /// <summary>
+    /// Whether a video is in a version group: an alternate of another item, or the main item of others, read as Jellyfin's
+    /// DeleteItem reads them; null when that could not be read.
+    /// </summary>
+    private bool? HasOtherVersion(Video video)
     {
         try
         {
-            return library.FindByPath(path, false);
+            return (video.PrimaryVersionId is { } primary && !primary.Equals(Guid.Empty)) || !video.OwnerId.Equals(Guid.Empty) ||
+                video.LocalAlternateVersions is { Length: > 0 } || video.LinkedAlternateVersions is { Length: > 0 } ||
+                library.GetLocalAlternateVersionIds(video).Any() || library.GetLinkedAlternateVersions(video).Any();
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             _ = error;
             return null;
+        }
+    }
+
+    /// <summary>Jellyfin's item for a file, or null when it has none; false when the lookup failed.</summary>
+    private bool TryFind(string path, out BaseItem? item)
+    {
+        try
+        {
+            item = library.FindByPath(path, false);
+            return true;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _ = error;
+            item = null;
+            return false;
         }
     }
 

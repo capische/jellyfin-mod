@@ -493,7 +493,15 @@ internal sealed partial class NativeWorld
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
                 return LibraryOf((BaseItem)arguments![0]!) is { } owner ? new List<Folder> { owner } : new List<Folder>();
-            case "DeleteItem": Remove((BaseItem)arguments![0]!); return null;
+            case "DeleteItem":
+                // As Jellyfin's DeleteItem (12.2), whatever its options: the item's extracted data goes with it, the trickplay folder
+                // named like its file beside it included (PathManager.GetExtractedDataPaths, ExternalDataManager.DeleteExternalItemFiles).
+                if (arguments![0] is BaseItem { Path: { Length: > 0 } deletedPath } && Path.GetDirectoryName(deletedPath) is { } deletedFolder &&
+                    Path.Combine(deletedFolder, Path.ChangeExtension(Path.GetFileName(deletedPath), ".trickplay")) is var trickplay &&
+                    Directory.Exists(trickplay))
+                    Directory.Delete(trickplay, true);
+                Remove((BaseItem)arguments![0]!);
+                return null;
             // Jellyfin saving an item (the placeholder sync stamps a stub's date and runtime, P1.FU24): the fixtures keep the
             // one instance, so there is nothing more to store.
             case "UpdateItemAsync": return Task.CompletedTask;

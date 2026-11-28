@@ -87,9 +87,9 @@ internal static class PlaceholderItemsScenarios
         {
             foreach (var empty in userSeriesSeasons.Append(userSeason).Append(userFilm)) Directory.CreateDirectory(empty);
 
-            var (removed, failed) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(removed == 4 && failed == 0 && stubs.All(stub => !File.Exists(stub)),
-                $"The clean-up removes the four marked stubs [removed {removed}, failed {failed}]");
+            var (removed, failed, complete) = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(removed == 4 && failed == 0 && complete && stubs.All(stub => !File.Exists(stub)),
+                $"The clean-up removes the four marked stubs and walks every location [removed {removed}, failed {failed}, complete {complete}]");
             Assert(File.Exists(real) && File.Exists(mine), "It leaves the real file and a .disc without the marker");
             // Only stub files are ever deleted (user, 2026-11-29: "never delete folders, only delete stub files (for now)"): the
             // season and title folders the removal emptied, the user's own empty folders and the library locations all stay.
@@ -100,7 +100,7 @@ internal static class PlaceholderItemsScenarios
                 string.Join(", ", kept.Where(path => !Directory.Exists(path))) + "]");
             Assert(!world.Native.Items.Any(item => item.Path is { } path && stubs.Contains(path)),
                 "Jellyfin's items of the removed stubs go with them");
-            Assert(host.Service<PlaceholderStubCleanup>().Run() == (0, 0), "A second run finds nothing more to remove");
+            Assert(host.Service<PlaceholderStubCleanup>().Run() == (0, 0, true), "A second run finds nothing more to remove");
         }
         finally
         {
@@ -124,7 +124,7 @@ internal static class PlaceholderItemsScenarios
         {
             foreach (var folder in new[] { overlapFilm, overlapSeason }) Directory.CreateDirectory(folder);
             foreach (var stub in overlapStubs) await File.WriteAllTextAsync(stub, stubBody);
-            var (overlapRemoved, overlapFailed) = host.Service<PlaceholderStubCleanup>().Run();
+            var (overlapRemoved, overlapFailed, _) = host.Service<PlaceholderStubCleanup>().Run();
             Assert(overlapRemoved == 2 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
                 $"With overlapping library locations the clean-up removes the two marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
             Assert(Directory.Exists(overlapFilm) && Directory.Exists(overlapSeason) && Directory.Exists(overlapSeries),
@@ -134,6 +134,63 @@ internal static class PlaceholderItemsScenarios
         {
             world.Native.VirtualFoldersHook = null;
             foreach (var path in new[] { overlapFilm, overlapSeries }) RemoveFixture(path);
+        }
+
+        // What the clean-up keeps (Codex review of 61534e1): a stub with a trickplay folder named like it beside it, which Jellyfin's
+        // removal of the stub's item would delete (the test host's DeleteItem does so too), stays with its item; so do a marked file
+        // with a second hardlink and a file that starts with the marker but not with the marker line. A library location that is
+        // not there leaves the run incomplete, so it is not recorded as done and runs again at the next start.
+        var media = Path.GetDirectoryName(world.Movies.Location)!;
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var keepFolder = Path.Combine(world.Movies.Location, "Keep Film (2020) [tmdbid-781]");
+        var trickStub = Path.Combine(keepFolder, "Keep Film (2020) [tmdbid-781].disc");
+        var trickplay = Path.Combine(keepFolder, "Keep Film (2020) [tmdbid-781].trickplay");
+        var trickImage = Path.Combine(trickplay, "320 - 10x10", "0.jpg");
+        var linkedStub = Path.Combine(keepFolder, "Keep Film linked.disc");
+        var linkedOther = Path.Combine(media, "keep-linked-" + tag + ".disc");
+        var prefixed = Path.Combine(keepFolder, "Keep Film prefixed.disc");
+        var goneFolder = Path.Combine(world.Movies.Location, "Gone Film (2020) [tmdbid-782]");
+        var goneStub = Path.Combine(goneFolder, "Gone Film (2020) [tmdbid-782].disc");
+        var missingLocation = Path.Combine(media, "unmounted-" + tag);
+        world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
+        {
+            ItemId = Guid.NewGuid().ToString(), Name = "Unmounted", Locations = [missingLocation], CollectionType = CollectionTypeOptions.movies
+        }).ToList();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(trickImage)!);
+            Directory.CreateDirectory(goneFolder);
+            await File.WriteAllBytesAsync(trickImage, new byte[16]);
+            await File.WriteAllTextAsync(trickStub, stubBody);
+            await File.WriteAllTextAsync(linkedStub, stubBody);
+            Assert(new UnixFileInspector().Link(linkedStub, linkedOther).Linked, "The marked file gets a second hardlink for the test");
+            await File.WriteAllTextAsync(prefixed, PlaceholderStubCleanup.Marker + "<discstub><message>mine</message></discstub>\n");
+            await File.WriteAllTextAsync(goneStub, stubBody);
+            world.Native.Scan(trickStub);
+            world.Native.Scan(goneStub);
+            Assert(world.Native.Items.Any(item => item.Path == trickStub) && world.Native.Items.Any(item => item.Path == goneStub),
+                "The stub beside the trickplay folder and the ordinary stub have their Jellyfin items");
+
+            var (keepRemoved, keepFailed, keepComplete) = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(keepRemoved == 1 && keepFailed == 0 && !File.Exists(goneStub) && !world.Native.Items.Any(item => item.Path == goneStub),
+                $"The clean-up still removes an ordinary marked stub and its item [removed {keepRemoved}, failed {keepFailed}]");
+            Assert(Directory.Exists(trickplay) && File.Exists(trickImage),
+                "The trickplay folder named like a stub survives: the stub's Jellyfin item, whose removal would delete it, is not removed");
+            Assert(File.Exists(trickStub) && world.Native.Items.Any(item => item.Path == trickStub),
+                "The stub beside that trickplay folder stays, with its item");
+            Assert(File.Exists(linkedStub) && File.Exists(linkedOther), "A marked file with a second hardlink is kept, both names");
+            Assert(File.Exists(prefixed), "A file that starts with the marker but not with the marker line is kept");
+            Assert(Directory.Exists(goneFolder) && Directory.Exists(keepFolder), "Their folders stay");
+            Assert(!keepComplete,
+                "A library location that is not there leaves the run incomplete, so the clean-up is not recorded as done and runs again at the next start");
+        }
+        finally
+        {
+            world.Native.VirtualFoldersHook = null;
+            foreach (var item in world.Native.Items.Where(item => item.Path is { } path &&
+                         (path.StartsWith(keepFolder + "/", StringComparison.Ordinal) || path.StartsWith(goneFolder + "/", StringComparison.Ordinal))).ToArray())
+                world.Native.Remove(item);
+            foreach (var path in new[] { keepFolder, goneFolder, linkedOther }) RemoveFixture(path);
         }
 
         // The real episode beside the stubs is a title the library holds, so the catalog backfills Old Stubs with it; waiting for
