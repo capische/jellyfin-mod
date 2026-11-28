@@ -99,10 +99,10 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
             {
                 using var scope = scopeFactory.CreateScope();
                 if (scope.ServiceProvider.GetService<SeriesMetadataRefresher>() is not { } refresher) return;
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(60));
-                // One TMDB request at a time (the user, 2026-11-26): four seasons at once made 29 requests in one second.
-                switch (await refresher.RefreshAsync(id, timeout.Token, requestsAtOnce: 1).ConfigureAwait(false))
+                // One TMDB request at a time (the user, 2026-11-26): four seasons at once made 29 requests in one second. No cutoff
+                // for the whole series: a long one (35 seasons at 2 s each) never finished inside a minute and started over on every
+                // pass (review P2, 2026-11-28); each request keeps its own timeout, and stopping the host still cancels.
+                switch (await refresher.RefreshAsync(id, cancellationToken, requestsAtOnce: 1).ConfigureAwait(false))
                 {
                     case SeriesRefreshOutcome.Refreshed when listed: refreshed++; placeholders?.Enqueue(libraryId, id); break;
                     case SeriesRefreshOutcome.Refreshed: loaded++; placeholders?.Enqueue(libraryId, id); break;
