@@ -412,7 +412,9 @@ public sealed class TmdbClient(IHttpClientFactory clients, Func<PluginConfigurat
                 Text(s, "overview"))).ToArray(),
             Text(item, mediaType == "movie" ? "original_title" : "original_name"), Cast: cast,
             // The vote count beside the score (P9.R4), which also ranks the search page's movies and shows together (TM2, D253).
-            VoteCount: Number(item, "vote_count") is { } votes && votes > 0 ? votes : null);
+            VoteCount: Number(item, "vote_count") is { } votes && votes > 0 ? votes : null,
+            // A series' TMDB status (nr.t1): one that has not ended is refreshed once a day, so its next season arrives.
+            Status: mediaType == "series" ? Text(item, "status") : null);
     }
 
     private static TmdbCastCredit CastCredit(JsonElement person) => new(Number(person, "id") ?? 0, Text(person, "name") ?? string.Empty,
@@ -448,8 +450,20 @@ public sealed record TmdbMetadata(
     [property: JsonPropertyName("originalTitle")] string? OriginalTitle = null,
     [property: JsonPropertyName("episodeRatings")] IReadOnlyDictionary<int, double>? EpisodeRatings = null,
     [property: JsonPropertyName("cast")] IReadOnlyList<TmdbCastCredit>? Cast = null,
-    [property: JsonPropertyName("voteCount")] int? VoteCount = null)
+    [property: JsonPropertyName("voteCount")] int? VoteCount = null,
+    [property: JsonPropertyName("status")] string? Status = null)
 {
+    /// <summary>
+    /// Whether TMDB says a series will have no more episodes (nr.t1): <c>Ended</c> or <c>Canceled</c>. A series stored before its
+    /// status was kept has none and counts as continuing, so the next preload refreshes it once and stores it.
+    /// </summary>
+    [JsonIgnore]
+    public bool HasEnded => IsEndedStatus(Status);
+
+    /// <summary>Whether a TMDB series status says it will have no more episodes.</summary>
+    public static bool IsEndedStatus(string? status) => status is not null && (status.Equals("Ended", StringComparison.OrdinalIgnoreCase) ||
+        status.Equals("Canceled", StringComparison.OrdinalIgnoreCase) || status.Equals("Cancelled", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
     /// The series with TMDB's rating of each listed episode, by TMDB episode id (P1.FU14): an episode Jellyfin has no item
     /// for shows it as a native episode shows its community rating. Kept here, not on the episode rows, so no column is

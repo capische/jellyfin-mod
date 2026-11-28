@@ -186,7 +186,9 @@ public sealed class JellyfinTmdb(IServiceProvider services, ILogger<JellyfinTmdb
             series.OriginalName,
             // The manager reads a series with its credits; its regular cast is kept as the plugin's own requests keep it (P1.FU15).
             Cast: EpisodeCredits.Cast((series.Credits?.Cast ?? []).Where(person => person is not null).Select(Credit)),
-            VoteCount: Votes(series.VoteCount));
+            VoteCount: Votes(series.VoteCount),
+            // The series' TMDB status, as the plugin's own requests read it (nr.t1).
+            Status: string.IsNullOrWhiteSpace(series.Status) ? null : series.Status);
     }
 
     private static TmdbCastCredit Credit(TMDbLib.Objects.TvShows.Cast person) =>
