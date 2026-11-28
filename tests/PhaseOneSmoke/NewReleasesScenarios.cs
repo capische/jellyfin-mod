@@ -185,7 +185,7 @@ internal static class NewReleasesScenarios
                 await using var database = new ModDbContext(dbPath);
                 var marked = await database.AutomationTargets.AsNoTracking().Where(row => row.MetadataRefreshedAt != null)
                     .Select(row => row.TargetId).ToListAsync();
-                if (marked.Contains(returning) && marked.Contains(unknown) && marked.Contains(gone)) break;
+                if (marked.Contains(returning) && marked.Contains(unknown) && requests.Contains("tv/9105")) break;
                 if (DateTime.UtcNow > deadline) throw new InvalidOperationException("The preload pass did not refresh the continuing series within 60 s");
                 await Task.Delay(250);
             }
@@ -204,6 +204,11 @@ internal static class NewReleasesScenarios
                     "The daily mark is a series bookkeeping row that is never due for a search");
             }
 
+            // The failed one has its request; let its pass finish before counting.
+            await Task.Delay(EpisodeListPreloader.PauseBetweenSeries * 2);
+            await using (var database = new ModDbContext(dbPath))
+                Assert(!await database.AutomationTargets.AnyAsync(row => row.TargetId == gone && row.MetadataRefreshedAt != null),
+                    "A failed refresh does not stamp the daily refresh mark");
             var before = requests.Count;
             preloader.Kick();
             await Task.Delay(TimeSpan.FromSeconds(4));

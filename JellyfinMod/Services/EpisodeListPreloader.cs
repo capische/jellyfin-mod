@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using JellyfinMod.Data;
@@ -20,7 +21,8 @@ namespace JellyfinMod.Services;
 /// <see cref="AutomationTargetState.MetadataRefreshedAt"/> mark automation's daily refresh writes (P6.M4), so neither repeats the
 /// other. A pass runs after each catalog reconcile and at least every few hours. One series at a time, its TMDB requests one at a time, with a pause between series, through the same <see cref="SeriesMetadataRefresher"/> as the
 /// first open; a library scan is waited out, and a busy library or a failed load waits for the next pass (Jellyfin's TMDb
-/// connection reports a passing error as not found, so nothing is given up on).
+/// connection reports a passing error as not found, so nothing is given up on). A series between seasons whose refresh fails waits a
+/// day before the next try, remembered in memory and never as a refresh mark; one still airing or never loaded tries on every pass.
 /// </summary>
 public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILibraryManager library, ILogger<EpisodeListPreloader> logger,
     Placeholders.PlaceholderSyncQueue? placeholders = null) : IHostedService
@@ -37,6 +39,12 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
     private static readonly TimeSpan ScanPoll = TimeSpan.FromSeconds(10);
 
     private readonly SemaphoreSlim gate = new(1, 1);
+
+    /// <summary>
+    /// When a series between seasons last failed to refresh, kept in memory only, so it waits a day like a refreshed one rather than
+    /// asking TMDB again on every pass (review P3-9), without writing the refresh mark a failure has not earned (review P3, 2026-11-28).
+    /// </summary>
+    private readonly ConcurrentDictionary<Guid, DateTime> failedAt = new();
     private CancellationTokenSource? stopping;
     private int again;
 
@@ -74,7 +82,7 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
     {
         await WaitForScanAsync(cancellationToken).ConfigureAwait(false);
         var now = DateTime.UtcNow;
-        List<(Guid Id, Guid? LibraryId, bool Listed)> due;
+        List<(Guid Id, Guid? LibraryId, bool Listed, bool Returning)> due;
         int airing, returning;
         using (var scope = scopeFactory.CreateScope())
         {
@@ -96,12 +104,13 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
             var rows = series.Where(row => access.IsLiveLibrary(row.TargetLibraryId))
                 .Select(row => (row.Id, row.TargetLibraryId, Listed: row.Listed && SeriesMetadataRefresher.HasCurrentListMetadata(row.MetadataJson),
                     row.Airing, Returning: !row.Airing && !Ended(row.MetadataJson) &&
-                        (row.RefreshedAt is not { } last || now - last >= ReturningRefreshInterval)))
+                        (row.RefreshedAt is not { } last || now - last >= ReturningRefreshInterval) &&
+                        !(failedAt.TryGetValue(row.Id, out var failed) && now - failed < ReturningRefreshInterval)))
                 .Where(row => !row.Listed || row.Airing || row.Returning)
                 .OrderBy(row => row.Listed ? row.Airing ? 1 : 2 : 0).ToList();
             airing = rows.Count(row => row.Listed && row.Airing);
             returning = rows.Count(row => row.Listed && !row.Airing);
-            due = rows.Select(row => (row.Id, row.TargetLibraryId, row.Listed)).ToList();
+            due = rows.Select(row => (row.Id, row.TargetLibraryId, row.Listed, Returning: row.Listed && !row.Airing)).ToList();
         }
 
         if (due.Count == 0) return;
@@ -113,7 +122,7 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
         {
             if (index > 0) await Task.Delay(PauseBetweenSeries, cancellationToken).ConfigureAwait(false);
             await WaitForScanAsync(cancellationToken).ConfigureAwait(false);
-            var (id, libraryId, listed) = due[index];
+            var (id, libraryId, listed, between) = due[index];
             try
             {
                 using var scope = scopeFactory.CreateScope();
@@ -131,7 +140,10 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
 
                 // Only a refresh that happened starts the day: a busy library or a failure tries again on the next pass.
                 if (outcome == SeriesRefreshOutcome.Refreshed)
+                {
+                    failedAt.TryRemove(id, out _);
                     await MarkRefreshedAsync(scope.ServiceProvider.GetRequiredService<ModDbContext>(), id, cancellationToken).ConfigureAwait(false);
+                }
             }
             catch (TmdbException error) when (error.Code == "not_configured")
             {
@@ -145,10 +157,10 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
             {
                 failed++;
                 logger.LogInformation("JellyfinMod could not preload the episode list of series {Entry}; {When}: {Error}", id,
-                    listed ? "it is tried again in a day" : "the next pass tries again", error.Message);
-                // A listed series that fails (a TMDB id that went away, an answer that cannot be read) waits a day like a refreshed
-                // one, rather than asking TMDB again on every pass (review P3-9, 2026-11-28). One never loaded keeps trying each pass.
-                if (listed) await MarkFailedAsync(id, cancellationToken).ConfigureAwait(false);
+                    between ? "it is tried again in a day" : "the next pass tries again", error.Message);
+                // A series between seasons that fails (a TMDB id that went away, an answer that cannot be read) waits a day, rather
+                // than asking TMDB again on every pass (review P3-9). One still airing or never loaded keeps trying each pass.
+                if (between) failedAt[id] = DateTime.UtcNow;
             }
         }
 
@@ -188,19 +200,6 @@ public sealed class EpisodeListPreloader(IServiceScopeFactory scopeFactory, ILib
 
         row.MetadataRefreshedAt = DateTime.UtcNow;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task MarkFailedAsync(Guid seriesId, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using var scope = scopeFactory.CreateScope();
-            await MarkRefreshedAsync(scope.ServiceProvider.GetRequiredService<ModDbContext>(), seriesId, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception error) when (error is not OutOfMemoryException && error is not OperationCanceledException)
-        {
-            logger.LogDebug(error, "JellyfinMod could not record the failed refresh of series {Entry}", seriesId);
-        }
     }
 
     private async Task WaitForScanAsync(CancellationToken cancellationToken)
