@@ -245,9 +245,11 @@ public static class PlaceholderBackfill
                         plans.Add(await service.SyncBatchAsync(libraries[index], cancellationToken).ConfigureAwait(false));
                     // Once per process and library, after its first complete sync: the requeue lists every item of four kinds, too
                     // much for every backfill run (review P3-7); a restart is what drops the refreshes it requeues.
-                    if (!service.NeedsSync(libraries[index]) && RequeuedLibraries.TryAdd(libraries[index], 0))
+                    // Recorded only once it returned, so a failed read is tried again at the next batch (the gate keeps them apart).
+                    if (!service.NeedsSync(libraries[index]) && !RequeuedLibraries.ContainsKey(libraries[index]))
                     {
                         var requeued = PlaceholderItems.RequeueUnrefreshed(library, libraries[index]);
+                        RequeuedLibraries.TryAdd(libraries[index], 0);
                         if (requeued > 0)
                             logger.LogInformation("JellyfinMod queued the metadata and image refresh again of {Count} placeholder item(s) Jellyfin never refreshed in library {Library}",
                                 requeued, libraries[index]);
