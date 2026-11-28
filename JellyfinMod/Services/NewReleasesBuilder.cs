@@ -352,7 +352,8 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 ItemIds = candidates.Select(group => group.Key).ToArray(), IncludeItemTypes = [BaseItemKind.Series],
                 GroupByPresentationUniqueKey = false
             });
-            foreach (var seriesId in seen)
+            // Only copies Jellyfin files today in a TV library the user can read: a stored library can be out of date (review P2).
+            foreach (var seriesId in seen.Where(id => access.InReadableLibrary(user, "series", id)))
                 foreach (var tmdbId in candidates[seriesId])
                     if (copies.TryGetValue("tmdb:" + tmdbId.ToString(CultureInfo.InvariantCulture), out var set)) set.Add(seriesId);
         }

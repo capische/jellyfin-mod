@@ -44,6 +44,14 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     public bool CanUseLibrary(User user, string mediaType, Guid? id) =>
         id.HasValue && GetLibraries(user, mediaType).Any(folder => folder.Id == id);
 
+    /// <summary>
+    /// Whether Jellyfin files this item, today, in a library of this type the user can read: for an item found by id, which a
+    /// query by explicit ids does not check (review P2, 2026-11-28: a series moved to a private library keeps its id).
+    /// </summary>
+    public bool InReadableLibrary(User user, string mediaType, Guid itemId) =>
+        library.GetItemById(itemId) is { } item &&
+        (library.GetCollectionFolders(item) ?? []).Any(folder => GetLibraries(user, mediaType).Any(readable => readable.Id == folder.Id));
+
     /// <summary>Checks access to a supplied destination when the caller did not filter by media type.</summary>
     public bool CanUseLibrary(User user, Guid id) =>
         GetLibraries(user, "movie").Concat(GetLibraries(user, "series")).Any(folder => folder.Id == id);
@@ -223,27 +231,49 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     }
 
     /// <summary>
-    /// The episodes of a set this user may read, with the same rule as <see cref="CanReadEpisode(User, Episode)"/>: an
-    /// unbound episode follows its series, a bound one must be among the series' visible episodes or a further version of
-    /// one that the user may see. Each series is enumerated once.
+    /// The episodes of a set this user may read, with the rule of <see cref="CanReadEpisode(User, Episode)"/>, applied to every
+    /// live item that stands for the episode: its selected item and each main episode binding, each only while Jellyfin still has
+    /// it (review P2/P3, 2026-11-28). A further version is decided by its main episode, so a blocked alternate never hides an
+    /// episode whose main one the user may see. An episode with no live item (unbound, or a stale id Jellyfin no longer has)
+    /// follows its series; one with live items is readable when the user may see one of them among its own series' episodes,
+    /// the series being the one Jellyfin files the item under (a binding-only series included). Each series is enumerated once.
     /// </summary>
     public async Task<HashSet<Guid>> ReadableEpisodeIdsAsync(ModDbContext database, User user, IReadOnlyCollection<Entry> entries,
         IReadOnlyCollection<Episode> episodes, CancellationToken cancellationToken)
     {
-        var readable = new HashSet<Guid>(episodes.Where(episode => !episode.JellyfinItemId.HasValue).Select(episode => episode.Id));
-        foreach (var group in episodes.Where(episode => episode.JellyfinItemId.HasValue).GroupBy(episode => episode.EntryId))
+        var ids = episodes.Select(episode => episode.Id).ToArray();
+        var bindings = (await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.EpisodeId) && binding.OwnerItemId == null)
+                .Select(binding => new { binding.EpisodeId, binding.JellyfinItemId, binding.SeriesItemId })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(binding => binding.EpisodeId);
+        var seriesEpisodes = new Dictionary<(Guid? Library, Guid Series), HashSet<Guid>>();
+        HashSet<Guid> EpisodesOf(Guid? libraryId, Guid seriesId)
         {
-            var entry = entries.FirstOrDefault(candidate => candidate.Id == group.Key);
-            var visible = new HashSet<Guid>();
-            if (entry?.JellyfinItemId is { } seriesId &&
-                NativeItem(user, "series", entry.TargetLibraryId, seriesId) is { } series)
-                visible.UnionWith(GetEpisodes(user, series).Select(item => item.Id));
-            var mains = visible.ToArray();
-            visible.UnionWith((await database.EpisodeBindings.AsNoTracking()
-                    .Where(binding => binding.OwnerItemId != null && mains.Contains(binding.OwnerItemId.Value))
-                    .Select(binding => binding.JellyfinItemId).ToListAsync(cancellationToken).ConfigureAwait(false))
-                .Where(itemId => CanSeeVersion(user, itemId)));
-            readable.UnionWith(group.Where(episode => CanReadEpisode(episode, visible)).Select(episode => episode.Id));
+            if (!seriesEpisodes.TryGetValue((libraryId, seriesId), out var found))
+                seriesEpisodes[(libraryId, seriesId)] = found = NativeItem(user, "series", libraryId, seriesId) is { } series
+                    ? GetEpisodes(user, series).Select(item => item.Id).ToHashSet()
+                    : [];
+            return found;
+        }
+
+        var readable = new HashSet<Guid>();
+        foreach (var episode in episodes)
+        {
+            var entry = entries.FirstOrDefault(candidate => candidate.Id == episode.EntryId);
+            var live = new List<(Guid Item, Guid? Series)>();
+            if (episode.JellyfinItemId is { } selected && library.GetItemById(selected) is { } item)
+            {
+                // A further version stands for its main episode, which is what the user's queries list.
+                var main = MainVersionOf(selected) is { } owner && library.GetItemById(owner) is { } ownerItem ? ownerItem : item;
+                live.Add((main.Id, (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
+            }
+
+            foreach (var binding in bindings[episode.Id])
+                if (library.GetItemById(binding.JellyfinItemId) is not null) live.Add((binding.JellyfinItemId, binding.SeriesItemId));
+            if (live.Count == 0 || live.Any(candidate =>
+                    (candidate.Series is { } series && series != Guid.Empty ? series : entry?.JellyfinItemId) is { } seriesId &&
+                    EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Item) && CanSeeVersion(user, candidate.Item)))
+                readable.Add(episode.Id);
         }
 
         return readable;
