@@ -9,6 +9,7 @@ public sealed partial class UnixFileInspector
     private const uint StatxBasicStats = 0x7ff;
     private const uint StatxBirthTime = 0x800;
     private const uint StatxRequiredStats = 0x304;
+    private const uint StatxTypeAndInode = 0x101;
 
     /// <summary>Inspects an existing regular file and resolves its final canonical path.</summary>
     public bool TryInspect(string path, out UnixFileSnapshot snapshot)
@@ -380,6 +381,10 @@ public sealed partial class UnixFileInspector
         {
             for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
             if (NativeMethods.Statx(descriptor, string.Empty, AtEmptyPath | AtSymlinkNoFollow, StatxBasicStats, buffer) != 0) return null;
+            // Only a directory whose inode the filesystem reported (STATX_TYPE and STATX_INO in the mask) has an identity here.
+            var mask = unchecked((uint)Marshal.ReadInt32(buffer, 0));
+            var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
+            if ((mask & StatxTypeAndInode) != StatxTypeAndInode || (mode & 0xF000) != 0x4000) return null;
             var inode = unchecked((ulong)Marshal.ReadInt64(buffer, 32));
             var major = unchecked((uint)Marshal.ReadInt32(buffer, 136));
             var minor = unchecked((uint)Marshal.ReadInt32(buffer, 140));

@@ -133,11 +133,12 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
         // Every configured location of every library, by filesystem identity: a folder that is one is never dropped, whatever name
         // another library's walk reaches it by (overlapping locations, a link, a bind mount; review P1, 2026-11-28). A folder that
         // holds one is never empty, so it never goes either. The location is stat'ed as written, so the kernel resolves its links
-        // and "..". One that cannot be identified leaves every folder of this run in place; the marked stubs still go.
+        // and "..". One that cannot be identified as a folder (a blank entry, a file, a broken link, an unreadable path) leaves
+        // every folder of this run in place; the marked stubs still go.
         locationIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var location in folders.SelectMany(folder => folder.Locations ?? []).Where(path => !string.IsNullOrWhiteSpace(path)))
+        foreach (var location in folders.SelectMany(folder => folder.Locations ?? []))
         {
-            if (files.TryGetDirectoryId(location, out var id))
+            if (files.TryGetDirectoryId(location ?? string.Empty, out var id))
             {
                 locationIds.Add(id);
                 continue;
@@ -232,10 +233,25 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
 
     /// <summary>
     /// Whether a folder is a configured library location, by device and inode; a folder whose identity cannot be read counts as
-    /// one, and so does every folder of a run that could not identify every location, so it stays.
+    /// one, and so does every folder of a run that could not identify every location, so it stays. The folder is identified both
+    /// as the walk listed it and as the delete will name it (.NET collapses ".." before any link is followed, the kernel after;
+    /// Codex review of the identity fix, P1 1): when the two are not the same folder it stays too.
     /// </summary>
-    private bool IsLibraryLocation(string folder) =>
-        locationIds is null || !files.TryGetDirectoryId(folder, out var id) || locationIds.Contains(id);
+    private bool IsLibraryLocation(string folder)
+    {
+        if (locationIds is null || !files.TryGetDirectoryId(folder, out var listed)) return true;
+        string deleted;
+        try
+        {
+            if (!files.TryGetDirectoryId(Path.GetFullPath(folder), out deleted)) return true;
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return true;
+        }
+
+        return listed != deleted || locationIds.Contains(listed);
+    }
 
     /// <summary>Removes a season or title folder the removal left empty, and Jellyfin's item for it; true when it was removed.</summary>
     private bool DropFolder(string folder)

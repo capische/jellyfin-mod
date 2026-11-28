@@ -105,17 +105,15 @@ internal static class PlaceholderItemsScenarios
         // Overlapping library locations (review P1, 2026-11-28): a title folder the movies library walks that is also another
         // library's own location, and a season folder that is one. Their last stubs go; neither folder is ever dropped, while an
         // ordinary season folder beside them still is.
+        var media = Path.GetDirectoryName(world.Movies.Location)!;
         var overlapFilm = Path.Combine(world.Movies.Location, "Overlap Film (2022) [tmdbid-772]");
         var overlapSeries = Path.Combine(world.Tv.Location, "Overlap Show [tmdbid-773]");
         var overlapSeason = Path.Combine(overlapSeries, "Season 01");
         var plainSeason = Path.Combine(overlapSeries, "Season 02");
-        foreach (var folder in new[] { overlapFilm, overlapSeason, plainSeason }) Directory.CreateDirectory(folder);
         // And one reached through a link (review P1 of the delta, 2026-11-28): a library whose location is a link to a title folder
         // the movies library walks; the strings differ, the folder is the same.
         var aliasFilm = Path.Combine(world.Movies.Location, "Alias Film (2023) [tmdbid-774]");
-        var aliasLink = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "kids-alias");
-        Directory.CreateDirectory(aliasFilm);
-        Directory.CreateSymbolicLink(aliasLink, aliasFilm);
+        var aliasLink = Path.Combine(media, "kids-alias");
         // Two more names for a folder that is another library's location (review P1, third round, 2026-11-28), which the clean-up tells
         // apart by filesystem identity, not by path: a title folder that one library walks through the first of two bind mounts of
         // one folder while another library has it as its location through the second; and a location written through a link
@@ -124,22 +122,21 @@ internal static class PlaceholderItemsScenarios
         var bindMovies = Path.Combine(Environment.GetEnvironmentVariable("JFMOD_ALIAS_A")!, bindRoot);
         var bindFilm = Path.Combine(bindMovies, "Bind Film (2024) [tmdbid-775]");
         var bindLocation = Path.Combine(Environment.GetEnvironmentVariable("JFMOD_ALIAS_B")!, bindRoot, "Bind Film (2024) [tmdbid-775]");
-        Directory.CreateDirectory(bindFilm);
         var dotFilm = Path.Combine(world.Movies.Location, "Dot Film (2024) [tmdbid-776]");
-        var dotLink = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "dot-link");
+        var dotLink = Path.Combine(media, "dot-link");
         var dotLocation = dotLink + "/../" + Path.GetFileName(dotFilm);
-        Directory.CreateDirectory(dotFilm);
-        Directory.CreateSymbolicLink(dotLink, aliasFilm);
-        // .NET collapses ".." before it looks (Directory.Exists too), so the kernel's answer is read through the same device and inode.
-        var inspector = host.Service<UnixFileInspector>();
-        string SameFolder(string path) => inspector.TryGetDirectoryId(path, out var id) ? id : "unidentified " + path;
-        Assert(SameFolder(bindLocation) == SameFolder(bindFilm) && SameFolder(dotLocation) == SameFolder(dotFilm) &&
-            !Directory.Exists(Path.GetFullPath(dotLocation)),
-            "The bind-mount and link-then-\"..\" locations name the two title folders, and the \"..\" one names another path as written");
+        // And a walked library root written through a link followed by ".." where both of its readings exist (Codex review of the
+        // identity fix, P1 1): the kernel reads twin/media/link/../Movies as twin/alt/Movies, .NET lists and deletes in
+        // twin/media/Movies, whose title folder is another library's location. Checked under one name and deleted under the other,
+        // that location would go.
+        var twin = Path.Combine(media, "twin-" + Guid.NewGuid().ToString("N")[..8]);
+        var twinWalk = Path.Combine(twin, "media", "link") + "/../Movies";
+        var twinFilm = Path.Combine(twin, "media", "Movies", "Twin Film (2024) [tmdbid-778]");
+        var twinOther = Path.Combine(twin, "alt", "Movies", "Twin Film (2024) [tmdbid-778]");
         var overlapStubs = new[] { Path.Combine(overlapFilm, "Overlap Film (2022) [tmdbid-772].disc"), Path.Combine(overlapSeason, "Overlap Show S01E01.disc"),
             Path.Combine(plainSeason, "Overlap Show S02E01.disc"), Path.Combine(aliasFilm, "Alias Film (2023) [tmdbid-774].disc"),
-            Path.Combine(bindFilm, "Bind Film (2024) [tmdbid-775].disc"), Path.Combine(dotFilm, "Dot Film (2024) [tmdbid-776].disc") };
-        foreach (var stub in overlapStubs) await File.WriteAllTextAsync(stub, stubBody);
+            Path.Combine(bindFilm, "Bind Film (2024) [tmdbid-775].disc"), Path.Combine(dotFilm, "Dot Film (2024) [tmdbid-776].disc"),
+            Path.Combine(twinFilm, "Twin Film (2024) [tmdbid-778].disc") };
         world.Native.VirtualFoldersHook = folders => folders.Concat(new[]
         {
             new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Film Root", Locations = [overlapFilm], CollectionType = CollectionTypeOptions.movies },
@@ -147,15 +144,34 @@ internal static class PlaceholderItemsScenarios
             new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Kids", Locations = [aliasLink], CollectionType = CollectionTypeOptions.movies },
             new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Bind Movies", Locations = [bindMovies], CollectionType = CollectionTypeOptions.movies },
             new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Bind Root", Locations = [bindLocation], CollectionType = CollectionTypeOptions.movies },
-            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Dot Root", Locations = [dotLocation], CollectionType = CollectionTypeOptions.movies }
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Dot Root", Locations = [dotLocation], CollectionType = CollectionTypeOptions.movies },
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Twin Movies", Locations = [twinWalk], CollectionType = CollectionTypeOptions.movies },
+            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Twin Root", Locations = [twinFilm], CollectionType = CollectionTypeOptions.movies }
         }).ToList();
-        bool bindKept, dotKept;
-        // The host has no plugin instance, so the clean-up's done flag is never set here and it runs again.
+        bool bindKept, dotKept, twinKept;
+        // The host has no plugin instance, so the clean-up's done flag is never set here and it runs again. Every fixture is made
+        // inside the try, so a failed check still takes them all away.
         try
         {
+            foreach (var folder in new[] { overlapFilm, overlapSeason, plainSeason, aliasFilm, bindFilm, dotFilm, twinFilm, twinOther,
+                         Path.Combine(twin, "alt", "anchor") })
+                Directory.CreateDirectory(folder);
+            Directory.CreateSymbolicLink(aliasLink, aliasFilm);
+            Directory.CreateSymbolicLink(dotLink, aliasFilm);
+            Directory.CreateSymbolicLink(Path.Combine(twin, "media", "link"), Path.Combine(twin, "alt", "anchor"));
+            foreach (var stub in overlapStubs) await File.WriteAllTextAsync(stub, stubBody);
+            // .NET collapses ".." before it looks (Directory.Exists too), so the kernel's answer is read through the same device and inode.
+            var inspector = host.Service<UnixFileInspector>();
+            string SameFolder(string path) => inspector.TryGetDirectoryId(path, out var id) ? id : "unidentified " + path;
+            Assert(SameFolder(bindLocation) == SameFolder(bindFilm) && SameFolder(dotLocation) == SameFolder(dotFilm) &&
+                !Directory.Exists(Path.GetFullPath(dotLocation)) &&
+                SameFolder(twinWalk) == SameFolder(Path.Combine(twin, "alt", "Movies")) && Directory.Exists(Path.GetFullPath(twinWalk)),
+                "The bind-mount and link-then-\"..\" locations name the title folders, the \"..\" one names another path as written, and " +
+                "the twin walk's two readings both exist");
+
             var (overlapRemoved, overlapFailed) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(overlapRemoved == 6 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
-                $"With overlapping library locations the clean-up still removes the six marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
+            Assert(overlapRemoved == 7 && overlapFailed == 0 && overlapStubs.All(stub => !File.Exists(stub)),
+                $"With overlapping library locations the clean-up still removes the seven marked stubs [removed {overlapRemoved}, failed {overlapFailed}]");
             Assert(Directory.Exists(overlapFilm) && Directory.Exists(overlapSeason),
                 "It never removes a folder that is a library location, though the walk of another library reaches it as a title or a season");
             Assert(Directory.Exists(aliasFilm) && Directory.Exists(aliasLink),
@@ -164,50 +180,67 @@ internal static class PlaceholderItemsScenarios
                 "It still removes an ordinary season folder it emptied, and keeps the series folder that holds a library location");
             bindKept = Directory.Exists(bindFilm);
             dotKept = Directory.Exists(dotFilm);
+            twinKept = Directory.Exists(twinFilm) && Directory.Exists(twinOther);
         }
         finally
         {
             world.Native.VirtualFoldersHook = null;
-            Directory.Delete(overlapFilm, true);
-            Directory.Delete(overlapSeries, true);
-            if (Directory.Exists(aliasLink)) Directory.Delete(aliasLink);
-            if (File.Exists(dotLink) || Directory.Exists(dotLink)) Directory.Delete(dotLink);
-            if (Directory.Exists(aliasFilm)) Directory.Delete(aliasFilm, true);
-            if (Directory.Exists(dotFilm)) Directory.Delete(dotFilm, true);
-            Directory.Delete(bindMovies, true);
+            foreach (var path in new[] { aliasLink, dotLink, overlapFilm, overlapSeries, aliasFilm, dotFilm, bindMovies, twin }) RemoveFixture(path);
         }
 
-        // A library location that cannot be identified (a link to a folder that is gone): the run still removes the marked stubs,
-        // but drops no folder at all, since the folder it would drop might be that location under another name.
-        var keptFilm = Path.Combine(world.Movies.Location, "Kept Film (2025) [tmdbid-777]");
-        var keptStub = Path.Combine(keptFilm, "Kept Film (2025) [tmdbid-777].disc");
-        var goneLink = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "gone-link");
-        Directory.CreateDirectory(keptFilm);
-        await File.WriteAllTextAsync(keptStub, stubBody);
-        Directory.CreateSymbolicLink(goneLink, Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "gone-" + Guid.NewGuid().ToString("N")[..8]));
-        world.Native.VirtualFoldersHook = folders => folders.Append(
-            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Gone Root", Locations = [goneLink], CollectionType = CollectionTypeOptions.movies }).ToList();
-        bool goneKept;
-        try
+        // A library location that cannot be identified, each in a run of its own: a link to a folder that is gone, a regular file and
+        // a blank entry. The run still removes the marked stubs, but drops no folder at all, since the folder it would drop might be
+        // that location under another name.
+        var unidentified = new List<string>();
+        foreach (var (kind, makeLocation) in new (string, Func<string>)[]
         {
-            var (goneRemoved, goneFailed) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(goneRemoved == 1 && goneFailed == 0 && !File.Exists(keptStub),
-                $"With a library location it cannot identify the clean-up still removes the marked stub [removed {goneRemoved}, failed {goneFailed}]");
-            goneKept = Directory.Exists(keptFilm);
-        }
-        finally
+            ("a link to a folder that is gone", () =>
+            {
+                var link = Path.Combine(media, "gone-link");
+                Directory.CreateSymbolicLink(link, Path.Combine(media, "gone-" + Guid.NewGuid().ToString("N")[..8]));
+                return link;
+            }),
+            ("a regular file", () =>
+            {
+                var file = Path.Combine(media, "not-a-folder");
+                File.WriteAllText(file, "a file");
+                return file;
+            }),
+            ("a blank entry", () => string.Empty)
+        })
         {
-            world.Native.VirtualFoldersHook = null;
-            File.Delete(goneLink);
-            if (Directory.Exists(keptFilm)) Directory.Delete(keptFilm, true);
+            var keptFilm = Path.Combine(world.Movies.Location, "Kept Film (2025) [tmdbid-777]");
+            var keptStub = Path.Combine(keptFilm, "Kept Film (2025) [tmdbid-777].disc");
+            string? location = null;
+            try
+            {
+                Directory.CreateDirectory(keptFilm);
+                await File.WriteAllTextAsync(keptStub, stubBody);
+                location = makeLocation();
+                world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
+                {
+                    ItemId = Guid.NewGuid().ToString(), Name = "Unidentified Root", Locations = [location], CollectionType = CollectionTypeOptions.movies
+                }).ToList();
+                var (goneRemoved, goneFailed) = host.Service<PlaceholderStubCleanup>().Run();
+                Assert(goneRemoved == 1 && goneFailed == 0 && !File.Exists(keptStub),
+                    $"With a library location that is {kind} the clean-up still removes the marked stub [removed {goneRemoved}, failed {goneFailed}]");
+                if (!Directory.Exists(keptFilm)) unidentified.Add(kind);
+            }
+            finally
+            {
+                world.Native.VirtualFoldersHook = null;
+                if (!string.IsNullOrEmpty(location)) RemoveFixture(location);
+                RemoveFixture(keptFilm);
+            }
         }
 
         var dropped = new[]
         {
             (bindKept, "a title folder another library has as its location through a second bind mount"),
             (dotKept, "a title folder another library has as its location through a link followed by \"..\""),
-            (goneKept, "the folder it emptied in a run with a library location it cannot identify")
-        }.Where(check => !check.Item1).Select(check => check.Item2).ToArray();
+            (twinKept, "a title folder another library has as its location, walked through a root whose \"..\" reads two ways")
+        }.Where(check => !check.Item1).Select(check => check.Item2)
+            .Concat(unidentified.Select(kind => $"the folder it emptied in a run with a library location that is {kind}")).ToArray();
         Assert(dropped.Length == 0, "It never removes a folder that is, or may be, a library location under another name [removed: " +
             string.Join("; ", dropped) + "]");
 
@@ -242,6 +275,13 @@ internal static class PlaceholderItemsScenarios
             database.Entries.Remove(await database.Entries.SingleAsync(entry => entry.Id == filmId));
             await database.SaveChangesAsync();
         }
+    }
+
+    /// <summary>Removes a test fixture if it is there: a link (to a folder or dangling) or a file by unlinking it, a folder with its contents.</summary>
+    private static void RemoveFixture(string path)
+    {
+        if (new FileInfo(path).LinkTarget is not null || File.Exists(path)) File.Delete(path);
+        else if (Directory.Exists(path)) Directory.Delete(path, true);
     }
 
     private static async Task DeleteRepairAsync(World world, string dbPath)
