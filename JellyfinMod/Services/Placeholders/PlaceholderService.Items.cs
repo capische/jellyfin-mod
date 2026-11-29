@@ -436,6 +436,13 @@ public sealed partial class PlaceholderService
                         present.Add((s, number));
                         if (Ready(episode)) twins.TryAdd((s, number), episode);
                     }
+            // A stub of the stubs line that its clean-up kept (a trickplay folder beside it, or a version group) still stands for its
+            // episode: no placeholder is made beside it, and it takes none's place.
+            foreach (var episode in reals.SelectMany(series => episodesOf[series.Id]).Where(episode => episode.IsPlaceHolder &&
+                         !PlaceholderItems.IsOwn(episode) && PlaceholderStubCleanup.IsStubFile(episode.Path)))
+                if (episode.ParentIndexNumber is { } s && episode.IndexNumber is { } first)
+                    for (var number = first; number <= Math.Max(first, episode.IndexNumberEnd ?? first); number++)
+                        present.Add((s, number));
             var listed = tracked[entry.Id].ToArray();
             // Aired, or it had a file (reclaimed, or the catalog still says on disk for a file Jellyfin no longer holds): an
             // episode that had a file has aired, whatever date the catalog has for it.

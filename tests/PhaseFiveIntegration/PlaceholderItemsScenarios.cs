@@ -30,6 +30,47 @@ internal static class PlaceholderItemsScenarios
 
     private static async Task StubCleanupAsync(PluginHost host, HttpClient admin, World world, string dbPath)
     {
+        var inUse = FillEmptyLibraries(world);
+        try
+        {
+            await StubCleanupCoreAsync(host, admin, world, dbPath);
+        }
+        finally
+        {
+            foreach (var path in inUse) RemoveFixture(path);
+        }
+    }
+
+    /// <summary>
+    /// The fixture libraries as libraries in use: one with nothing in it (the far library of the cross-filesystem checks) gets a dot
+    /// file, which no scan takes for media, so the clean-up does not read it as a mount point without its disk. Returns what to
+    /// remove afterwards, files first.
+    /// </summary>
+    private static List<string> FillEmptyLibraries(World world)
+    {
+        var made = new List<string>();
+        foreach (var location in world.Native.Libraries.Select(library => library.Location).Distinct())
+        {
+            if (!Directory.Exists(location))
+            {
+                Directory.CreateDirectory(location);
+                made.Add(location);
+            }
+            else if (Directory.EnumerateFileSystemEntries(location).Any())
+            {
+                continue;
+            }
+
+            var keep = Path.Combine(location, ".jfmod-p5-in-use");
+            File.WriteAllText(keep, string.Empty);
+            made.Insert(0, keep);
+        }
+
+        return made;
+    }
+
+    private static async Task StubCleanupCoreAsync(PluginHost host, HttpClient admin, World world, string dbPath)
+    {
         Guid filmId;
         await using (var database = new ModDbContext(dbPath))
         {
@@ -87,7 +128,17 @@ internal static class PlaceholderItemsScenarios
         {
             foreach (var empty in userSeriesSeasons.Append(userSeason).Append(userFilm)) Directory.CreateDirectory(empty);
 
+            var filmItem = world.Native.Items.Single(item => item.Path == filmStub).Id;
             var (removed, failed, complete) = host.Service<PlaceholderStubCleanup>().Run();
+            // Until Jellyfin's scan drops it, the removed stub's item is still there with no file: it is not the movie's file either.
+            await host.Service<JellyfinItemReconciliationRunner>().ReconcileAsync(filmItem, CancellationToken.None);
+            await using (var database = new ModDbContext(dbPath))
+            {
+                var film = await database.Entries.AsNoTracking().SingleAsync(entry => entry.Id == filmId);
+                Assert(film.State != FileState.OnDisk && !await database.EntryBindings.AnyAsync(binding => binding.EntryId == filmId),
+                    $"A removed stub's item that Jellyfin still lists is never taken for the movie's file [state {film.State}]");
+            }
+
             Assert(removed == 4 && failed == 0 && complete && stubs.All(stub => !File.Exists(stub)),
                 $"The clean-up removes the four marked stubs and walks every location [removed {removed}, failed {failed}, complete {complete}]");
             Assert(File.Exists(real) && File.Exists(mine), "It leaves the real file and a .disc without the marker");
@@ -98,8 +149,14 @@ internal static class PlaceholderItemsScenarios
             Assert(kept.All(Directory.Exists),
                 "It removes no folder: the season and title folders it emptied, the user's empty folders and the library locations stay [missing: " +
                 string.Join(", ", kept.Where(path => !Directory.Exists(path))) + "]");
+            // The clean-up removes no Jellyfin item itself: it reports each folder it removed a stub from, and Jellyfin's scan of
+            // it (as the test host's, which deletes an item's trickplay folder as Jellyfin does) drops the stubs' items.
+            var reported = new[] { filmFolder, seasonOne, seasonTwo };
+            Assert(reported.All(folder => world.Native.ScanRequests.Contains(folder)),
+                "Each folder the clean-up removed a stub from is reported to Jellyfin's library monitor");
+            foreach (var folder in reported) world.Native.Scan(folder);
             Assert(!world.Native.Items.Any(item => item.Path is { } path && stubs.Contains(path)),
-                "Jellyfin's items of the removed stubs go with them");
+                "Jellyfin's scan of those folders drops the removed stubs' items");
             Assert(host.Service<PlaceholderStubCleanup>().Run() == (0, 0, true), "A second run finds nothing more to remove");
         }
         finally
@@ -172,8 +229,12 @@ internal static class PlaceholderItemsScenarios
                 "The stub beside the trickplay folder and the ordinary stub have their Jellyfin items");
 
             var (keepRemoved, keepFailed, keepComplete) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(keepRemoved == 1 && keepFailed == 0 && !File.Exists(goneStub) && !world.Native.Items.Any(item => item.Path == goneStub),
-                $"The clean-up still removes an ordinary marked stub and its item [removed {keepRemoved}, failed {keepFailed}]");
+            Assert(keepRemoved == 1 && keepFailed == 0 && !File.Exists(goneStub) && world.Native.ScanRequests.Contains(goneFolder),
+                $"The clean-up still removes an ordinary marked stub and reports its folder [removed {keepRemoved}, failed {keepFailed}]");
+            world.Native.Scan(goneFolder);
+            Assert(!world.Native.Items.Any(item => item.Path == goneStub), "Jellyfin's scan drops the removed stub's item");
+            Assert(!world.Native.ScanRequests.Contains(keepFolder),
+                "Nothing was removed from the folder of the kept files, so Jellyfin is asked to scan nothing there");
             Assert(Directory.Exists(trickplay) && File.Exists(trickImage),
                 "The trickplay folder named like a stub survives: the stub's Jellyfin item, whose removal would delete it, is not removed");
             Assert(File.Exists(trickStub) && world.Native.Items.Any(item => item.Path == trickStub),
@@ -191,6 +252,60 @@ internal static class PlaceholderItemsScenarios
                          (path.StartsWith(keepFolder + "/", StringComparison.Ordinal) || path.StartsWith(goneFolder + "/", StringComparison.Ordinal))).ToArray())
                 world.Native.Remove(item);
             foreach (var path in new[] { keepFolder, goneFolder, linkedOther }) RemoveFixture(path);
+        }
+
+        // A stub that is the main item of a version group stays, with its item, since Jellyfin's removal of it would promote or
+        // delete the other version (Codex re-review of 000ff42); reconciliation still sees the real file it stands for.
+        var groupFolder = Path.Combine(world.Movies.Location, "Group Film (2021) [tmdbid-783]");
+        var groupStub = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783].disc");
+        var groupFile = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783].mkv");
+        async Task<Entry?> GroupEntryAsync()
+        {
+            await using var database = new ModDbContext(dbPath);
+            return await database.Entries.AsNoTracking().SingleOrDefaultAsync(entry => entry.MediaType == "movie" && entry.TmdbId == 783 &&
+                entry.TargetLibraryId == world.Movies.Id);
+        }
+
+        try
+        {
+            Directory.CreateDirectory(groupFolder);
+            await File.WriteAllTextAsync(groupStub, stubBody);
+            await File.WriteAllBytesAsync(groupFile, new byte[4096]);
+            world.Native.Scan(groupFolder);
+            var main = world.Native.Items.OfType<MediaBrowser.Controller.Entities.Movies.Movie>().Single(item => item.Path == groupStub);
+            Assert(main.LocalAlternateVersions.Contains(groupFile), "The marked stub is the main item of the real file's version group");
+            var (groupRemoved, groupFailed, _) = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(groupRemoved == 0 && groupFailed == 0 && File.Exists(groupStub) && world.Native.Items.Any(item => item.Path == groupStub),
+                $"A marked stub in a version group stays, with its item [removed {groupRemoved}, failed {groupFailed}]");
+            await host.Service<JellyfinItemReconciliationRunner>().ReconcileAsync(main.Id, CancellationToken.None);
+            await WaitAsync(async () =>
+            {
+                if (await GroupEntryAsync() is not { State: FileState.OnDisk } entry) return null;
+                await using var database = new ModDbContext(dbPath);
+                var paths = await database.EntryBindings.Where(binding => binding.EntryId == entry.Id).Select(binding => binding.MediaPath).ToListAsync();
+                return paths.Contains(groupFile) && !paths.Contains(groupStub) ? true : null;
+            }, "Reconciliation takes the real version of a kept main stub for the title's file, and never the stub");
+        }
+        finally
+        {
+            foreach (var item in world.Native.Items.Where(item => item.Path is { } path && path.StartsWith(groupFolder + "/", StringComparison.Ordinal))
+                         .OrderBy(item => item.Path == groupStub ? 1 : 0).ToArray())
+                world.Native.Remove(item);
+            RemoveFixture(groupFolder);
+        }
+
+        if (await GroupEntryAsync() is { } groupEntry)
+        {
+            await WaitAsync(async () =>
+            {
+                await using var database = new ModDbContext(dbPath);
+                return !await database.EntryBindings.AnyAsync(binding => binding.EntryId == groupEntry.Id) &&
+                    await database.History.AnyAsync(history => history.EntryId == groupEntry.Id && history.EventType == "media_missing") ? true : null;
+            }, "The delete repair clears Group Film's bindings and records it leaving the disk");
+            await using var database = new ModDbContext(dbPath);
+            database.History.RemoveRange(database.History.Where(history => history.EntryId == groupEntry.Id));
+            database.Entries.Remove(await database.Entries.SingleAsync(entry => entry.Id == groupEntry.Id));
+            await database.SaveChangesAsync();
         }
 
         // The real episode beside the stubs is a title the library holds, so the catalog backfills Old Stubs with it; waiting for
@@ -223,6 +338,72 @@ internal static class PlaceholderItemsScenarios
             database.Entries.Remove(await database.Entries.SingleAsync(entry => entry.Id == oldStubsId));
             database.Entries.Remove(await database.Entries.SingleAsync(entry => entry.Id == filmId));
             await database.SaveChangesAsync();
+        }
+    }
+
+    /// <summary>
+    /// The clean-up's done flag through a real plugin configuration saved to disk (Codex re-review P3): a run with a library location
+    /// that holds nothing leaves it unset across a restart; the next start, with the location back and a marked stub in it, removes
+    /// the stub and records the flag, which the start after that reads and so does not run again. Run last: it makes a plugin
+    /// instance, which stays for the rest of the process.
+    /// </summary>
+    public static async Task PersistedFlagAsync(PluginHost host, World world)
+    {
+        var tag = Guid.NewGuid().ToString("N")[..8];
+        var root = Path.Combine(Path.GetTempPath(), "jfmod-p5-flag-" + tag);
+        var location = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, "remount-" + tag);
+        var stub = Path.Combine(location, "Back Film (2020) [tmdbid-784]", "Back Film (2020) [tmdbid-784].disc");
+        var paths = Stub<MediaBrowser.Common.Configuration.IApplicationPaths>.Create((method, _) =>
+            method.Name is "get_DataPath" or "get_PluginsPath" or "get_PluginConfigurationsPath" ? root : null);
+        var serializer = Stub<MediaBrowser.Model.Serialization.IXmlSerializer>.Create((method, arguments) =>
+        {
+            switch (method.Name)
+            {
+                case "DeserializeFromFile":
+                    var file = (string)arguments![1]!;
+                    if (!File.Exists(file)) return new JellyfinMod.PluginConfiguration();
+                    using (var read = File.OpenRead(file))
+                        return new System.Xml.Serialization.XmlSerializer((Type)arguments[0]!).Deserialize(read);
+                case "SerializeToFile":
+                    var target = (string)arguments![1]!;
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    using (var write = File.Create(target))
+                        new System.Xml.Serialization.XmlSerializer(arguments[0]!.GetType()).Serialize(write, arguments[0]);
+                    return null;
+                default:
+                    return null;
+            }
+        });
+        world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
+        {
+            ItemId = Guid.NewGuid().ToString(), Name = "Remounted", Locations = [location], CollectionType = CollectionTypeOptions.movies
+        }).ToList();
+        var inUse = FillEmptyLibraries(world);
+        try
+        {
+            Directory.CreateDirectory(root);
+            // A mount point without its disk: the folder is there, with nothing in it.
+            Directory.CreateDirectory(location);
+            JellyfinMod.Plugin Start() => new(paths, serializer);
+            var cleanup = host.Service<PlaceholderStubCleanup>();
+            Start();
+            var (_, firstFailed, firstComplete) = cleanup.Run();
+            Assert(!firstComplete && firstFailed == 0 && !Start().Configuration.PlaceholderStubsRemoved,
+                "A run with a library location that holds nothing (a mount point without its disk) is not recorded as done: the saved configuration says so after a restart");
+            Directory.CreateDirectory(Path.GetDirectoryName(stub)!);
+            await File.WriteAllTextAsync(stub, PlaceholderStubCleanup.Marker + "\n<discstub><message>Not downloaded yet.</message></discstub>\n");
+            var (removed, failed, complete) = cleanup.Run();
+            Assert(removed == 1 && failed == 0 && complete && !File.Exists(stub),
+                $"With the location back, the next start removes its marked stub [removed {removed}, failed {failed}, complete {complete}]");
+            Assert(Start().Configuration.PlaceholderStubsRemoved && cleanup.Run() == (0, 0, true),
+                "That complete run is recorded in the saved configuration, and the start after it does not run again");
+        }
+        finally
+        {
+            world.Native.VirtualFoldersHook = null;
+            RemoveFixture(location);
+            foreach (var path in inUse) RemoveFixture(path);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
 

@@ -38,7 +38,8 @@ try
             Console.Error.WriteLine(line.Length > 600 ? line[..600] : line);
         // What the delete repair did (P4.FU12) explains a placeholder that appeared where a step did not expect one.
         foreach (var line in logs.Lines.Where(line => line.Contains("repaired a delete", StringComparison.Ordinal) || line.Contains("repair batch", StringComparison.Ordinal) || line.Contains("noted the removal", StringComparison.Ordinal) || line.Contains("expected the removal", StringComparison.Ordinal) || line.Contains("leaves a removal alone", StringComparison.Ordinal) || line.Contains("cannot play the file", StringComparison.Ordinal) ||
-                     line.Contains("delete repair", StringComparison.Ordinal) || line.Contains("bound file", StringComparison.Ordinal)).TakeLast(40))
+                     line.Contains("delete repair", StringComparison.Ordinal) || line.Contains("bound file", StringComparison.Ordinal) ||
+                     line.Contains("old placeholder stub", StringComparison.Ordinal)).TakeLast(40))
             Console.Error.WriteLine(line.Length > 600 ? line[..600] : line);
         throw;
     }
@@ -1987,6 +1988,9 @@ internal static partial class Phase5
             Assert(await Scalar(database, "PRAGMA integrity_check") == "ok" && await Scalar(database, "PRAGMA foreign_key_check") is null,
                 "The database passes integrity and foreign-key checks after the run");
         }
+
+        // Last: it makes a plugin instance, which stays for the rest of the process.
+        await PlaceholderItemsScenarios.PersistedFlagAsync(host, world);
     }
 
     // ---------------------------------------------------------------- helpers

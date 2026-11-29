@@ -239,7 +239,7 @@ internal sealed partial class NativeWorld
         var scope = File.Exists(path) ? Path.GetDirectoryName(path)! : path;
         foreach (var gone in _items.Values.OfType<Video>().Where(item => item.IsPlaceHolder && item.Path is { } itemPath &&
                      itemPath.StartsWith(scope + "/", StringComparison.Ordinal) && !File.Exists(itemPath)).ToArray())
-            Remove(gone);
+            Delete(gone);
         var files = File.Exists(path) ? [path] : Directory.Exists(path) ? Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).ToArray() : [];
         foreach (var file in files.Where(file => !Path.GetFileName(file).StartsWith('.')).Order(StringComparer.Ordinal))
         {
@@ -376,6 +376,19 @@ internal sealed partial class NativeWorld
         foreach (var series in _items.Values.OfType<TestSeries>()) lock (series.Items) series.Items.Remove(item);
     }
 
+    /// <summary>
+    /// Jellyfin's DeleteItem, as its scan calls it for a file that is gone too (Folder.ValidateChildren, 12.2): whatever its options,
+    /// the item's extracted data goes with it, the trickplay folder named like its file beside it included
+    /// (PathManager.GetExtractedDataPaths, ExternalDataManager.DeleteExternalItemFiles).
+    /// </summary>
+    public void Delete(BaseItem item)
+    {
+        if (item.Path is { Length: > 0 } path && Path.GetDirectoryName(path) is { } folder &&
+            Path.Combine(folder, Path.ChangeExtension(Path.GetFileName(path), ".trickplay")) is var trickplay && Directory.Exists(trickplay))
+            Directory.Delete(trickplay, true);
+        Remove(item);
+    }
+
     public void Remove(BaseItem item)
     {
         _items.TryRemove(item.Id, out _);
@@ -433,7 +446,9 @@ internal sealed partial class NativeWorld
     private IReadOnlyList<BaseItem> Query(InternalItemsQuery query)
     {
         // Jellyfin 12 leaves every version but the main one out of item queries (BaseItemRepository, 12.0.0).
-        IEnumerable<BaseItem> items = _items.Values.Where(item => item is not Video { PrimaryVersionId: not null });
+        IEnumerable<BaseItem> items = query.IncludeAlternateVersions || query.IncludeOwnedItems ? _items.Values
+            : _items.Values.Where(item => item is not Video { PrimaryVersionId: not null });
+        if (query.Path is { Length: > 0 } exact) items = items.Where(item => string.Equals(item.Path, exact, StringComparison.Ordinal));
         if (!query.ParentId.Equals(Guid.Empty)) items = items.Where(item => LibraryOf(item)?.Id == query.ParentId);
         if (query.IncludeItemTypes.Length > 0)
             items = items.Where(item => query.IncludeItemTypes.Contains(item switch
@@ -493,15 +508,7 @@ internal sealed partial class NativeWorld
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
                 return LibraryOf((BaseItem)arguments![0]!) is { } owner ? new List<Folder> { owner } : new List<Folder>();
-            case "DeleteItem":
-                // As Jellyfin's DeleteItem (12.2), whatever its options: the item's extracted data goes with it, the trickplay folder
-                // named like its file beside it included (PathManager.GetExtractedDataPaths, ExternalDataManager.DeleteExternalItemFiles).
-                if (arguments![0] is BaseItem { Path: { Length: > 0 } deletedPath } && Path.GetDirectoryName(deletedPath) is { } deletedFolder &&
-                    Path.Combine(deletedFolder, Path.ChangeExtension(Path.GetFileName(deletedPath), ".trickplay")) is var trickplay &&
-                    Directory.Exists(trickplay))
-                    Directory.Delete(trickplay, true);
-                Remove((BaseItem)arguments![0]!);
-                return null;
+            case "DeleteItem": Delete((BaseItem)arguments![0]!); return null;
             // Jellyfin saving an item (the placeholder sync stamps a stub's date and runtime, P1.FU24): the fixtures keep the
             // one instance, so there is nothing more to store.
             case "UpdateItemAsync": return Task.CompletedTask;
