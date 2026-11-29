@@ -924,6 +924,16 @@ public sealed class ReconciliationService(
             entryBindingChanges++;
         }
 
+        // A marked stub of the stubs line that an earlier version bound as one of the title's versions (Codex review 5, P2 4): it is
+        // no media, so its row goes, with its completion evidence. One whose marker cannot be read keeps its row.
+        foreach (var stub in entryBindings.Where(binding => !representationIds.Contains(binding.JellyfinItemId) &&
+                     database.Entry(binding).State != EntityState.Deleted && Placeholders.PlaceholderStubCleanup.IsStubFile(binding.MediaPath)).ToArray())
+        {
+            database.EntryBindings.Remove(stub);
+            await ForgetRepresentationEvidenceAsync(database, entry.Id, stub.JellyfinItemId, cancellationToken).ConfigureAwait(false);
+            entryBindingChanges++;
+        }
+
         var deadBindingsRemoved = created ? 0 : await RemoveDeadBindingsAsync(entry.Id, entryBindings, snapshot,
             representationIds, cancellationToken).ConfigureAwait(false);
 
@@ -983,7 +993,18 @@ public sealed class ReconciliationService(
                     .Select(evaluation => evaluation.TargetId).ToListAsync(cancellationToken).ConfigureAwait(false))
                 .ToHashSet();
             var arrivals = new List<(Guid EpisodeId, string? MediaPath, bool InPlace)>();
-            episodeChanges = ReconcileEpisodes(entry.Id, snapshot.TargetLibraryId, episodes, episodeBindings,
+            // The same for an episode's versions: a marked stub an earlier version bound to an episode loses its row.
+            var stubBindings = 0;
+            foreach (var stub in episodeBindings.Where(binding => !episodeIds.Contains(binding.JellyfinItemId) &&
+                         Placeholders.PlaceholderStubCleanup.IsStubFile(binding.MediaPath)).ToArray())
+            {
+                database.EpisodeBindings.Remove(stub);
+                episodeBindings.Remove(stub);
+                await ForgetRepresentationEvidenceAsync(database, stub.EpisodeId, stub.JellyfinItemId, cancellationToken).ConfigureAwait(false);
+                stubBindings++;
+            }
+
+            episodeChanges = stubBindings + ReconcileEpisodes(entry.Id, snapshot.TargetLibraryId, episodes, episodeBindings,
                 usable, created, evaluatedEpisodes, arrivals);
             foreach (var arrived in arrivals.GroupBy(item => item.EpisodeId))
             {

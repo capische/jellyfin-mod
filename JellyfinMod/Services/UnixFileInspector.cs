@@ -10,6 +10,7 @@ public sealed partial class UnixFileInspector
     private const uint StatxBasicStats = 0x7ff;
     private const uint StatxBirthTime = 0x800;
     private const uint StatxRequiredStats = 0x304;
+    private const uint StatxType = 0x1;
     private const uint StatxTypeAndInode = 0x101;
 
     /// <summary>Inspects an existing regular file and resolves its final canonical path.</summary>
@@ -466,6 +467,8 @@ public sealed partial class UnixFileInspector
                 for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
                 if (NativeMethods.Statx(descriptor, name, 0, StatxBasicStats, buffer) != 0)
                     return Marshal.GetLastPInvokeError() is ErrorNoEntry or ErrorNotDirectory ? false : null;
+                // A type the filesystem did not report (STATX_TYPE missing from the mask) is no answer either way.
+                if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxType) == 0) return null;
                 return (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x4000;
             }
             finally

@@ -196,7 +196,8 @@ internal static class PlaceholderItemsScenarios
         // What the clean-up keeps (Codex review of 61534e1): a stub with a trickplay folder named like it beside it, which Jellyfin's
         // removal of the stub's item would delete (the test host's DeleteItem does so too), stays with its item; so do a marked file
         // with a second hardlink and a file that starts with the marker but not with the marker line. A library location that is
-        // not there leaves the run incomplete, so it is not recorded as done and runs again at the next start.
+        // not there, or a configured path missing from the resolved locations though their count matches (two shortcuts naming one
+        // folder), may be another name of a stub's folder: the run removes nothing and is not recorded as done (Codex review 5).
         var media = Path.GetDirectoryName(world.Movies.Location)!;
         var tag = Guid.NewGuid().ToString("N")[..8];
         var keepFolder = Path.Combine(world.Movies.Location, "Keep Film (2020) [tmdbid-781]");
@@ -209,10 +210,6 @@ internal static class PlaceholderItemsScenarios
         var goneFolder = Path.Combine(world.Movies.Location, "Gone Film (2020) [tmdbid-782]");
         var goneStub = Path.Combine(goneFolder, "Gone Film (2020) [tmdbid-782].disc");
         var missingLocation = Path.Combine(media, "unmounted-" + tag);
-        world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
-        {
-            ItemId = Guid.NewGuid().ToString(), Name = "Unmounted", Locations = [missingLocation], CollectionType = CollectionTypeOptions.movies
-        }).ToList();
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(trickImage)!);
@@ -228,9 +225,32 @@ internal static class PlaceholderItemsScenarios
             Assert(world.Native.Items.Any(item => item.Path == trickStub) && world.Native.Items.Any(item => item.Path == goneStub),
                 "The stub beside the trickplay folder and the ordinary stub have their Jellyfin items");
 
+            var marked = new[] { trickStub, linkedStub, prefixed, goneStub };
+            world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
+            {
+                ItemId = Guid.NewGuid().ToString(), Name = "Unmounted", Locations = [missingLocation], CollectionType = CollectionTypeOptions.movies
+            }).ToList();
+            var unmounted = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(unmounted == (0, 0, false) && marked.All(File.Exists),
+                $"With a library location that is not there the clean-up removes nothing and is not done [{unmounted}]");
+            world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
+            {
+                ItemId = Guid.NewGuid().ToString(), Name = "Two Shortcuts", Locations = [world.Movies.Location, world.Movies.Location],
+                CollectionType = CollectionTypeOptions.movies,
+                LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions
+                {
+                    PathInfos = [new MediaBrowser.Model.Configuration.MediaPathInfo(world.Movies.Location + "/"),
+                        new MediaBrowser.Model.Configuration.MediaPathInfo(missingLocation)]
+                }
+            }).ToList();
+            var shortcuts = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(shortcuts == (0, 0, false) && marked.All(File.Exists),
+                $"With a configured path missing from as many resolved locations the clean-up removes nothing and is not done [{shortcuts}]");
+            world.Native.VirtualFoldersHook = null;
+
             var (keepRemoved, keepFailed, keepComplete) = host.Service<PlaceholderStubCleanup>().Run();
             Assert(keepRemoved == 1 && keepFailed == 0 && !File.Exists(goneStub) && world.Native.ScanRequests.Contains(goneFolder),
-                $"The clean-up still removes an ordinary marked stub and reports its folder [removed {keepRemoved}, failed {keepFailed}]");
+                $"With every location back the clean-up removes the ordinary marked stub and reports its folder [removed {keepRemoved}, failed {keepFailed}]");
             world.Native.Scan(goneFolder);
             Assert(!world.Native.Items.Any(item => item.Path == goneStub), "Jellyfin's scan drops the removed stub's item");
             Assert(!world.Native.ScanRequests.Contains(keepFolder),
@@ -242,8 +262,7 @@ internal static class PlaceholderItemsScenarios
             Assert(File.Exists(linkedStub) && File.Exists(linkedOther), "A marked file with a second hardlink is kept, both names");
             Assert(File.Exists(prefixed), "A file that starts with the marker but not with the marker line is kept");
             Assert(Directory.Exists(goneFolder) && Directory.Exists(keepFolder), "Their folders stay");
-            Assert(!keepComplete,
-                "A library location that is not there leaves the run incomplete, so the clean-up is not recorded as done and runs again at the next start");
+            Assert(keepComplete, "That run walks every location and folder");
         }
         finally
         {
@@ -275,9 +294,19 @@ internal static class PlaceholderItemsScenarios
             world.Native.Scan(groupFolder);
             var main = world.Native.Items.OfType<MediaBrowser.Controller.Entities.Movies.Movie>().Single(item => item.Path == groupFile);
             Assert(main.LocalAlternateVersions.Contains(groupStub), "The marked stub is an alternate version of the real file");
-            var (groupRemoved, groupFailed, _) = host.Service<PlaceholderStubCleanup>().Run();
-            Assert(groupRemoved == 0 && groupFailed == 0 && File.Exists(groupStub) && world.Native.Items.Any(item => item.Path == groupStub),
-                $"A marked stub in a version group stays, with its item [removed {groupRemoved}, failed {groupFailed}]");
+            var (groupRemoved, groupFailed, groupComplete) = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(groupRemoved == 0 && groupFailed == 0 && groupComplete && File.Exists(groupStub) && world.Native.Items.Any(item => item.Path == groupStub),
+                $"A marked stub in a version group stays, with its item, in a run that walked everything [removed {groupRemoved}, failed {groupFailed}, complete {groupComplete}]");
+            // The library configured as ".../media/./movies": Jellyfin keeps the shortcut's spelling, but stores its items under the
+            // full path (FileSystemInfo.FullName), so the group is still found (Codex review 5, P2 3).
+            var dotted = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, ".", Path.GetFileName(world.Movies.Location));
+            world.Native.VirtualFoldersHook = folders => folders.Select(folder => folder.ItemId == world.Movies.Id.ToString()
+                ? new VirtualFolderInfo { ItemId = folder.ItemId, Name = folder.Name, Locations = [dotted], CollectionType = folder.CollectionType }
+                : folder).ToList();
+            var (dottedRemoved, dottedFailed, dottedComplete) = host.Service<PlaceholderStubCleanup>().Run();
+            world.Native.VirtualFoldersHook = null;
+            Assert(dottedRemoved == 0 && dottedFailed == 0 && dottedComplete && File.Exists(groupStub),
+                $"Through a location spelled with \"./\" the stub in a version group stays too, in a run that walked everything [removed {dottedRemoved}, failed {dottedFailed}, complete {dottedComplete}]");
             await host.Service<JellyfinItemReconciliationRunner>().ReconcileAsync(main.Id, CancellationToken.None);
             await WaitAsync(async () =>
             {
@@ -286,6 +315,49 @@ internal static class PlaceholderItemsScenarios
                 var paths = await database.EntryBindings.Where(binding => binding.EntryId == entry.Id).Select(binding => binding.MediaPath).ToListAsync();
                 return paths.Contains(groupFile) && !paths.Contains(groupStub) ? true : null;
             }, "Reconciliation binds the real file of a group with a kept stub, and never the stub as a version");
+
+            // A server upgraded from the stubs line, where reconciliation had already bound the marked stub as the group's second
+            // version (Codex review 5, P2 4): while its marker cannot be read the row stays; once it reads as marked, reconciliation
+            // drops it and keeps the real file's.
+            var stubItem = world.Native.Items.Single(item => item.Path == groupStub).Id;
+            var groupId = (await GroupEntryAsync())!.Id;
+            await using (var database = new ModDbContext(dbPath))
+            {
+                database.EntryBindings.Add(new EntryBinding
+                {
+                    EntryId = groupId, JellyfinItemId = stubItem, TargetLibraryId = world.Movies.Id, VersionGroupId = main.Id,
+                    OwnerItemId = main.Id, MediaPath = groupStub
+                });
+                await database.SaveChangesAsync();
+            }
+
+            async Task<bool> StubBoundAsync()
+            {
+                await using var database = new ModDbContext(dbPath);
+                return await database.EntryBindings.AnyAsync(binding => binding.EntryId == groupId && binding.JellyfinItemId == stubItem);
+            }
+
+            if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Phase 5 runs on Linux");
+            File.SetUnixFileMode(groupStub, UnixFileMode.None);
+            try
+            {
+                Assert(PlaceholderStubCleanup.MayBeStubFile(groupStub) && !PlaceholderStubCleanup.IsStubFile(groupStub),
+                    "Precondition: the stub's marker cannot be read (this case needs a test process that is not root)");
+                await host.Service<JellyfinItemReconciliationRunner>().ReconcileAsync(main.Id, CancellationToken.None);
+                Assert(await StubBoundAsync(), "A binding recorded for a stub whose marker cannot be read stays");
+            }
+            finally
+            {
+                File.SetUnixFileMode(groupStub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+
+            await host.Service<JellyfinItemReconciliationRunner>().ReconcileAsync(main.Id, CancellationToken.None);
+            await WaitAsync(async () =>
+            {
+                await using var database = new ModDbContext(dbPath);
+                var paths = await database.EntryBindings.Where(binding => binding.EntryId == groupId).Select(binding => binding.MediaPath).ToListAsync();
+                return paths.Contains(groupFile) && !await StubBoundAsync() ? true : null;
+            }, "Reconciliation drops the binding an earlier version recorded for the marked stub, and keeps the real file's");
         }
         finally
         {
