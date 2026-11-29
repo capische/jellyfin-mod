@@ -9,6 +9,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Library;
 using MediaBrowser.Model.Querying;
 using User = Jellyfin.Database.Implementations.Entities.User;
 
@@ -127,12 +128,15 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
     /// <summary>
     /// Each asked library's Latest (16, grouped, played left out when the user hides them, placeholders left out), only what has a
     /// file (a series or season with nothing but placeholder episodes, or none, is left out), newest added first, one card per title
-    /// and per series, the first 24. Only libraries the user can read are asked.
+    /// and per series, the first 24. Only the user's own views and libraries are asked.
     /// </summary>
     public HomeAnswer StartWatching(User user, IReadOnlyList<Guid> libraryIds)
     {
         var timing = new Timing();
-        var readable = access.GetLibraries(user, "movie").Concat(access.GetLibraries(user, "series")).Select(folder => folder.Id).ToHashSet();
+        // The user's views as /UserViews lists them (a library grouped into a Movies or Shows view is that view: Latest reads every
+        // library in it, as the web's Latest read did), and the user's movie and TV libraries themselves.
+        var readable = access.GetLibraries(user, "movie").Concat(access.GetLibraries(user, "series")).Select(folder => folder.Id)
+            .Concat((views.GetUserViews(new UserViewQuery { User = user, IncludeExternalContent = true }) ?? []).Select(view => view.Id)).ToHashSet();
         var options = new DtoOptions
         {
             Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.DateCreated, ItemFields.ProviderIds],

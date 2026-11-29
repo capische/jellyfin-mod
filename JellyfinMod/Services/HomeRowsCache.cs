@@ -77,6 +77,14 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // The user as Jellyfin holds them now: a policy saved while this request waited is the one its answer is for (review,
+            // 2026-11-28).
+            if (users.GetUserById(user.Id) is { } current)
+            {
+                user = current;
+                access = AccessOf(user);
+            }
+
             // Built by another request or the background while this one waited.
             if (Current(key, parameters, access) is { } built) return (built.Answer, true);
             HomeAnswer? last = null;

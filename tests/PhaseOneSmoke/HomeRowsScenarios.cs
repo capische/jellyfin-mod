@@ -75,8 +75,13 @@ internal static class HomeRowsScenarios
             ? new QueryResult<BaseItem>(nextUp.Where(item => Visible(item, query.User)).ToList())
             : null);
         // Latest: the library's items, newest added first, as the user may see them; one item per group.
-        var views = Stub<IUserViewManager>.Create((method, args) => method.Name == "GetLatestItems" && args?[0] is LatestItemsQuery query
-            ? items.Values.Where(item => libraryOf.GetValueOrDefault(item.Id) == query.ParentId && Visible(item, query.User))
+        // The user groups the movie library into a Movies view (Jellyfin's GroupedFolders): /UserViews lists the view, whose Latest
+        // reads the libraries in it.
+        var grouped = new UserView { Id = Guid.NewGuid(), Name = "Movies" };
+        var views = Stub<IUserViewManager>.Create((method, args) => method.Name == "GetUserViews"
+            ? new Folder[] { grouped, shows }
+            : method.Name == "GetLatestItems" && args?[0] is LatestItemsQuery query
+            ? items.Values.Where(item => (query.ParentId == grouped.Id ? movies.Id : query.ParentId) == libraryOf.GetValueOrDefault(item.Id) && Visible(item, query.User))
                 .OrderByDescending(item => item.DateCreated).Take(query.Limit ?? int.MaxValue)
                 .Select(item => new Tuple<BaseItem, List<BaseItem>>(null!, [item])).ToList()
             : null);
@@ -242,8 +247,11 @@ internal static class HomeRowsScenarios
         notices.Added(second);
         starting = await Read(startPath);
         Assert(starting.Select(IdOf).SequenceEqual([older.Id]), $"Only what has a file is in Start Watching: {string.Join(",", starting.Select(IdOf))}");
+        // A grouped view is the user's own: Start Watching reads it as the web's Latest read did.
+        starting = await Read($"/JellyfinMod/Home/StartWatching?libraryIds={grouped.Id:N}");
+        Assert(starting.Select(IdOf).SequenceEqual([older.Id]), $"A library grouped into a view keeps its titles in Start Watching: {string.Join(",", starting.Select(IdOf))}");
         await app.StopAsync();
-        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice)");
+        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice) and grouped library views");
     }
 
     private static void Assert(bool condition, string message)
