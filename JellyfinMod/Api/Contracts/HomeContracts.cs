@@ -33,6 +33,13 @@ public sealed record NewReleaseCard(
     /// <summary>Every series item of the show the user may use (one per library holding a copy), <c>seriesId</c> among them.</summary>
     [JsonPropertyName("seriesIds")]
     public IReadOnlyList<Guid> SeriesIds { get; init; } = [];
+
+    /// <summary>
+    /// The episode an <c>episode</c> card opens (the user, 2026-11-29): the first of its season the user has not watched, usually a
+    /// new season's first; the card's own episode when every one before it is watched. Left out on a <c>season</c> card.
+    /// </summary>
+    [JsonPropertyName("openItemId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? OpenItemId { get; init; }
 }
 
 /// <summary>An episode of a watched show still to air: no Jellyfin item yet, so the series and the numbers stand for it.</summary>

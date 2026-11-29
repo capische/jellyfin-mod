@@ -180,6 +180,9 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
             }).DistinctBy(item => item.Id).ToDictionary(item => item.Id);
         timing.Mark("visible");
+        // The episode each episode card opens: the first of its season the user has not watched (the user, 2026-11-29).
+        var opens = FirstUnwatched(user, plans.Where(plan => !plan.Full && visible.ContainsKey(plan.ItemId)).ToList());
+        timing.Mark("opens");
 
         var options = new DtoOptions
         {
@@ -208,7 +211,10 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             if (visible.GetValueOrDefault(plan.ItemId) is not { } episodeItem) continue;
             var row = plan.Episode;
             cards.Add((new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
-                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, null!) { SeriesIds = copies },
+                Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, null!)
+                {
+                    SeriesIds = copies, OpenItemId = opens.TryGetValue((series.Id, plan.Season), out var open) ? open : episodeItem.Id
+                },
                 episodeItem, null));
         }
 
@@ -282,6 +288,39 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
         }
 
         return furthest;
+    }
+
+    /// <summary>
+    /// The first episode the user has not watched in each card's season, at or before the card's own episode, by series and season:
+    /// one user-scoped read of the unplayed episodes of those series (their files and placeholders alike), only their numbers.
+    /// </summary>
+    private Dictionary<(Guid Series, int Season), Guid> FirstUnwatched(User user, IReadOnlyList<Plan> plans)
+    {
+        if (plans.Count == 0) return [];
+        var seriesIds = plans.Select(plan => plan.Series.Id).Distinct().ToArray();
+        var seasons = plans.Select(plan => plan.Season).Distinct().ToArray();
+        var query = new InternalItemsQuery(user)
+        {
+            AncestorIds = seriesIds, Recursive = true, IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = false, IsVirtualItem = false,
+            GroupByPresentationUniqueKey = false, DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
+        };
+        var rows = lean is { Available: true }
+            ? lean.Query(user, query, (items, _) => items.Where(item => item.SeriesId != null && seriesIds.Contains(item.SeriesId.Value) &&
+                        item.ParentIndexNumber != null && seasons.Contains(item.ParentIndexNumber.Value) && item.IndexNumber != null)
+                    .Select(item => new { item.Id, item.SeriesId, item.ParentIndexNumber, item.IndexNumber }))
+                .Select(row => (row.Id, Series: row.SeriesId!.Value, Season: row.ParentIndexNumber!.Value, Episode: row.IndexNumber!.Value)).ToList()
+            : library.GetItemList(query)
+                .OfType<JellyfinEpisode>().Where(item => item.ParentIndexNumber is not null && item.IndexNumber is not null)
+                .Select(item => (item.Id, Series: item.SeriesId, Season: item.ParentIndexNumber!.Value, Episode: item.IndexNumber!.Value)).ToList();
+        var result = new Dictionary<(Guid Series, int Season), Guid>();
+        foreach (var plan in plans)
+        {
+            var first = rows.Where(row => row.Series == plan.Series.Id && row.Season == plan.Season && row.Episode <= plan.Episode.Episode)
+                .OrderBy(row => row.Episode).ThenBy(row => row.Id).Select(row => (Guid?)row.Id).FirstOrDefault();
+            if (first is { } id) result[(plan.Series.Id, plan.Season)] = id;
+        }
+
+        return result;
     }
 
     /// <summary>
