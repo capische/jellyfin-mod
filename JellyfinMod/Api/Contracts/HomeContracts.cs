@@ -35,11 +35,21 @@ public sealed record NewReleaseCard(
     public IReadOnlyList<Guid> SeriesIds { get; init; } = [];
 
     /// <summary>
-    /// The episode an <c>episode</c> card opens (the user, 2026-11-29): the first of its season the user has not watched, usually a
-    /// new season's first; the card's own episode when every one before it is watched. Left out on a <c>season</c> card.
+    /// The episode a card opens (the user, 2026-11-29): the first the user has not watched, by season and episode, from
+    /// <see cref="FirstSeasonNumber"/> (else its own season) up to the card's episode, usually a missed season's first; an episode
+    /// card's own episode when every one before it is watched. A <c>season</c> card has one only when it names earlier seasons too;
+    /// otherwise it opens its season.
     /// </summary>
     [JsonPropertyName("openItemId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? OpenItemId { get; init; }
+
+    /// <summary>
+    /// The first season the user has missed, only when it is below <c>seasonNumber</c> (the user, 2026-11-29): the first season with
+    /// an aired episode after the furthest one the user played, on disk or not, specials left out. The card names every season from
+    /// it to its own.
+    /// </summary>
+    [JsonPropertyName("firstSeasonNumber"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? FirstSeasonNumber { get; init; }
 }
 
 /// <summary>An episode of a watched show still to air: no Jellyfin item yet, so the series and the numbers stand for it.</summary>

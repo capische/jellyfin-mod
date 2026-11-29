@@ -143,7 +143,10 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             var episode = candidates.Where(row => row.Season == season).OrderByDescending(row => row.AirDate).ThenByDescending(row => row.Episode).First();
             // A season card needs the season untouched and every listed episode aired; only then are its TMDB count and date read.
             var seasonCandidate = last.Season < season && inSeason.All(row => row.State != FileState.OnDisk && Aired(row, today));
-            plans.Add(new Plan(seriesId, entry, series, season, inSeason, episode, seasonCandidate));
+            // The seasons the user has missed (the user, 2026-11-29): from the first with an aired episode after the furthest played,
+            // on disk or not, up to the card's own.
+            var firstMissed = rows.Where(row => Aired(row, today) && (row.Season, row.Episode).CompareTo(last) > 0).Min(row => row.Season);
+            plans.Add(new Plan(seriesId, entry, series, season, inSeason, episode, seasonCandidate) { FirstSeason = Math.Min(firstMissed, season) });
         }
 
         // A coming episode already in the library follows its own item's rules (review P1, 2026-11-28): one the user may not see
@@ -180,8 +183,9 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 DtoOptions = new DtoOptions(false) { EnableImages = false, EnableUserData = false }
             }).DistinctBy(item => item.Id).ToDictionary(item => item.Id);
         timing.Mark("visible");
-        // The episode each episode card opens: the first of its season the user has not watched (the user, 2026-11-29).
-        var opens = FirstUnwatched(user, plans.Where(plan => !plan.Full && visible.ContainsKey(plan.ItemId)).ToList());
+        // The episode each card opens: the first the user has not watched in the seasons it names (the user, 2026-11-29), for an
+        // episode card, and for a season card only when it names earlier seasons too (else it opens its season, as before).
+        var opens = FirstUnwatched(user, plans.Where(plan => (!plan.Full || plan.FirstSeason < plan.Season) && visible.ContainsKey(plan.ItemId)).ToList());
         timing.Mark("opens");
 
         var options = new DtoOptions
@@ -204,7 +208,11 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 var dated = DateTime.TryParseExact(plan.Listed!.Value.AirDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None,
                     out var seasonDate) ? seasonDate : first;
                 cards.Add((new NewReleaseCard(plan.SeriesId, seasonItem.Id, "season", plan.Season, null, Day(dated), Day(latest), series.Name, null,
-                    plan.EpisodeCount, null!) { SeriesIds = copies }, seasonItem, series));
+                    plan.EpisodeCount, null!)
+                {
+                    SeriesIds = copies, FirstSeasonNumber = plan.FirstSeason < plan.Season ? plan.FirstSeason : null,
+                    OpenItemId = plan.FirstSeason < plan.Season && opens.TryGetValue(plan.SeriesId, out var seasonOpen) ? seasonOpen : null
+                }, seasonItem, series));
                 continue;
             }
 
@@ -213,7 +221,8 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
             cards.Add((new NewReleaseCard(plan.SeriesId, episodeItem.Id, "episode", plan.Season, row.Episode, Day(row.AirDate!.Value),
                 Day(row.AirDate!.Value), series.Name, NullIfEmpty(row.Title), plan.EpisodeCount, null!)
                 {
-                    SeriesIds = copies, OpenItemId = opens.TryGetValue((series.Id, plan.Season), out var open) ? open : episodeItem.Id
+                    SeriesIds = copies, FirstSeasonNumber = plan.FirstSeason < plan.Season ? plan.FirstSeason : null,
+                    OpenItemId = opens.TryGetValue(plan.SeriesId, out var open) ? open : episodeItem.Id
                 },
                 episodeItem, null));
         }
@@ -291,14 +300,16 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
     }
 
     /// <summary>
-    /// The first episode the user has not watched in each card's season, at or before the card's own episode, by series and season:
-    /// one user-scoped read of the unplayed episodes of those series (their files and placeholders alike), only their numbers.
+    /// The first episode the user has not watched, by (season, episode), in each card's missed seasons up to its own episode (a season
+    /// card: its whole season), by series: one user-scoped read of the unplayed episodes of those series (their files and placeholders
+    /// alike), only their numbers.
     /// </summary>
-    private Dictionary<(Guid Series, int Season), Guid> FirstUnwatched(User user, IReadOnlyList<Plan> plans)
+    private Dictionary<Guid, Guid> FirstUnwatched(User user, IReadOnlyList<Plan> plans)
     {
         if (plans.Count == 0) return [];
         var seriesIds = plans.Select(plan => plan.Series.Id).Distinct().ToArray();
-        var seasons = plans.Select(plan => plan.Season).Distinct().ToArray();
+        var lowest = plans.Min(plan => plan.FirstSeason);
+        var highest = plans.Max(plan => plan.Season);
         var query = new InternalItemsQuery(user)
         {
             AncestorIds = seriesIds, Recursive = true, IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = false, IsVirtualItem = false,
@@ -306,18 +317,20 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
         };
         var rows = lean is { Available: true }
             ? lean.Query(user, query, (items, _) => items.Where(item => item.SeriesId != null && seriesIds.Contains(item.SeriesId.Value) &&
-                        item.ParentIndexNumber != null && seasons.Contains(item.ParentIndexNumber.Value) && item.IndexNumber != null)
+                        item.ParentIndexNumber != null && item.ParentIndexNumber >= lowest && item.ParentIndexNumber <= highest && item.IndexNumber != null)
                     .Select(item => new { item.Id, item.SeriesId, item.ParentIndexNumber, item.IndexNumber }))
                 .Select(row => (row.Id, Series: row.SeriesId!.Value, Season: row.ParentIndexNumber!.Value, Episode: row.IndexNumber!.Value)).ToList()
             : library.GetItemList(query)
                 .OfType<JellyfinEpisode>().Where(item => item.ParentIndexNumber is not null && item.IndexNumber is not null)
                 .Select(item => (item.Id, Series: item.SeriesId, Season: item.ParentIndexNumber!.Value, Episode: item.IndexNumber!.Value)).ToList();
-        var result = new Dictionary<(Guid Series, int Season), Guid>();
+        var result = new Dictionary<Guid, Guid>();
         foreach (var plan in plans)
         {
-            var first = rows.Where(row => row.Series == plan.Series.Id && row.Season == plan.Season && row.Episode <= plan.Episode.Episode)
-                .OrderBy(row => row.Episode).ThenBy(row => row.Id).Select(row => (Guid?)row.Id).FirstOrDefault();
-            if (first is { } id) result[(plan.Series.Id, plan.Season)] = id;
+            var upTo = plan.Full ? int.MaxValue : plan.Episode.Episode;
+            var first = rows.Where(row => row.Series == plan.Series.Id && row.Season >= plan.FirstSeason &&
+                    (row.Season < plan.Season || row.Season == plan.Season && row.Episode <= upTo))
+                .OrderBy(row => row.Season).ThenBy(row => row.Episode).ThenBy(row => row.Id).Select(row => (Guid?)row.Id).FirstOrDefault();
+            if (first is { } id) result[plan.Series.Id] = id;
         }
 
         return result;
@@ -459,6 +472,9 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
         public Row Episode { get; } = episode;
         public bool SeasonCandidate { get; } = seasonCandidate;
         public bool Full { get; set; }
+
+        /// <summary>The first season the user has missed (an aired episode after the furthest played), at most <see cref="Season"/>.</summary>
+        public int FirstSeason { get; init; }
 
         /// <summary>The distinct TMDB episodes listed for the season: what decides "out in full" and the count the card shows.</summary>
         public int EpisodeCount { get; } = inSeason.Where(row => row.TmdbId > 0).Select(row => row.Episode).Distinct().Count();
