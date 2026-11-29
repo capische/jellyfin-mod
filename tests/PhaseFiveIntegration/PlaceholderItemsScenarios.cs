@@ -254,11 +254,12 @@ internal static class PlaceholderItemsScenarios
             foreach (var path in new[] { keepFolder, goneFolder, linkedOther }) RemoveFixture(path);
         }
 
-        // A stub that is the main item of a version group stays, with its item, since Jellyfin's removal of it would promote or
-        // delete the other version (Codex re-review of 000ff42); reconciliation still sees the real file it stands for.
+        // A stub in a version group stays, with its item, since Jellyfin's removal of it would promote or delete the other version
+        // (Codex re-review of 000ff42); reconciliation binds the group's real file and never the stub as a version (round 4).
         var groupFolder = Path.Combine(world.Movies.Location, "Group Film (2021) [tmdbid-783]");
-        var groupStub = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783].disc");
-        var groupFile = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783].mkv");
+        // The real file sorts first, so it is the main item and the stub its alternate.
+        var groupStub = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783] - zz.disc");
+        var groupFile = Path.Combine(groupFolder, "Group Film (2021) [tmdbid-783] - 1080p.mkv");
         async Task<Entry?> GroupEntryAsync()
         {
             await using var database = new ModDbContext(dbPath);
@@ -272,8 +273,8 @@ internal static class PlaceholderItemsScenarios
             await File.WriteAllTextAsync(groupStub, stubBody);
             await File.WriteAllBytesAsync(groupFile, new byte[4096]);
             world.Native.Scan(groupFolder);
-            var main = world.Native.Items.OfType<MediaBrowser.Controller.Entities.Movies.Movie>().Single(item => item.Path == groupStub);
-            Assert(main.LocalAlternateVersions.Contains(groupFile), "The marked stub is the main item of the real file's version group");
+            var main = world.Native.Items.OfType<MediaBrowser.Controller.Entities.Movies.Movie>().Single(item => item.Path == groupFile);
+            Assert(main.LocalAlternateVersions.Contains(groupStub), "The marked stub is an alternate version of the real file");
             var (groupRemoved, groupFailed, _) = host.Service<PlaceholderStubCleanup>().Run();
             Assert(groupRemoved == 0 && groupFailed == 0 && File.Exists(groupStub) && world.Native.Items.Any(item => item.Path == groupStub),
                 $"A marked stub in a version group stays, with its item [removed {groupRemoved}, failed {groupFailed}]");
@@ -284,12 +285,12 @@ internal static class PlaceholderItemsScenarios
                 await using var database = new ModDbContext(dbPath);
                 var paths = await database.EntryBindings.Where(binding => binding.EntryId == entry.Id).Select(binding => binding.MediaPath).ToListAsync();
                 return paths.Contains(groupFile) && !paths.Contains(groupStub) ? true : null;
-            }, "Reconciliation takes the real version of a kept main stub for the title's file, and never the stub");
+            }, "Reconciliation binds the real file of a group with a kept stub, and never the stub as a version");
         }
         finally
         {
             foreach (var item in world.Native.Items.Where(item => item.Path is { } path && path.StartsWith(groupFolder + "/", StringComparison.Ordinal))
-                         .OrderBy(item => item.Path == groupStub ? 1 : 0).ToArray())
+                         .OrderBy(item => item.Path == groupStub ? 0 : 1).ToArray())
                 world.Native.Remove(item);
             RemoveFixture(groupFolder);
         }
@@ -395,8 +396,12 @@ internal static class PlaceholderItemsScenarios
             var (removed, failed, complete) = cleanup.Run();
             Assert(removed == 1 && failed == 0 && complete && !File.Exists(stub),
                 $"With the location back, the next start removes its marked stub [removed {removed}, failed {failed}, complete {complete}]");
-            Assert(Start().Configuration.PlaceholderStubsRemoved && cleanup.Run() == (0, 0, true),
-                "That complete run is recorded in the saved configuration, and the start after it does not run again");
+            // A stub that turns up after that (one the user wrote, say) proves the start after it reads the saved flag and stops.
+            var later = Path.Combine(location, "Later Film (2020) [tmdbid-785]", "Later Film (2020) [tmdbid-785].disc");
+            Directory.CreateDirectory(Path.GetDirectoryName(later)!);
+            await File.WriteAllTextAsync(later, PlaceholderStubCleanup.Marker + "\n<discstub><message>Not downloaded yet.</message></discstub>\n");
+            Assert(Start().Configuration.PlaceholderStubsRemoved && cleanup.Run() == (0, 0, true) && File.Exists(later),
+                "That complete run is recorded in the saved configuration, and the start after it does not run again: a later stub stays");
         }
         finally
         {

@@ -450,6 +450,30 @@ public sealed partial class UnixFileInspector
             return null;
         }
 
+        /// <summary>The device and inode of this folder, for telling the names it is reached under apart; null when unreadable.</summary>
+        public string? Identity => DirectoryId(descriptor);
+
+        /// <summary>
+        /// Whether there is a folder <paramref name="name"/> in this one, a link to one followed as Jellyfin's own check follows it;
+        /// null when that could not be read (an error is not an absence).
+        /// </summary>
+        public bool? HasFolder(string name)
+        {
+            if (!IsName(name)) return false;
+            var buffer = Marshal.AllocHGlobal(256);
+            try
+            {
+                for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+                if (NativeMethods.Statx(descriptor, name, 0, StatxBasicStats, buffer) != 0)
+                    return Marshal.GetLastPInvokeError() is ErrorNoEntry or ErrorNotDirectory ? false : null;
+                return (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x4000;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
         /// <summary>Whether the file <paramref name="name"/> in this folder reads as marked (see <see cref="ReadsAsMarked"/>); null when unreadable.</summary>
         public bool? ReadsAsMarked(string name, ReadOnlySpan<byte> head, long maxBytes)
         {

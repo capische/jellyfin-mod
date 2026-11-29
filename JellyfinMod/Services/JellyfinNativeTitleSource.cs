@@ -59,9 +59,9 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
             }
 
             var seen = new HashSet<(int? TmdbId, Guid NativeId)>();
-            foreach (var listed in ReadPages(TitleQuery(folder, mediaType), cancellationToken))
+            foreach (var item in ReadPages(TitleQuery(folder, mediaType), cancellationToken))
             {
-                if (MediaOf(listed) is not { } item) continue;
+                if (IsPlaceholderMovie(item)) continue;
                 var tmdbId = ProviderTmdbId(item);
                 if (seen.Add((tmdbId, tmdbId.HasValue ? Guid.Empty : item.Id)))
                     yield return new(item.Id, libraryId, mediaType, tmdbId, item.Name);
@@ -76,8 +76,7 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
         var item = library.GetItemById(itemId);
         if (item is Episode episode)
             item = episode.Series;
-        if (item is not (Movie or Series) || MediaOf(item) is not { } media) yield break;
-        item = media;
+        if (item is not (Movie or Series) || IsPlaceholderMovie(item)) yield break;
         var mediaType = item is Movie ? "movie" : "series";
         foreach (var folder in library.GetCollectionFolders(item).OfType<CollectionFolder>())
         {
@@ -98,7 +97,7 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
         else
             query.ItemIds = [work.NativeItemId];
         var copies = ReadPages(query, cancellationToken)
-            .Where(item => item is Movie or Series).Select(MediaOf).OfType<BaseItem>()
+            .Where(item => item is Movie or Series && !IsPlaceholderMovie(item))
             .Where(item => library.GetCollectionFolders(item).Any(candidate => candidate.Id == work.TargetLibraryId))
             .DistinctBy(item => item.Id).ToArray();
         if (copies.Length == 0)
@@ -222,7 +221,7 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
             // owned by the title a user opens (P6.M6, V1). A multi-part version is bound like any other; retention and
             // Remove this version refuse it on its own (C17). A version that is itself listed as a copy is bound as one.
             // Versions of a main item outside this observation are not this title's to bind; retention blocks such a copy.
-            foreach (var version in versions.Extras.Where(version => !movieIds!.Contains(version.Item.Id)))
+            foreach (var version in versions.Extras.Where(version => !movieIds!.Contains(version.Item.Id) && !IsPlaceholderMovie(version.Item)))
                 representations.Add(new(version.Item.Id, libraryId, IsPlayable(version.Item), versionGroupId, version.Path,
                     mounts.Capture(version.Path), copy.Id));
         }
@@ -297,7 +296,7 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
                     episode.IndexNumberEnd));
                 // A version carries the main episode's identity (the check above proved they agree) and its own last
                 // episode: S01E01-E02 grouped under S01E01 covers E02 like any multi-episode file (decision 2, C1).
-                foreach (var version in versions?.Extras ?? [])
+                foreach (var version in (versions?.Extras ?? []).Where(version => !IsPlaceholderMovie(version.Item)))
                     episodes.Add(new(version.Item.Id, episode.SeriesId, episodeTmdbId, episode.ParentIndexNumber.Value,
                         episode.IndexNumber.Value, IsPlayable(version.Item), episode.Name, episode.Overview, null,
                         episode.PremiereDate, RuntimeMinutes(episode), version.Path, mounts.Capture(version.Path),
@@ -323,25 +322,14 @@ public sealed class JellyfinNativeTitleSource(ILibraryManager library, MediaStor
 
     /// <summary>
     /// A series or movie that is one of the plugin's placeholder items with no file (P1.FU26, P1.FU30), or a marked stub the stubs
-    /// line left that its one-time clean-up has not removed yet (review P1-1), or one whose file it removed before Jellyfin's scan
-    /// dropped the item: not media, so reconciliation never binds it, never
-    /// calls its entry on disk and never backfills an entry from it. Its entry finds it by TMDB id instead.
+    /// line left that its one-time clean-up has not removed (review P1-1; one whose marker could not be read counts as one until it
+    /// can be), or one whose file it removed before Jellyfin's scan dropped the item: not media, so reconciliation never binds it,
+    /// never calls its entry on disk and never backfills an entry from it. Its entry finds it by TMDB id instead. A version of a
+    /// group that is such a stub is left out of the group's representations in the same way; a real file grouped under a kept main
+    /// stub stays unobserved until the stub is gone.
     /// </summary>
-    /// <summary>
-    /// The title item to observe for a listed one: itself, or for a placeholder nothing (<see cref="IsPlaceholderMovie"/>), except a
-    /// marked stub its clean-up kept as the main item of a version group, which stands for its first version with a file that is not
-    /// a stub (Jellyfin's queries list only the main item of a group).
-    /// </summary>
-    private BaseItem? MediaOf(BaseItem item)
-    {
-        if (!IsPlaceholderMovie(item)) return item;
-        if (item is not Movie movie || Placeholders.PlaceholderItems.IsOwn(item) || !NativeVersions.HasVersions(movie)) return null;
-        return NativeVersions.Read(library, NativeVersions.MainOf(library, movie), null).Versions.Select(version => version.Item)
-            .FirstOrDefault(version => !version.Id.Equals(movie.Id) && !IsPlaceholderMovie(version));
-    }
-
     private static bool IsPlaceholderMovie(BaseItem item) =>
-        Placeholders.PlaceholderItems.IsOwn(item) || Placeholders.PlaceholderStubCleanup.IsStubFile(item.Path) ||
+        Placeholders.PlaceholderItems.IsOwn(item) || Placeholders.PlaceholderStubCleanup.MayBeStubFile(item.Path) ||
         // A stub's item whose file is gone (its clean-up removed it; Jellyfin's scan drops the item about a minute later).
         item is Video { IsPlaceHolder: true, Path: { } path } && path.EndsWith(".disc", StringComparison.OrdinalIgnoreCase) && !File.Exists(path);
 

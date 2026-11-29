@@ -27,13 +27,15 @@ namespace JellyfinMod.Services.Placeholders;
 /// Jellyfin's removal of an item, its scan's included, deletes the trickplay folder named like its file beside it (<c>Film.disc</c>
 /// and <c>Film.mkv</c> share <c>Film.trickplay</c>) and promotes or deletes the other versions of a version group
 /// (LibraryManager.DeleteItem, 12.2): a stub with such a folder beside it, or whose item is in a version group (its rows read
-/// with owned and alternate items included), stays, with its item. A trickplay folder made after that check, before Jellyfin's
-/// scan, is left to that scan. Such a kept stub still covers its episode for the placeholder sync, and a kept main movie stub
-/// stands for its playable versions in reconciliation.
+/// with owned and alternate items included, under every name the configured locations give its folder), stays, with its item; an
+/// error reading either keeps it too. A trickplay folder made after that check, before Jellyfin's scan, is left to that scan. Such
+/// a kept stub still covers its episode for the placeholder sync; reconciliation leaves it out of its group's versions, and a real
+/// file grouped under a kept main stub stays unobserved until the stub is gone.
 /// </para>
-/// Done once: recorded in the configuration only after every location was walked (an empty location counts as not there) and
-/// every candidate read and removed; until then it runs again at the next start, and the title source never takes a marked stub
-/// for media. Off Linux it removes nothing and is never recorded as done.
+/// Done once: recorded in the configuration only after every location of every library was resolved and walked (an empty location
+/// counts as not there) and every candidate read and removed; until then it runs again at the next start, and the title source
+/// never takes a marked stub, or a <c>.disc</c> whose marker it cannot read, for media. Off Linux it removes nothing and is never
+/// recorded as done.
 /// </summary>
 public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInspector files, ILibraryMonitor monitor,
     ILogger<PlaceholderStubCleanup> logger) : IHostedService
@@ -77,6 +79,10 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
     /// </summary>
     public static bool IsStubFile(string? path) =>
         path is not null && path.EndsWith(".disc", StringComparison.OrdinalIgnoreCase) && Inspector.ReadsAsMarked(path, Head, MaxBytes) == true;
+
+    /// <summary>Whether the file may be one of the stubs line's stubs: one (<see cref="IsStubFile"/>), or a <c>.disc</c> file whose marker could not be read.</summary>
+    public static bool MayBeStubFile(string? path) =>
+        path is not null && path.EndsWith(".disc", StringComparison.OrdinalIgnoreCase) && Inspector.ReadsAsMarked(path, Head, MaxBytes) != false;
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
@@ -124,62 +130,96 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
             return (0, 0, false);
         }
 
-        int removed = 0, failed = 0;
         var complete = true;
+        var locations = new List<string>();
         foreach (var folder in library.GetVirtualFolders() ?? [])
         {
             if (folder.CollectionType is not (CollectionTypeOptions.tvshows or CollectionTypeOptions.movies)) continue;
-            foreach (var location in folder.Locations ?? [])
+            var listed = folder.Locations ?? [];
+            // Jellyfin leaves a location it could not resolve (an unreadable shortcut) out of the list: walked again at the next start.
+            if (listed.Length == 0 || listed.Length < (folder.LibraryOptions?.PathInfos?.Length ?? 0))
             {
-                using var root = string.IsNullOrEmpty(location) ? null : files.PinLocation(location);
-                // A location that is not there now (an unmounted disk, a blank entry), or is there with nothing in it (a mount
-                // point without its disk), is walked again at the next start.
-                if (root is null || !HasEntries(root))
+                logger.LogInformation("JellyfinMod could not read every location of the library {Library}; it looks for old placeholder stubs there again at the next start",
+                    folder.Name);
+                complete = false;
+            }
+
+            locations.AddRange(listed);
+        }
+
+        // First every folder of the walk by device and inode, with each name the configured locations give it, so a stub's Jellyfin
+        // items are looked up under all of them: Jellyfin compares paths as strings.
+        var names = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        complete &= Walk(locations, (folder, shown, _) =>
+        {
+            if (folder.Identity is not { } id) return false;
+            if (!names.TryGetValue(id, out var list)) names[id] = list = [];
+            if (!list.Contains(shown, StringComparer.Ordinal)) list.Add(shown);
+            return true;
+        });
+
+        int removed = 0, failed = 0;
+        complete &= Walk(locations, (folder, shown, depth) => depth == 0 ||
+            Clean(folder, shown, folder.Identity is { } id && names.TryGetValue(id, out var list) ? list : null, ref removed, ref failed));
+        return (removed, failed, complete);
+    }
+
+    /// <summary>
+    /// Walks each library location, its title folders and their season folders (a stub lies in a title's folder, a movie's or a
+    /// series' beside its seasons, or in a season folder: never deeper, never loose in the library folder). The location is opened
+    /// once and held by descriptor, every folder below it opened through its parent's descriptor without following a link.
+    /// <paramref name="visit"/> gets each folder, its path under the location and its depth (0: the location) and says whether it
+    /// did its part; false when anything could not be walked. A location that is not there (an unmounted disk, a blank entry), or
+    /// is there with nothing in it (a mount point without its disk), counts as not walked.
+    /// </summary>
+    private bool Walk(IEnumerable<string> locations, Func<UnixFileInspector.PinnedFolder, string, int, bool> visit)
+    {
+        var complete = true;
+        foreach (var location in locations)
+        {
+            using var root = string.IsNullOrEmpty(location) ? null : files.PinLocation(location);
+            if (root is null || !HasEntries(root))
+            {
+                logger.LogInformation("JellyfinMod could not look for old placeholder stubs in the library location {Location}; it looks again at the next start",
+                    location);
+                complete = false;
+                continue;
+            }
+
+            complete &= visit(root, location, 0);
+            if (Folders(root, location) is not { } titles)
+            {
+                complete = false;
+                continue;
+            }
+
+            foreach (var titleName in titles)
+            {
+                using var title = root.OpenFolder(titleName, out var titleFailed);
+                if (title is null)
                 {
-                    logger.LogInformation("JellyfinMod could not look for old placeholder stubs in the library location {Location}; it looks again at the next start",
-                        location);
+                    complete &= !titleFailed;
+                    continue;
+                }
+
+                var titlePath = Path.Combine(location, titleName);
+                complete &= visit(title, titlePath, 1);
+                if (Folders(title, titlePath) is not { } seasons)
+                {
                     complete = false;
                     continue;
                 }
 
-                // A stub lies in a title's folder (a movie, or a series beside its seasons) or in a season folder: never deeper,
-                // never loose in the library folder. Only the stub files go; every folder stays.
-                if (Folders(root, location) is not { } titles)
+                foreach (var seasonName in seasons)
                 {
-                    complete = false;
-                    continue;
-                }
-
-                foreach (var titleName in titles)
-                {
-                    using var title = root.OpenFolder(titleName, out var titleFailed);
-                    if (title is null)
-                    {
-                        complete &= !titleFailed;
-                        continue;
-                    }
-
-                    var titlePath = Path.Combine(location, titleName);
-                    if (Folders(title, titlePath) is { } seasons)
-                    {
-                        foreach (var seasonName in seasons)
-                        {
-                            using var season = title.OpenFolder(seasonName, out var seasonFailed);
-                            if (season is null) complete &= !seasonFailed;
-                            else complete &= Clean(season, Path.Combine(titlePath, seasonName), ref removed, ref failed);
-                        }
-                    }
-                    else
-                    {
-                        complete = false;
-                    }
-
-                    complete &= Clean(title, titlePath, ref removed, ref failed);
+                    using var season = title.OpenFolder(seasonName, out var seasonFailed);
+                    if (season is null) complete &= !seasonFailed;
+                    else complete &= visit(season, Path.Combine(titlePath, seasonName), 2);
                 }
             }
         }
 
-        return (removed, failed, complete);
+        return complete;
     }
 
     private bool HasEntries(UnixFileInspector.PinnedFolder folder)
@@ -215,7 +255,7 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
     /// Removes the marked stubs in one folder (<paramref name="shown"/> is its path as Jellyfin names it), then reports the folder to
     /// Jellyfin's library monitor so its scan drops their items; false when the folder could not be listed.
     /// </summary>
-    private bool Clean(UnixFileInspector.PinnedFolder folder, string shown, ref int removed, ref int failed)
+    private bool Clean(UnixFileInspector.PinnedFolder folder, string shown, IReadOnlyList<string>? spellings, ref int removed, ref int failed)
     {
         string[] names;
         try
@@ -242,14 +282,20 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
                     continue;
             }
 
-            if (Directory.Exists(Path.Combine(folder.ListingPath, Path.ChangeExtension(name, ".trickplay"))))
+            // An error reading it is no absence: the stub stays and the run is tried again at the next start.
+            switch (folder.HasFolder(Path.ChangeExtension(name, ".trickplay")))
             {
-                logger.LogInformation("JellyfinMod left its old placeholder stub {Path}: Jellyfin's removal of its item would delete the trickplay folder beside it",
-                    path);
-                continue;
+                case null:
+                    failed++;
+                    logger.LogWarning("JellyfinMod could not tell whether a trickplay folder is beside its old placeholder stub {Path}; it leaves the stub", path);
+                    continue;
+                case true:
+                    logger.LogInformation("JellyfinMod left its old placeholder stub {Path}: Jellyfin's removal of its item would delete the trickplay folder beside it",
+                        path);
+                    continue;
             }
 
-            switch (InVersionGroup(path))
+            switch (spellings is null ? null : InVersionGroup(spellings.Select(spelling => Path.Combine(spelling, name))))
             {
                 case null:
                     failed++;
@@ -279,15 +325,15 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
     }
 
     /// <summary>
-    /// Whether any of Jellyfin's items for a file is in a version group: an alternate or owned item, or the main item of others,
-    /// read as Jellyfin's DeleteItem reads them, with owned and alternate rows included (FindByPath leaves them out); null when that
-    /// could not be read.
+    /// Whether any of Jellyfin's items for a file, under any of the names the configured locations give it, is in a version group:
+    /// an alternate or owned item, or the main item of others, read as Jellyfin's DeleteItem reads them, with owned and alternate
+    /// rows included (FindByPath leaves them out); null when that could not be read, or the folder's names are not known.
     /// </summary>
-    private bool? InVersionGroup(string path)
+    private bool? InVersionGroup(IEnumerable<string> paths)
     {
         try
         {
-            var rows = library.GetItemList(new InternalItemsQuery { Path = path, IncludeOwnedItems = true, IncludeAlternateVersions = true });
+            var rows = paths.SelectMany(path => library.GetItemList(new InternalItemsQuery { Path = path, IncludeOwnedItems = true, IncludeAlternateVersions = true }));
             return rows.OfType<Video>().Any(video => (video.PrimaryVersionId is { } primary && !primary.Equals(Guid.Empty)) ||
                 !video.OwnerId.Equals(Guid.Empty) || video.LocalAlternateVersions is { Length: > 0 } ||
                 video.LinkedAlternateVersions is { Length: > 0 } || library.GetLocalAlternateVersionIds(video).Any() ||
