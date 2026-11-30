@@ -226,18 +226,21 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
 
     /// <summary>
     /// The episodes of a set this user may read, with the rule of <see cref="CanReadEpisode(User, Episode)"/>, applied to every
-    /// live item that stands for the episode: its selected item and each main episode binding, each only while Jellyfin still has
-    /// it (review P2/P3, 2026-11-28). A further version is decided by its main episode, so a blocked alternate never hides an
-    /// episode whose main one the user may see. An episode with no live item (unbound, or a stale id Jellyfin no longer has)
-    /// follows its series; one with live items is readable when the user may see one of them among its own series' episodes,
-    /// the series being the one Jellyfin files the item under (a binding-only series included). Each series is enumerated once.
+    /// live item that stands for the episode: its selected item and each of its episode bindings (a further version's included),
+    /// each only while Jellyfin still has it (review P2/P3, 2026-11-28). A further version is found among its series' episodes
+    /// through its main episode, which is what the user's queries list, and its own tags and rating decide whether the user may
+    /// see it (<see cref="CanSeeVersion(User, Guid)"/>; review P2, 2026-11-29): a blocked further version reveals nothing through a
+    /// main episode the user may see, and a separately readable binding of the episode still makes it readable. An episode with
+    /// no live item (unbound, or a stale id Jellyfin no longer has) follows its series; one with live items is readable when the
+    /// user may see one of them among its own series' episodes, the series being the one Jellyfin files the item under (a
+    /// binding-only series included). Each series is enumerated once.
     /// </summary>
     public async Task<HashSet<Guid>> ReadableEpisodeIdsAsync(ModDbContext database, User user, IReadOnlyCollection<Entry> entries,
         IReadOnlyCollection<Episode> episodes, CancellationToken cancellationToken)
     {
         var ids = episodes.Select(episode => episode.Id).ToArray();
-        var bindings = (await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.EpisodeId) && binding.OwnerItemId == null)
-                .Select(binding => new { binding.EpisodeId, binding.JellyfinItemId, binding.SeriesItemId })
+        var bindings = (await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.EpisodeId))
+                .Select(binding => new { binding.EpisodeId, binding.JellyfinItemId, binding.SeriesItemId, binding.OwnerItemId })
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
             .ToLookup(binding => binding.EpisodeId);
         var seriesEpisodes = new Dictionary<(Guid? Library, Guid Series), HashSet<Guid>>();
@@ -254,19 +257,20 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         foreach (var episode in episodes)
         {
             var entry = entries.FirstOrDefault(candidate => candidate.Id == episode.EntryId);
-            var live = new List<(Guid Item, Guid? Series)>();
+            // Listed: the item the user's queries list (a further version's main episode); Version: the item itself.
+            var live = new List<(Guid Listed, Guid Version, Guid? Series)>();
             if (episode.JellyfinItemId is { } selected && library.GetItemById(selected) is { } item)
             {
-                // A further version stands for its main episode, which is what the user's queries list.
                 var main = MainVersionOf(selected) is { } owner && library.GetItemById(owner) is { } ownerItem ? ownerItem : item;
-                live.Add((main.Id, (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
+                live.Add((main.Id, selected, (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
             }
 
             foreach (var binding in bindings[episode.Id])
-                if (library.GetItemById(binding.JellyfinItemId) is not null) live.Add((binding.JellyfinItemId, binding.SeriesItemId));
+                if (library.GetItemById(binding.JellyfinItemId) is not null)
+                    live.Add((binding.OwnerItemId ?? binding.JellyfinItemId, binding.JellyfinItemId, binding.SeriesItemId));
             if (live.Count == 0 || live.Any(candidate =>
                     (candidate.Series is { } series && series != Guid.Empty ? series : entry?.JellyfinItemId) is { } seriesId &&
-                    EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Item) && CanSeeVersion(user, candidate.Item)))
+                    EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Listed) && CanSeeVersion(user, candidate.Version)))
                 readable.Add(episode.Id);
         }
 

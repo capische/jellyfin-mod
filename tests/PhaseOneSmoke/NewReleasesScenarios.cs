@@ -478,6 +478,39 @@ internal static class NewReleasesScenarios
             {
                 EpisodeId = boundRow.Id, JellyfinItemId = fourth.Id, SeriesItemId = restricted.Id, TargetLibraryId = libraryId
             });
+            // Its fifth and sixth, still to air, are each a further version of the allowed pilot (grouped under it, as a multi-episode
+            // file is) carrying the blocked tag: the fifth only through a binding, the sixth as its selected item. Jellyfin's queries
+            // list the pilot alone, so the version's own tag decides (review P2, 2026-11-29: an alternate never shows through its main).
+            var pilotItem = items.Values.OfType<JellyfinEpisode>().Single(episode => episode.SeriesId == restricted.Id && episode.ParentIndexNumber == 1 &&
+                episode.IndexNumber == 1);
+            JellyfinEpisode Version(int number)
+            {
+                var version = new JellyfinEpisode
+                {
+                    Id = Guid.NewGuid(), Name = $"Episode {number}", ParentIndexNumber = 1, IndexNumber = number, PrimaryVersionId = pilotItem.Id,
+                    Tags = ["jfmod-nr-hidden"], Path = $"/media/{restricted.Name}/S1E1-E{number}.mkv"
+                };
+                items[version.Id] = version;
+                return version;
+            }
+
+            var fifthVersion = Version(5);
+            var sixthVersion = Version(6);
+            var alternateRow = new ModEpisode
+            {
+                EntryId = restrictedEntry.Id, TmdbId = 920705, SeasonNumber = 1, EpisodeNumber = 5, Title = "Alternate Hidden", AirDate = today.AddDays(9)
+            };
+            database.Episodes.Add(alternateRow);
+            database.EpisodeBindings.Add(new EpisodeBinding
+            {
+                EpisodeId = alternateRow.Id, JellyfinItemId = fifthVersion.Id, OwnerItemId = pilotItem.Id, SeriesItemId = restricted.Id,
+                TargetLibraryId = libraryId
+            });
+            database.Episodes.Add(new ModEpisode
+            {
+                EntryId = restrictedEntry.Id, TmdbId = 920706, SeasonNumber = 1, EpisodeNumber = 6, Title = "Selected Alternate", AirDate = today.AddDays(10),
+                State = FileState.OnDisk, JellyfinItemId = sixthVersion.Id
+            });
             var fullEntry = database.Entries.Local.Single(entry => entry.TmdbId == 9201);
             database.Episodes.Add(new ModEpisode
             {
@@ -631,7 +664,8 @@ internal static class NewReleasesScenarios
         var open = await Read(tagged, "?limit=0&upcoming=true");
         Assert(open.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == restricted.Id) &&
             open.GetProperty("upcoming").EnumerateArray().Any(item => item.GetProperty("episodeNumber").GetInt32() == 3) &&
-            open.ToString().Contains("Split Coming", StringComparison.Ordinal) && open.ToString().Contains("Bound Hidden", StringComparison.Ordinal),
+            open.ToString().Contains("Split Coming", StringComparison.Ordinal) && open.ToString().Contains("Bound Hidden", StringComparison.Ordinal) &&
+            open.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && open.ToString().Contains("Selected Alternate", StringComparison.Ordinal),
             $"With nothing blocked, the restricted show's second episode is a card and its third is coming: {open}");
         await Read(tagged, "?limit=0&upcoming=true");
         Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The tagged user's answer is kept: {notices.LastTiming}");
@@ -641,8 +675,9 @@ internal static class NewReleasesScenarios
         var hidden = await Read(tagged, "?limit=0&upcoming=true");
         Assert(hidden.GetProperty("total").GetInt32() == 0 && hidden.GetProperty("upcoming").GetArrayLength() == 0 &&
             !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal) &&
-            !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal) && !hidden.ToString().Contains("Bound Hidden", StringComparison.Ordinal),
-            $"A later episode, or one still to air already in the library, that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
+            !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal) && !hidden.ToString().Contains("Bound Hidden", StringComparison.Ordinal) &&
+            !hidden.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && !hidden.ToString().Contains("Selected Alternate", StringComparison.Ordinal),
+            $"A later episode, or one still to air already in the library (also as a further version of the allowed pilot, bound or selected), that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
 
         // A notice during a build (review, 2026-11-28): the viewer plays the weekly show's newest episode after the build read the
         // plays and before it kept its answer. That answer is never kept: the next read holds the play.
@@ -724,7 +759,7 @@ internal static class NewReleasesScenarios
             $"An episode that has aired since the answer was kept is its show's card once its day comes: {later} ({notices.LastTiming})");
         notices.Time.Shift = TimeSpan.Zero;
 
-        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, the episode a card opens, missed seasons, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a play during a build, a progress that plays, a blocked tag with no notice, a library gone with no notice, a show in a box set, a transaction's commit, an episode's air day)");
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, the episode a card opens, missed seasons, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a play during a build, a progress that plays, a blocked tag with no notice (a further version's own tag included), a library gone with no notice, a show in a box set, a transaction's commit, an episode's air day)");
     }
 
     private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);
