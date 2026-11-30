@@ -172,8 +172,8 @@ internal static class PlaceholderItemsScenarios
         var overlapStubs = new[] { Path.Combine(overlapFilm, "Overlap Film (2022) [tmdbid-772].disc"), Path.Combine(overlapSeason, "Overlap Show S01E01.disc") };
         world.Native.VirtualFoldersHook = folders => folders.Concat(new[]
         {
-            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Film Root", Locations = [overlapFilm], CollectionType = CollectionTypeOptions.movies },
-            new VirtualFolderInfo { ItemId = Guid.NewGuid().ToString(), Name = "Season Root", Locations = [overlapSeason], CollectionType = CollectionTypeOptions.tvshows }
+            Library("Film Root", CollectionTypeOptions.movies, overlapFilm),
+            Library("Season Root", CollectionTypeOptions.tvshows, overlapSeason)
         }).ToList();
         // The host has no plugin instance, so the clean-up's done flag is never set here and it runs again. Every fixture is made
         // inside the try, so a failed check still takes them all away.
@@ -210,6 +210,7 @@ internal static class PlaceholderItemsScenarios
         var goneFolder = Path.Combine(world.Movies.Location, "Gone Film (2020) [tmdbid-782]");
         var goneStub = Path.Combine(goneFolder, "Gone Film (2020) [tmdbid-782].disc");
         var missingLocation = Path.Combine(media, "unmounted-" + tag);
+        var goneLink = Path.Combine(world.Movies.Location, "Gone Film link " + tag);
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(trickImage)!);
@@ -226,13 +227,24 @@ internal static class PlaceholderItemsScenarios
                 "The stub beside the trickplay folder and the ordinary stub have their Jellyfin items");
 
             var marked = new[] { trickStub, linkedStub, prefixed, goneStub };
-            world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
-            {
-                ItemId = Guid.NewGuid().ToString(), Name = "Unmounted", Locations = [missingLocation], CollectionType = CollectionTypeOptions.movies
-            }).ToList();
+            world.Native.VirtualFoldersHook = folders => folders.Append(Library("Unmounted", CollectionTypeOptions.movies, missingLocation)).ToList();
             var unmounted = host.Service<PlaceholderStubCleanup>().Run();
             Assert(unmounted == (0, 0, false) && marked.All(File.Exists),
                 $"With a library location that is not there the clean-up removes nothing and is not done [{unmounted}]");
+            // Any library counts, whatever its type, though only movie and TV libraries have their stubs removed (Codex review 8, P2 3).
+            world.Native.VirtualFoldersHook = folders => folders.Append(Library("Music", CollectionTypeOptions.music, missingLocation)).ToList();
+            var music = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(music == (0, 0, false) && marked.All(File.Exists),
+                $"With a music library's location not there the clean-up removes nothing and is not done [{music}]");
+            // A library whose configured paths cannot be read (Jellyfin answers an unreadable options.xml with empty ones) may hide a
+            // location missing from the resolved ones (Codex review 8, P2 2).
+            world.Native.VirtualFoldersHook = folders => folders.Select(folder => folder.ItemId == world.Movies.Id.ToString()
+                ? new VirtualFolderInfo { ItemId = folder.ItemId, Name = folder.Name, Locations = folder.Locations, CollectionType = folder.CollectionType,
+                    LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions() }
+                : folder).ToList();
+            var noOptions = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(noOptions == (0, 0, false) && marked.All(File.Exists),
+                $"With a library's configured paths unreadable the clean-up removes nothing and is not done [{noOptions}]");
             world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
             {
                 ItemId = Guid.NewGuid().ToString(), Name = "Two Shortcuts", Locations = [world.Movies.Location, world.Movies.Location],
@@ -247,6 +259,15 @@ internal static class PlaceholderItemsScenarios
             Assert(shortcuts == (0, 0, false) && marked.All(File.Exists),
                 $"With a configured path missing from as many resolved locations the clean-up removes nothing and is not done [{shortcuts}]");
             world.Native.VirtualFoldersHook = null;
+
+            // A folder link Jellyfin's scan follows names the stub's folder in a way the walk does not take, so a version group kept
+            // under that name could not be looked up: the stub stays, counted as not removed, and the run is not done (Codex review 8,
+            // P2 1). The link itself is left alone.
+            Directory.CreateSymbolicLink(goneLink, goneFolder);
+            var linkedRun = host.Service<PlaceholderStubCleanup>().Run();
+            Assert(linkedRun == (0, 1, true) && marked.All(File.Exists) && new FileInfo(goneLink).LinkTarget is not null,
+                $"With a folder link leading to a stub's folder the clean-up keeps that stub and counts it as not removed [{linkedRun}]");
+            File.Delete(goneLink);
 
             var (keepRemoved, keepFailed, keepComplete) = host.Service<PlaceholderStubCleanup>().Run();
             Assert(keepRemoved == 1 && keepFailed == 0 && !File.Exists(goneStub) && world.Native.ScanRequests.Contains(goneFolder),
@@ -270,7 +291,7 @@ internal static class PlaceholderItemsScenarios
             foreach (var item in world.Native.Items.Where(item => item.Path is { } path &&
                          (path.StartsWith(keepFolder + "/", StringComparison.Ordinal) || path.StartsWith(goneFolder + "/", StringComparison.Ordinal))).ToArray())
                 world.Native.Remove(item);
-            foreach (var path in new[] { keepFolder, goneFolder, linkedOther }) RemoveFixture(path);
+            foreach (var path in new[] { goneLink, keepFolder, goneFolder, linkedOther }) RemoveFixture(path);
         }
 
         // A stub in a version group stays, with its item, since Jellyfin's removal of it would promote or delete the other version
@@ -301,7 +322,8 @@ internal static class PlaceholderItemsScenarios
             // full path (FileSystemInfo.FullName), so the group is still found (Codex review 5, P2 3).
             var dotted = Path.Combine(Path.GetDirectoryName(world.Movies.Location)!, ".", Path.GetFileName(world.Movies.Location));
             world.Native.VirtualFoldersHook = folders => folders.Select(folder => folder.ItemId == world.Movies.Id.ToString()
-                ? new VirtualFolderInfo { ItemId = folder.ItemId, Name = folder.Name, Locations = [dotted], CollectionType = folder.CollectionType }
+                ? new VirtualFolderInfo { ItemId = folder.ItemId, Name = folder.Name, Locations = [dotted], CollectionType = folder.CollectionType,
+                    LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions { PathInfos = [new MediaBrowser.Model.Configuration.MediaPathInfo(dotted)] } }
                 : folder).ToList();
             var (dottedRemoved, dottedFailed, dottedComplete) = host.Service<PlaceholderStubCleanup>().Run();
             world.Native.VirtualFoldersHook = null;
@@ -358,6 +380,10 @@ internal static class PlaceholderItemsScenarios
                 var paths = await database.EntryBindings.Where(binding => binding.EntryId == groupId).Select(binding => binding.MediaPath).ToListAsync();
                 return paths.Contains(groupFile) && !await StubBoundAsync() ? true : null;
             }, "Reconciliation drops the binding an earlier version recorded for the marked stub, and keeps the real file's");
+            await using (var database = new ModDbContext(dbPath))
+                Assert(await database.History.AnyAsync(history => history.EntryId == groupId && history.EventType == "representations_reconciled" &&
+                        history.Summary == "Updated native media representations" && history.Data != null && history.Data.Contains("\"addedRepresentations\":0")),
+                    "History records that drop as an update that added nothing, not as an addition (Codex review 8, P3)");
         }
         finally
         {
@@ -447,10 +473,7 @@ internal static class PlaceholderItemsScenarios
                     return null;
             }
         });
-        world.Native.VirtualFoldersHook = folders => folders.Append(new VirtualFolderInfo
-        {
-            ItemId = Guid.NewGuid().ToString(), Name = "Remounted", Locations = [location], CollectionType = CollectionTypeOptions.movies
-        }).ToList();
+        world.Native.VirtualFoldersHook = folders => folders.Append(Library("Remounted", CollectionTypeOptions.movies, location)).ToList();
         var inUse = FillEmptyLibraries(world);
         try
         {
@@ -483,6 +506,16 @@ internal static class PlaceholderItemsScenarios
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
     }
+
+    /// <summary>A library as Jellyfin lists it, its configured paths those it resolved.</summary>
+    private static VirtualFolderInfo Library(string name, CollectionTypeOptions type, params string[] locations) => new()
+    {
+        ItemId = Guid.NewGuid().ToString(), Name = name, Locations = locations, CollectionType = type,
+        LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions
+        {
+            PathInfos = [.. locations.Select(location => new MediaBrowser.Model.Configuration.MediaPathInfo(location))]
+        }
+    };
 
     /// <summary>Removes a test fixture if it is there: a link (to a folder or dangling) or a file by unlinking it, a folder with its contents.</summary>
     private static void RemoveFixture(string path)

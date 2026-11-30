@@ -12,6 +12,7 @@ public sealed partial class UnixFileInspector
     private const uint StatxRequiredStats = 0x304;
     private const uint StatxType = 0x1;
     private const uint StatxTypeAndInode = 0x101;
+    private const uint StatxSize = 0x200;
 
     /// <summary>Inspects an existing regular file and resolves its final canonical path.</summary>
     public bool TryInspect(string path, out UnixFileSnapshot snapshot)
@@ -516,6 +517,8 @@ public sealed partial class UnixFileInspector
                 for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
                 if (NativeMethods.Statx(descriptor, name, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) != 0)
                     return Marshal.GetLastPInvokeError() == ErrorNoEntry ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+                // A type or inode the filesystem did not report cannot prove the name is still that file.
+                if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxTypeAndInode) != StatxTypeAndInode) return MarkedRemoval.Failed;
                 var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
                 if ((mode & 0xF000) != 0x8000 || !string.Equals(Identity(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
             }
@@ -539,7 +542,10 @@ public sealed partial class UnixFileInspector
         private static bool IsName(string name) => name.Length > 0 && name is not ("." or "..") && !name.Contains('/');
     }
 
-    /// <summary>Whether an open file is a regular file (with one link, when asked) of at most a size, starting with the given bytes; null when unreadable.</summary>
+    /// <summary>
+    /// Whether an open file is a regular file (with one link, when asked) of at most a size, starting with the given bytes; null when
+    /// unreadable, or when the filesystem did not report its type or size (and, when asked for one link, its link count and inode).
+    /// </summary>
     private static bool? ReadMarked(SafeFileHandle handle, ReadOnlySpan<byte> head, long maxBytes, bool singleLink, out string identity)
     {
         identity = string.Empty;
@@ -550,10 +556,16 @@ public sealed partial class UnixFileInspector
             if (NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath | AtSymlinkNoFollow,
                     StatxBasicStats | StatxBirthTime, buffer) != 0)
                 return null;
+            var mask = unchecked((uint)Marshal.ReadInt32(buffer, 0));
             var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
             var links = unchecked((uint)Marshal.ReadInt32(buffer, 16));
             var size = Marshal.ReadInt64(buffer, 40);
-            if ((mode & 0xF000) != 0x8000 || size > maxBytes || size < head.Length || (singleLink && links != 1)) return false;
+            if ((mask & StatxType) == 0) return null;
+            if ((mode & 0xF000) != 0x8000) return false;
+            // StatxRequiredStats: the link count, inode and size an unlink is decided on.
+            var needed = singleLink ? StatxRequiredStats : StatxSize;
+            if ((mask & needed) != needed) return null;
+            if (size > maxBytes || size < head.Length || (singleLink && links != 1)) return false;
             identity = Identity(buffer);
         }
         finally

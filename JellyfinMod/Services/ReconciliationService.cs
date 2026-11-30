@@ -1048,8 +1048,9 @@ public sealed class ReconciliationService(
             {
                 EntryId = entry.Id,
                 EventType = "representations_reconciled",
-                Summary = "Recorded additional native media representations",
-                Data = JsonSerializer.Serialize(new { addedRepresentations = entryBindingChanges })
+                // A change that added none (a stub's or a stale row dropped, a row's structure updated) is no addition.
+                Summary = addedEntryBindings > 0 ? "Recorded additional native media representations" : "Updated native media representations",
+                Data = JsonSerializer.Serialize(new { addedRepresentations = addedEntryBindings, changedRepresentations = entryBindingChanges })
             });
         }
         else if (episodeChanges > 0)

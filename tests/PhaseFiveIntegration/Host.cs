@@ -484,7 +484,9 @@ internal sealed partial class NativeWorld
                 var folders = Libraries.Select(folder => new VirtualFolderInfo
                 {
                     ItemId = folder.Id.ToString(), Name = folder.Name, Locations = [folder.Location],
-                    CollectionType = folder.CollectionType == CollectionType.tvshows ? CollectionTypeOptions.tvshows : CollectionTypeOptions.movies
+                    CollectionType = folder.CollectionType == CollectionType.tvshows ? CollectionTypeOptions.tvshows : CollectionTypeOptions.movies,
+                    // Jellyfin answers with the library's configured paths too (its options.xml).
+                    LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions { PathInfos = [new MediaBrowser.Model.Configuration.MediaPathInfo(folder.Location)] }
                 }).ToList();
                 return VirtualFoldersHook is { } hook ? hook(folders) : folders;
             case "GetNewItemId": return NewItemId((string)arguments![0]!, (Type)arguments[1]!);
