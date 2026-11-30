@@ -6,9 +6,9 @@
 # for amd64 and arm64; build it on the host that runs it, or with buildx for another platform.
 
 # The host is pinned by digest, never by a moving tag: a host upgrade is a deliberate image release
-# that runs the upstream merge routine (PHASE7 §3.4). This digest reports Jellyfin 12.2.0 (tag
-# 12.2.20261005-225228, the same digest as 12.2 and latest on 2026-10-18; there is no 12.2.0 tag).
-ARG JELLYFIN_IMAGE=jellyfin/jellyfin@sha256:357724bf0ae27a672c7cbaa899db2d9abeb13dbd8657ccce750258a4c059d037
+# that runs the upstream merge routine (PHASE7 §3.4). This digest reports Jellyfin 12.4.0 (tag
+# 12.4.20261026-211555, the same digest as 12.4 on 2026-11-30; there is no 12.4.0 tag).
+ARG JELLYFIN_IMAGE=jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771
 FROM ${JELLYFIN_IMAGE}
 
 LABEL org.opencontainers.image.title="JellyfinMod" \
