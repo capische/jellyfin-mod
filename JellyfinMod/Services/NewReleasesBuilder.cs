@@ -265,7 +265,8 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
 
     /// <summary>
     /// The same, from the played episodes' series and numbers only (one query, no item built; nr.t2 speed, 2026-11-28). An episode's
-    /// last number (a multi-episode file) is kept only in Jellyfin's stored JSON, so it is read for each series' furthest episode.
+    /// last number (a multi-episode file) is kept only in Jellyfin's stored JSON, so it is read for every played episode of each
+    /// series' furthest season: a file that starts earlier can end later (E1–E4 beside E3; review P2, 2026-11-29).
     /// </summary>
     private Dictionary<Guid, (int Season, int Episode)> FurthestPlayed(User user, LeanItemQueries queries)
     {
@@ -274,14 +275,17 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 IncludeItemTypes = [BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false
             }, (items, _) => items.Where(item => item.ParentIndexNumber > 0 && item.IndexNumber != null && item.SeriesId != null)
                 .Select(item => new { item.Id, item.SeriesId, item.ParentIndexNumber, item.IndexNumber }));
-        var top = rows.GroupBy(row => row.SeriesId!.Value)
-            .Select(group => group.OrderByDescending(row => (row.ParentIndexNumber!.Value, row.IndexNumber!.Value)).First()).ToList();
-        var data = queries.DataOf(top.Select(row => row.Id).ToList());
+        var top = rows.GroupBy(row => row.SeriesId!.Value).SelectMany(group =>
+        {
+            var season = group.Max(row => row.ParentIndexNumber);
+            return group.Where(row => row.ParentIndexNumber == season);
+        }).ToList();
+        var data = queries.DataOf(top.Select(row => row.Id).ToList(), "IndexNumberEnd");
         var furthest = new Dictionary<Guid, (int Season, int Episode)>();
         foreach (var row in top)
         {
             var end = 0;
-            if (data.GetValueOrDefault(row.Id) is { } json && json.Contains("IndexNumberEnd", StringComparison.Ordinal))
+            if (data.GetValueOrDefault(row.Id) is { } json)
             {
                 try
                 {
@@ -293,7 +297,8 @@ public sealed class NewReleasesBuilder(ModDbContext database, LibraryAccess acce
                 }
             }
 
-            furthest[row.SeriesId!.Value] = (row.ParentIndexNumber!.Value, Math.Max(row.IndexNumber!.Value, end));
+            var position = (row.ParentIndexNumber!.Value, Math.Max(row.IndexNumber!.Value, end));
+            if (!furthest.TryGetValue(row.SeriesId!.Value, out var known) || position.CompareTo(known) > 0) furthest[row.SeriesId.Value] = position;
         }
 
         return furthest;

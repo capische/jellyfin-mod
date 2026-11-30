@@ -39,13 +39,17 @@ public sealed class LeanItemQueries(ILibraryManager library, IItemQueryHelpers? 
                 .GroupBy(row => row.SeriesId).Select(group => new { Series = group.Key, Last = group.Max(row => row.LastPlayedDate) }))
             .Where(row => row.Series is not null && row.Last is not null).ToDictionary(row => row.Series!.Value, row => row.Last!.Value);
 
-    /// <summary>The stored JSON of these items (fields Jellyfin keeps only there, such as an episode's last number).</summary>
-    public Dictionary<Guid, string?> DataOf(IReadOnlyCollection<Guid> ids)
+    /// <summary>
+    /// The stored JSON of those of these items whose JSON holds <paramref name="containing"/> (fields Jellyfin keeps only there, such
+    /// as an episode's last number): the database leaves the others out, so only the few that carry the field are read.
+    /// </summary>
+    public Dictionary<Guid, string?> DataOf(IReadOnlyCollection<Guid> ids, string containing)
     {
         if (ids.Count == 0) return [];
         using var context = jellyfin!.CreateDbContext();
         var wanted = ids.ToArray();
-        return context.BaseItems.AsNoTracking().Where(item => wanted.Contains(item.Id)).Select(item => new { item.Id, item.Data })
+        return context.BaseItems.AsNoTracking().Where(item => wanted.Contains(item.Id) && item.Data != null && item.Data.Contains(containing))
+            .Select(item => new { item.Id, item.Data })
             .ToDictionary(row => row.Id, row => row.Data);
     }
 }
