@@ -258,16 +258,19 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         {
             var entry = entries.FirstOrDefault(candidate => candidate.Id == episode.EntryId);
             // Listed: the item the user's queries list (a further version's main episode); Version: the item itself.
+            // The main episode is read from the item as Jellyfin has it now, never from a binding's stored owner: after an
+            // administrator splits a version group the former further version stands alone until reconciliation catches up, and
+            // it must be found among the series' episodes itself (review P2, 2026-11-29).
             var live = new List<(Guid Listed, Guid Version, Guid? Series)>();
-            if (episode.JellyfinItemId is { } selected && library.GetItemById(selected) is { } item)
+            void AddLive(Guid versionId, Guid? storedSeries)
             {
-                var main = MainVersionOf(selected) is { } owner && library.GetItemById(owner) is { } ownerItem ? ownerItem : item;
-                live.Add((main.Id, selected, (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
+                if (library.GetItemById(versionId) is not { } item) return;
+                var main = MainVersionOf(versionId) is { } owner && library.GetItemById(owner) is { } ownerItem ? ownerItem : item;
+                live.Add((main.Id, versionId, storedSeries ?? (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
             }
 
-            foreach (var binding in bindings[episode.Id])
-                if (library.GetItemById(binding.JellyfinItemId) is not null)
-                    live.Add((binding.OwnerItemId ?? binding.JellyfinItemId, binding.JellyfinItemId, binding.SeriesItemId));
+            if (episode.JellyfinItemId is { } selected) AddLive(selected, null);
+            foreach (var binding in bindings[episode.Id]) AddLive(binding.JellyfinItemId, binding.SeriesItemId);
             if (live.Count == 0 || live.Any(candidate =>
                     (candidate.Series is { } series && series != Guid.Empty ? series : entry?.JellyfinItemId) is { } seriesId &&
                     EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Listed) && CanSeeVersion(user, candidate.Version)))

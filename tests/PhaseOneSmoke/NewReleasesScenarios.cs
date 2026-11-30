@@ -511,6 +511,21 @@ internal static class NewReleasesScenarios
                 EntryId = restrictedEntry.Id, TmdbId = 920706, SeasonNumber = 1, EpisodeNumber = 6, Title = "Selected Alternate", AirDate = today.AddDays(10),
                 State = FileState.OnDisk, JellyfinItemId = sixthVersion.Id
             });
+            // Its seventh, still to air, was a further version of the pilot until an administrator split the group: Jellyfin cleared
+            // its main version and lists it as an episode of its own, while the binding still names the pilot as its owner until
+            // reconciliation runs. Its own tag decides, not the pilot's (review P2, 2026-11-29: a split version group).
+            var splitVersion = Native(restricted, 1, 7, false);
+            splitVersion.Tags = ["jfmod-nr-hidden"];
+            var ungroupedRow = new ModEpisode
+            {
+                EntryId = restrictedEntry.Id, TmdbId = 920707, SeasonNumber = 1, EpisodeNumber = 7, Title = "Ungrouped Hidden", AirDate = today.AddDays(11)
+            };
+            database.Episodes.Add(ungroupedRow);
+            database.EpisodeBindings.Add(new EpisodeBinding
+            {
+                EpisodeId = ungroupedRow.Id, JellyfinItemId = splitVersion.Id, OwnerItemId = pilotItem.Id, SeriesItemId = restricted.Id,
+                TargetLibraryId = libraryId
+            });
             var fullEntry = database.Entries.Local.Single(entry => entry.TmdbId == 9201);
             database.Episodes.Add(new ModEpisode
             {
@@ -665,7 +680,8 @@ internal static class NewReleasesScenarios
         Assert(open.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == restricted.Id) &&
             open.GetProperty("upcoming").EnumerateArray().Any(item => item.GetProperty("episodeNumber").GetInt32() == 3) &&
             open.ToString().Contains("Split Coming", StringComparison.Ordinal) && open.ToString().Contains("Bound Hidden", StringComparison.Ordinal) &&
-            open.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && open.ToString().Contains("Selected Alternate", StringComparison.Ordinal),
+            open.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && open.ToString().Contains("Selected Alternate", StringComparison.Ordinal) &&
+            open.ToString().Contains("Ungrouped Hidden", StringComparison.Ordinal),
             $"With nothing blocked, the restricted show's second episode is a card and its third is coming: {open}");
         await Read(tagged, "?limit=0&upcoming=true");
         Assert(notices.LastTiming.Contains("cache;desc=hit", StringComparison.Ordinal), $"The tagged user's answer is kept: {notices.LastTiming}");
@@ -676,8 +692,9 @@ internal static class NewReleasesScenarios
         Assert(hidden.GetProperty("total").GetInt32() == 0 && hidden.GetProperty("upcoming").GetArrayLength() == 0 &&
             !hidden.ToString().Contains("Episode 2", StringComparison.Ordinal) && !hidden.ToString().Contains("Episode 3", StringComparison.Ordinal) &&
             !hidden.ToString().Contains("Split Coming", StringComparison.Ordinal) && !hidden.ToString().Contains("Bound Hidden", StringComparison.Ordinal) &&
-            !hidden.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && !hidden.ToString().Contains("Selected Alternate", StringComparison.Ordinal),
-            $"A later episode, or one still to air already in the library (also as a further version of the allowed pilot, bound or selected), that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
+            !hidden.ToString().Contains("Alternate Hidden", StringComparison.Ordinal) && !hidden.ToString().Contains("Selected Alternate", StringComparison.Ordinal) &&
+            !hidden.ToString().Contains("Ungrouped Hidden", StringComparison.Ordinal),
+            $"A later episode, or one still to air already in the library (also as a further version of the allowed pilot, bound or selected, or one split from it whose binding still names the pilot), that the user may not see gives no card, no title and no date, though the pilot in the same library is allowed: {hidden}");
 
         // A notice during a build (review, 2026-11-28): the viewer plays the weekly show's newest episode after the build read the
         // plays and before it kept its answer. That answer is never kept: the next read holds the play.
