@@ -261,19 +261,32 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
             // The main episode is read from the item as Jellyfin has it now, never from a binding's stored owner: after an
             // administrator splits a version group the former further version stands alone until reconciliation catches up, and
             // it must be found among the series' episodes itself (review P2, 2026-11-29).
-            var live = new List<(Guid Listed, Guid Version, Guid? Series)>();
+            // The main version is read once and the same reading decides both checks, so a split in between cannot pass the
+            // former main's membership while skipping the version's own visibility (review P2, 2026-11-29).
+            var live = new List<(Guid Listed, bool Visible, Guid? Series)>();
             void AddLive(Guid versionId, Guid? storedSeries)
             {
                 if (library.GetItemById(versionId) is not { } item) return;
-                var main = MainVersionOf(versionId) is { } owner && library.GetItemById(owner) is { } ownerItem ? ownerItem : item;
-                live.Add((main.Id, versionId, storedSeries ?? (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
+                var owner = item is MediaBrowser.Controller.Entities.Video video ? JellyfinNativeTitleSource.PrimaryVersionId(video) : null;
+                var main = owner is { } ownerId && library.GetItemById(ownerId) is { } ownerItem ? ownerItem : item;
+                bool visible;
+                try
+                {
+                    visible = main.Id == item.Id || item.IsVisible(user);
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    visible = false;
+                }
+
+                live.Add((main.Id, visible, storedSeries ?? (main as MediaBrowser.Controller.Entities.TV.Episode)?.SeriesId));
             }
 
             if (episode.JellyfinItemId is { } selected) AddLive(selected, null);
             foreach (var binding in bindings[episode.Id]) AddLive(binding.JellyfinItemId, binding.SeriesItemId);
             if (live.Count == 0 || live.Any(candidate =>
                     (candidate.Series is { } series && series != Guid.Empty ? series : entry?.JellyfinItemId) is { } seriesId &&
-                    EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Listed) && CanSeeVersion(user, candidate.Version)))
+                    candidate.Visible && EpisodesOf(entry?.TargetLibraryId, seriesId).Contains(candidate.Listed)))
                 readable.Add(episode.Id);
         }
 
