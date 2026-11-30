@@ -284,6 +284,40 @@ internal static class PlaceholderItemsScenarios
             Assert(File.Exists(prefixed), "A file that starts with the marker but not with the marker line is kept");
             Assert(Directory.Exists(goneFolder) && Directory.Exists(keepFolder), "Their folders stay");
             Assert(keepComplete, "That run walks every location and folder");
+
+            // A folder a link leads to keeps its stubs on every name the walk reaches them by, not only below the link's target
+            // (Codex review 9, P2): a link in one library's location leads to another TV library's location, and a third library's
+            // location is a series folder in it through the second mount of the same folder, so the series' season is a title folder
+            // there with no link above it, under another path. Jellyfin may keep the episode stub's version group under the link's
+            // name; the stub stays on both walks, counted twice as not removed.
+            var linkedTv = Path.Combine(Environment.GetEnvironmentVariable("JFMOD_ALIAS_A")!, "linked-tv-" + tag);
+            var linkedSeries = Path.Combine(linkedTv, "tv", "Linked Show [tmdbid-784]");
+            var mountedSeries = Path.Combine(Environment.GetEnvironmentVariable("JFMOD_ALIAS_B")!, "linked-tv-" + tag, "tv", "Linked Show [tmdbid-784]");
+            var linkedEpisode = Path.Combine(linkedSeries, "Season 01", "Linked Show S01E01.disc");
+            var curatedLink = Path.Combine(linkedTv, "curated", "Linked TV");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(linkedEpisode)!);
+                Directory.CreateDirectory(Path.GetDirectoryName(curatedLink)!);
+                await File.WriteAllTextAsync(linkedEpisode, stubBody);
+                Directory.CreateSymbolicLink(curatedLink, Path.Combine(linkedTv, "tv"));
+                world.Native.VirtualFoldersHook = folders => folders.Concat(new[]
+                {
+                    Library("Linked TV", CollectionTypeOptions.tvshows, Path.Combine(linkedTv, "tv")),
+                    Library("Curated", CollectionTypeOptions.tvshows, Path.Combine(linkedTv, "curated")),
+                    Library("Series Root", CollectionTypeOptions.tvshows, mountedSeries)
+                }).ToList();
+                var everyName = host.Service<PlaceholderStubCleanup>().Run();
+                Assert(Directory.Exists(mountedSeries), "The second mount shows the series folder");
+                Assert(everyName == (0, 2, true) && File.Exists(linkedEpisode) && new FileInfo(curatedLink).LinkTarget is not null && marked.Where(stub => stub != goneStub).All(File.Exists),
+                    $"A stub below a folder a link leads to stays on every walk that reaches it, also where no link is above it [{everyName}]");
+            }
+            finally
+            {
+                world.Native.VirtualFoldersHook = null;
+                RemoveFixture(curatedLink);
+                RemoveFixture(linkedTv);
+            }
         }
         finally
         {

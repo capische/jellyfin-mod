@@ -36,8 +36,10 @@ namespace JellyfinMod.Services.Placeholders;
 /// version group recorded under the other mount's name is not found and its stub is removed (accepted: the production server
 /// holds no <c>.disc</c> file, and a library reaching one folder through two such mounts is not a setup in use). A folder link
 /// Jellyfin's scan follows names a folder in a way this walk does not: a stub whose folder, title folder or location a link in a
-/// library's location or title folder leads to stays, counted as not removed. Left: a link deeper than that, or to a folder above
-/// a library location.
+/// library's location or title folder leads to stays, counted as not removed; it is told by device and inode, so the stub stays
+/// on every walk that reaches its folder, also through another location or mount with no link above it. Left: a link deeper
+/// than that, or to a folder above a library location that no walk reaches that location from (a folder no library walks, or
+/// one more than two levels up).
 /// </para>
 /// Done once: nothing is removed unless every configured path of every library, of any type, is among the locations Jellyfin
 /// resolved (a library whose configured paths cannot be read counts as missing one) and every location and folder was walked (an
@@ -174,9 +176,16 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
             // that this walk does not take: the folders it leads to are noted, and their stubs kept.
             var names = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             var linked = new HashSet<string>(StringComparer.Ordinal);
-            complete &= Walk(roots.Select(root => (root.Location, root.Root)), (folder, shown, _) =>
+            var below = new List<(string Parent, string Child)>();
+            string? rootId = null, titleId = null;
+            complete &= Walk(roots.Select(root => (root.Location, root.Root)), (folder, shown, depth) =>
             {
-                if (folder.Identity is not { } id) return false;
+                var id = folder.Identity;
+                var parent = depth switch { 1 => rootId, 2 => titleId, _ => null };
+                if (depth == 0) rootId = id;
+                else if (depth == 1) titleId = id;
+                if (id is null) return false;
+                if (parent is not null) below.Add((parent, id));
                 if (!names.TryGetValue(id, out var list)) names[id] = list = [];
                 foreach (var spelling in new[] { shown, Path.GetFullPath(shown) })
                     if (!list.Contains(spelling, StringComparer.Ordinal)) list.Add(spelling);
@@ -192,13 +201,24 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
             }
 
             // A stub whose folder, title folder or location a folder link leads to stays: Jellyfin may keep its item, in a version
-            // group, under the link's name (the walk is depth first, so the location's and title's answers hold for what is below).
+            // group, under the link's name. That holds by device and inode, so on every walk that reaches the folder: every folder
+            // walked below a folder a link leads to is kept too, until no more are added (a season below a linked title may be
+            // another location's title folder, with seasons of its own). The walk is depth first, so the location's and title's
+            // answers hold for what is below.
+            var guarded = new HashSet<string>(linked, StringComparer.Ordinal);
+            for (var grew = true; grew;)
+            {
+                grew = false;
+                foreach (var (parent, child) in below)
+                    if (guarded.Contains(parent)) grew |= guarded.Add(child);
+            }
+
             int removed = 0, failed = 0;
             bool rootLinked = false, titleLinked = false;
             complete &= Walk(roots.Where(root => root.Clean).Select(root => (root.Location, root.Root)), (folder, shown, depth) =>
             {
                 var id = folder.Identity;
-                var here = id is not null && linked.Contains(id);
+                var here = id is not null && guarded.Contains(id);
                 if (depth == 0)
                 {
                     rootLinked = here;
