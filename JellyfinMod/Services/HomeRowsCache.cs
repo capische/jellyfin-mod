@@ -29,6 +29,12 @@ public enum HomeRow
 public sealed record HomeAnswer(object Result, string Timing);
 
 /// <summary>
+/// Every build of a row for this request was made old by an event during it (a library scan's stream of events, say): the request
+/// is answered 503, to be asked again, rather than with an answer the cache knows predates an event (review P2, 2026-11-29).
+/// </summary>
+public sealed class HomeRowBusyException() : Exception("Home's row changed during every build; ask again");
+
+/// <summary>
 /// Home's rows per user, kept in memory (the user, 2026-11-28: "cache per user ... .25 is only okay for cache miss"; "also cache
 /// Continue Watching and Start Watching the same way"). One answer per user and row, for the parameters it was last asked with (the
 /// client's settings are part of the key; other parameters replace it). Every event that can change an answer drops it at once,
@@ -63,13 +69,20 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
 
     /// <summary>
     /// The user's row for these parameters: from memory when it is current, else built now with <paramref name="build"/> (in its own
-    /// scope) and kept.
+    /// scope) and kept. Throws <see cref="HomeRowBusyException"/> when an event made every build old before it was kept.
     /// </summary>
-    public async Task<(HomeAnswer Answer, bool Hit)> GetAsync(User user, HomeRow row, string parameters,
+    public Task<(HomeAnswer Answer, bool Hit)> GetAsync(User user, HomeRow row, string parameters,
+        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
+    {
+        // Only a request renews the user's last ask: the background's own rebuilds never keep an inactive user active (review P3).
+        _asked[(user.Id, row)] = new Asked(time.GetUtcNow(), parameters, build);
+        return ReadOrBuildAsync(user, row, parameters, build, cancellationToken);
+    }
+
+    private async Task<(HomeAnswer Answer, bool Hit)> ReadOrBuildAsync(User user, HomeRow row, string parameters,
         Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
     {
         var key = (user.Id, row);
-        _asked[key] = new Asked(time.GetUtcNow(), parameters, build);
         // The user as this request read them, so an answer built for an older policy is never served (AccessOf).
         var access = AccessOf(user);
         if (Current(key, parameters, access) is { } hit) return (hit.Answer, true);
@@ -87,21 +100,20 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
 
             // Built by another request or the background while this one waited.
             if (Current(key, parameters, access) is { } built) return (built.Answer, true);
-            HomeAnswer? last = null;
-            // An event during the build makes it old before it is kept: build again (at most twice more, then answer uncached).
+            // An event during the build makes it old before it is kept: build again, at most twice more, then ask the client to.
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var stamp = Interlocked.Read(ref _counter);
                 using var scope = scopes.CreateScope();
-                last = await build(scope.ServiceProvider, user, cancellationToken).ConfigureAwait(false);
-                var slot = new Slot(last, parameters, NextMidnight(), stamp, access);
+                var answer = await build(scope.ServiceProvider, user, cancellationToken).ConfigureAwait(false);
+                var slot = new Slot(answer, parameters, NextMidnight(), stamp, access);
                 _slots[key] = slot;
                 // Kept first, then checked: an event that came meanwhile has already raised its mark, so a reader rejects the slot.
-                if (Valid(key, stamp)) return (last, false);
+                if (Valid(key, stamp)) return (answer, false);
                 _slots.TryRemove(new KeyValuePair<(Guid, HomeRow), Slot>(key, slot));
             }
 
-            return (last!, false);
+            throw new HomeRowBusyException();
         }
         finally
         {
@@ -115,7 +127,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
         var mark = Interlocked.Increment(ref _counter);
         foreach (var row in rows)
         {
-            _userDroppedAt[(userId, row)] = mark;
+            Raise(_userDroppedAt, (userId, row), mark);
             _slots.TryRemove((userId, row), out _);
         }
 
@@ -126,7 +138,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     public void DropRows(IReadOnlyCollection<HomeRow> rows)
     {
         var mark = Interlocked.Increment(ref _counter);
-        foreach (var row in rows) _rowDroppedAt[row] = mark;
+        foreach (var row in rows) Raise(_rowDroppedAt, row, mark);
         foreach (var key in _slots.Keys)
             if (rows.Contains(key.Row)) _slots.TryRemove(key, out _);
         ScheduleRebuild();
@@ -134,6 +146,13 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
 
     /// <summary>Drops every answer now.</summary>
     public void DropAll() => DropRows(AllRows);
+
+    /// <summary>
+    /// Raises a drop mark to <paramref name="mark"/>, never lowering it: two events can take their marks in one order and write them
+    /// in the other, and a lowered mark would pass a build made before the later event (review P2, 2026-11-29).
+    /// </summary>
+    private static void Raise<TKey>(ConcurrentDictionary<TKey, long> marks, TKey key, long mark) where TKey : notnull =>
+        marks.AddOrUpdate(key, mark, (_, known) => Math.Max(known, mark));
 
     private Slot? Current((Guid User, HomeRow Row) key, string parameters, string access) =>
         _slots.TryGetValue(key, out var slot) && time.GetUtcNow() < slot.ExpiresAt && Valid(key, slot.Stamp) &&
@@ -214,7 +233,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
                 if (Current(key, asked.Parameters, AccessOf(user)) is not null) continue;
                 try
                 {
-                    await GetAsync(user, key.Row, asked.Parameters, asked.Build, CancellationToken.None).ConfigureAwait(false);
+                    await ReadOrBuildAsync(user, key.Row, asked.Parameters, asked.Build, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {

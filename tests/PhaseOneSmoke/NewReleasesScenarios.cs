@@ -700,6 +700,37 @@ internal static class NewReleasesScenarios
         Assert(afterRace.GetProperty("items").EnumerateArray().Any(card => card.GetProperty("seriesId").Id() == renumbered.Id),
             $"A readable show in a box set keeps its card: {afterRace}");
 
+        // Events during every build (review P2, 2026-11-29: a library scan's stream of events, then a play): the request is not answered
+        // with the last build, which the cache knows an event made old, but with 503 and Retry-After; the next read is built again and
+        // holds the play. Each build reads the plays before its event, as a build overlapping the event would.
+        await Read(viewer, "");
+        var storm = 0;
+        void Storm()
+        {
+            if (++storm == 3) played[viewer.Id].Add(Find(renumbered, 2, 3));
+            notices.Played(viewer);
+            if (storm < 3) notices.DuringBuild = Storm;
+        }
+
+        notices.DuringBuild = Storm;
+        notices.Played(viewer);
+        using (var client = new HttpClient { BaseAddress = new Uri(address) })
+        {
+            client.DefaultRequestHeaders.Add("X-Smoke-User", viewer.Id.ToString());
+            using var busy = await client.GetAsync("/JellyfinMod/Home/NewReleases");
+            var busyBody = await busy.Content.ReadAsStringAsync();
+            Assert(storm == 3 && busy.StatusCode == HttpStatusCode.ServiceUnavailable && busy.Headers.RetryAfter?.Delta == TimeSpan.FromSeconds(1) &&
+                !busyBody.Contains(renumbered.Id.ToString(), StringComparison.OrdinalIgnoreCase),
+                $"With every build made old during it, the answer is 503 with Retry-After 1, not the last build: {(int)busy.StatusCode} {busyBody} (events {storm})");
+        }
+
+        var afterStorm = await Read(viewer, "");
+        Assert(notices.LastTiming.Contains("cache;desc=miss", StringComparison.Ordinal) &&
+            afterStorm.GetProperty("items").EnumerateArray().All(card => card.GetProperty("seriesId").Id() != renumbered.Id),
+            $"The read after it is built again and holds the play the last event brought: {afterStorm} ({notices.LastTiming})");
+        played[viewer.Id].Remove(Find(renumbered, 2, 3));
+        notices.Played(viewer);
+
         // A save in a transaction (reconciliation, an import, a metadata refresh) tells the cache at the save, while other readers
         // still see the old rows, and again at the commit: an answer built in between is not kept past the commit.
         await using (var database = new ModDbContext(dbPath))
@@ -759,7 +790,7 @@ internal static class NewReleasesScenarios
             $"An episode that has aired since the answer was kept is its show's card once its day comes: {later} ({notices.LastTiming})");
         notices.Time.Shift = TimeSpan.Zero;
 
-        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, the episode a card opens, missed seasons, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a play during a build, a progress that plays, a blocked tag with no notice (a further version's own tag included), a library gone with no notice, a show in a box set, a transaction's commit, an episode's air day)");
+        Console.WriteLine("PASS: New Releases endpoint (nr.t2) over authenticated HTTP: season and episode cards, the episode a card opens, missed seasons, order, limit, upcoming, plays, library and item access, and its per-user cache (hits, plays, a play during a build, events during every build, a progress that plays, a blocked tag with no notice (a further version's own tag included), a library gone with no notice, a show in a box set, a transaction's commit, an episode's air day)");
     }
 
     private static Guid Id(this JsonElement value) => Guid.Parse(value.GetString()!);

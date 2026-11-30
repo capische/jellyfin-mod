@@ -31,11 +31,12 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         if (limit < 0) return BadRequest();
-        var (answer, _) = await ReadAsync(user, HomeRow.NewReleases, upcoming ? "upcoming" : "", async (services, owner, token) =>
+        var read = await ReadAsync(user, HomeRow.NewReleases, upcoming ? "upcoming" : "", async (services, owner, token) =>
         {
             var build = await services.GetRequiredService<NewReleasesBuilder>().BuildAsync(owner, upcoming, token).ConfigureAwait(false);
             return new HomeAnswer(build.Result, build.Timing);
         }, cancellationToken).ConfigureAwait(false);
+        if (read is not { Answer: var answer }) return Busy();
         var result = (NewReleasesResult)answer.Result;
         return limit == 0 || result.Items.Count <= limit ? result : result with { Items = result.Items.Take(limit).ToList() };
     }
@@ -61,9 +62,10 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         }
 
         var parameters = string.Create(CultureInfo.InvariantCulture, $"{resume}|{nextUp}|{nextUpDateCutoff}|{rewatching}");
-        var (answer, _) = await ReadAsync(user, HomeRow.ContinueWatching, parameters, (services, owner, _) =>
+        var read = await ReadAsync(user, HomeRow.ContinueWatching, parameters, (services, owner, _) =>
             Task.FromResult(services.GetRequiredService<HomeRowsBuilder>().ContinueWatching(owner, resume, nextUp, cutoff, rewatching)),
             cancellationToken).ConfigureAwait(false);
+        if (read is not { Answer: var answer }) return Busy();
         return (QueryResult<BaseItemDto>)answer.Result;
     }
 
@@ -86,17 +88,34 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         }
 
         ids = ids.Distinct().Order().ToList();
-        var (answer, _) = await ReadAsync(user, HomeRow.StartWatching, string.Join(',', ids.Select(id => id.ToString("N"))), (services, owner, _) =>
+        var read = await ReadAsync(user, HomeRow.StartWatching, string.Join(',', ids.Select(id => id.ToString("N"))), (services, owner, _) =>
             Task.FromResult(services.GetRequiredService<HomeRowsBuilder>().StartWatching(owner, ids)), cancellationToken).ConfigureAwait(false);
+        if (read is not { Answer: var answer }) return Busy();
         return (QueryResult<BaseItemDto>)answer.Result;
     }
 
-    private async Task<(HomeAnswer Answer, bool Hit)> ReadAsync(Jellyfin.Database.Implementations.Entities.User user, HomeRow row,
+    private ObjectResult Busy()
+    {
+        Response.Headers.RetryAfter = "1";
+        return StatusCode(503, "Home's row changed while it was built; ask again");
+    }
+
+    /// <summary>The row, or null when every build was made old during it: the request then gets 503 with a Retry-After of 1 s.</summary>
+    private async Task<(HomeAnswer Answer, bool Hit)?> ReadAsync(Jellyfin.Database.Implementations.Entities.User user, HomeRow row,
         string parameters, Func<IServiceProvider, Jellyfin.Database.Implementations.Entities.User, CancellationToken, Task<HomeAnswer>> build,
         CancellationToken cancellationToken)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        var read = await cache.GetAsync(user, row, parameters, build, cancellationToken).ConfigureAwait(false);
+        (HomeAnswer Answer, bool Hit) read;
+        try
+        {
+            read = await cache.GetAsync(user, row, parameters, build, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HomeRowBusyException)
+        {
+            return null;
+        }
+
         Response.Headers["Server-Timing"] = read.Hit
             ? string.Create(CultureInfo.InvariantCulture, $"cache;desc=hit, total;dur={clock.ElapsedMilliseconds}")
             : "cache;desc=miss, " + read.Answer.Timing;
