@@ -4,6 +4,7 @@ using JellyfinMod.Services;
 using JellyfinMod.Services.Acquisition;
 using JellyfinMod.Services.Automation;
 using JellyfinMod.Services.Import;
+using JellyfinMod.Services.IntroDb;
 using JellyfinMod.Services.Placeholders;
 using JellyfinMod.Services.Ratings;
 using JellyfinMod.Services.Trakt;
@@ -11,6 +12,7 @@ using JellyfinMod.Services.Web;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Configuration;
+using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
@@ -150,5 +152,12 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.Configure<MvcOptions>(options => options.Filters.AddService<PlaceholderFilter>());
         // Ratings (Phase 9): manual refreshes run in the background, through the daily task's gate and budget.
         RatingsServices.AddHostedServices(services);
+        // TheIntroDB (IDB1): a media segment provider named like the stock plugin's, so it keeps its rows, and the arrival triggers.
+        services.AddSingleton<IntroDbStockPlugin>();
+        services.AddSingleton(provider => new IntroDbClient(provider.GetRequiredService<IHttpClientFactory>(), () => Plugin.Instance!.Configuration,
+            provider.GetRequiredService<ILogger<IntroDbClient>>(), provider.GetRequiredService<TimeProvider>()));
+        services.AddSingleton<IntroDbSegmentProvider>();
+        services.AddSingleton<IMediaSegmentProvider>(provider => provider.GetRequiredService<IntroDbSegmentProvider>());
+        services.AddSingleton<IHostedService, IntroDbTriggers>();
     }
 }

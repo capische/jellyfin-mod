@@ -273,6 +273,16 @@ Migration `20261106131408_RatingLinks` adds the nullable column and restores TMD
 custom lists stay as saved. As before, an administrator who deliberately saved exactly the old default is indistinguishable
 from an unchanged default. Personal display preferences are owned by the web and are untouched.
 
+Skip times from TheIntroDB (IDB1): JellyfinMod's own media segment provider, named "TheIntroDB" like the stock plugin's, so
+Jellyfin's rows of that name (Intro, Recap, Outro, Preview) stay and keep playing. It asks `GET /v4/media` during Jellyfin's
+own Media Segment Scan and when a movie or episode arrives, never on playback; what TheIntroDB answered is kept per item in
+SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
+item's rows; every other non-answer keeps them. While the stock TheIntroDB plugin is loaded, JellyfinMod stands aside.
+Settings › TheIntroDB (`/JellyfinMod/Settings/IntroDb`, `/JellyfinMod/IntroDb/*`) holds the switch, the segment kinds, the
+optional write-only key and the refresh days. The suite is `tests/IntroDbIntegration`: unlike the others it drives a real
+Jellyfin 12.4 in a local environment (`INTRODB_ENV=<name>`, under your lease, with no TheIntroDB plugin installed) and runs
+TheIntroDB as a Kestrel stand-in on the Mac; `dotnet run -- serve <port>` runs that stand-in alone.
+
 ## Database and local validation
 
 Startup applies pending EF migrations at `Plugin.Instance.DataPath/jellyfinmod.db`. A database

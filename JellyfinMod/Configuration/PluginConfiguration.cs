@@ -109,6 +109,46 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public bool PlaceholderStubsRemoved { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether JellyfinMod finds skip times on TheIntroDB (IDB1). On by default (plan Q4).
+    /// Off stops every lookup and keeps the times already found.
+    /// </summary>
+    public bool IntroDbEnabled { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether TheIntroDB's intro times become Intro segments.</summary>
+    public bool IntroDbIntro { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether TheIntroDB's recap times become Recap segments.</summary>
+    public bool IntroDbRecap { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether TheIntroDB's credits times become Outro segments.</summary>
+    public bool IntroDbCredits { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether TheIntroDB's preview times become Preview segments.</summary>
+    public bool IntroDbPreview { get; set; } = true;
+
+    /// <summary>Gets or sets after how many days a title with skip times is asked again (spread ±25 %).</summary>
+    public int IntroDbRefreshDays { get; set; } = 30;
+
+    /// <summary>Gets or sets the secret-store reference for the optional TheIntroDB API key (write-only).</summary>
+    public string? IntroDbApiKeyRef { get; set; }
+
+    /// <summary>Gets or sets the TheIntroDB settings' revision; a save against an older one is refused.</summary>
+    public int IntroDbRevision { get; set; } = 1;
+
+    /// <summary>
+    /// Gets or sets the address TheIntroDB is reached at instead of <c>https://api.theintrodb.org/v4</c>.
+    /// </summary>
+    /// <remarks>Not shown anywhere; set it in the XML of an isolated test instance only, to point at a boundary server.</remarks>
+    public string IntroDbBaseUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Gets or sets a test-only refresh in seconds: when above zero it replaces the days a title with skip times waits before
+    /// it is asked again, without the spread.
+    /// </summary>
+    /// <remarks>Not shown anywhere; set it in the XML of an isolated test instance only.</remarks>
+    public int IntroDbTestRefreshSeconds { get; set; }
+
     /// <summary>Gets or sets the secret-store reference for the TMDB Read Access Token (user decision 3).</summary>
     public string? TmdbReadAccessTokenRef { get; set; }
 

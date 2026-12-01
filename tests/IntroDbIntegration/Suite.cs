@@ -1,0 +1,521 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+/// <summary>
+/// IntroDbIntegration (IDB1): JellyfinMod's TheIntroDB provider inside a real Jellyfin 12.4 — a local environment from
+/// <c>envs/</c>, named by <c>INTRODB_ENV</c> and leased by the caller — with its real plugin loading, media segment manager,
+/// Media Segment Scan task, <c>/MediaSegments</c> endpoint, authentication and both SQLite databases. TheIntroDB is a real
+/// Kestrel server on this Mac (<see cref="FakeIntroDb"/>), reached from the container through <c>host.docker.internal</c> and the
+/// hidden <c>IntroDbBaseUrl</c>. The stock plugin is a throwaway stand-in with its id and provider name. The environment is left
+/// as it was found: settings restored, no TheIntroDB rows or records, the stand-in removed.
+/// </summary>
+internal static class Suite
+{
+    private const string ModPluginId = "6f1a2b3c4d5e4f609a718b2c3d4e5f60";
+    private const string StockPluginId = "c9e41b955e4f45e29db6b83df21ae5e7";
+    private static readonly string[] ForbiddenPorts = ["18096", "28096", "48096"];
+
+    public static async Task<int> RunAsync()
+    {
+        var watch = Stopwatch.StartNew();
+        if (Environment.GetEnvironmentVariable("INTRODB_ENV") is not { Length: > 0 } name)
+        {
+            // run-suite.sh all runs every suite in a container with no environment: say so plainly rather than fail there.
+            Console.WriteLine("NOT RUN: IntroDbIntegration needs INTRODB_ENV=<local environment>, leased to you, with Docker on this Mac");
+            return 0;
+        }
+
+        var workspace = FindWorkspace();
+        var port = File.ReadLines(Path.Combine(workspace, "envs", "pool.list")).Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .FirstOrDefault(parts => parts.Length == 2 && !parts[0].StartsWith('#') && parts[0] == name)?[1]
+            ?? throw new InvalidOperationException($"{name} is not a local environment in envs/pool.list");
+        if (ForbiddenPorts.Contains(port)) throw new InvalidOperationException("Refusing a Pi instance port");
+        var plugins = Path.Combine(workspace, "envs", "pool", name, "config", "plugins");
+        var standInFolder = Path.Combine(plugins, "TheIntroDB_99.0.0.0");
+        await using var fake = await FakeIntroDb.StartAsync();
+        using var jellyfin = new Jellyfin(new Uri($"http://127.0.0.1:{port}/"), $"jellyfinmod-{name}");
+        await jellyfin.SignInAsync();
+        JsonObject? original = null;
+        try
+        {
+            Assert(Directory.Exists(plugins) && !Directory.Exists(standInFolder), $"{name}'s plugin folder is on this Mac and holds no stand-in");
+            var listed = await jellyfin.GetAsync("Plugins");
+            Assert(listed!.AsArray().Any(plugin => Id(plugin!["Id"]) == ModPluginId && (string?)plugin["Status"] == "Active") &&
+                listed.AsArray().All(plugin => Id(plugin!["Id"]) != StockPluginId),
+                "JellyfinMod is active and no TheIntroDB plugin is installed (the suite brings its own stand-in)");
+            var items = await Items.FindAsync(jellyfin);
+            original = (await jellyfin.GetAsync($"Plugins/{ModPluginId}/Configuration"))!.AsObject();
+            await jellyfin.ConfigureAsync(ModPluginId, config =>
+            {
+                config["IntroDbBaseUrl"] = $"http://host.docker.internal:{fake.Port}/v4";
+                config["IntroDbTestRefreshSeconds"] = 1;
+                config["IntroDbEnabled"] = true;
+                foreach (var kind in new[] { "IntroDbIntro", "IntroDbRecap", "IntroDbCredits", "IntroDbPreview" }) config[kind] = true;
+            });
+            Assert((bool?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["providerOverride"] == true,
+                "The hidden IntroDbBaseUrl points JellyfinMod at the stand-in and the settings say so");
+            await CleanSlateAsync(jellyfin, fake, items);
+
+            // A. Found: Jellyfin serves TheIntroDB's times; the episode's own TVDB id, numbers and runtime go with the lookup.
+            fake.Answers[Scripts.Episode1] = Times(10000, 40000, 1400000);
+            fake.Answers[Scripts.Movie] = FakeAnswer.ServerError;
+            await SetRefreshSecondsAsync(jellyfin, 0);
+            var calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1 && calls.Count(call => call.Target == Scripts.Episode2) == 1 &&
+                calls.Count(call => call.Target == Scripts.Movie) == 1 && calls.Count == 3, "The first scan asks once for each of the three titles", Targets(calls));
+            var episodeCall = calls.Single(call => call.Target == Scripts.Episode1);
+            Assert(episodeCall.Query.GetValueOrDefault("tvdb_episode_id") == "55187" && !episodeCall.Query.ContainsKey("mapping") &&
+                !episodeCall.Query.ContainsKey("tmdb_id") && episodeCall.Query.GetValueOrDefault("duration_ms") == (items.Episode1Runtime / 10000).ToString() &&
+                episodeCall.UserAgent.StartsWith("JellyfinMod/", StringComparison.Ordinal) && episodeCall.KeyPrint is null,
+                "An episode is addressed by the series' TVDB id, its numbers, its own TVDB id and its runtime, as JellyfinMod, without a key", episodeCall);
+            var movieCall = calls.Single(call => call.Target == Scripts.Movie);
+            Assert(!movieCall.Query.ContainsKey("season") && movieCall.Query.ContainsKey("duration_ms"), "A movie without a TVDB id is addressed by its TMDB id", movieCall);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 10000-40000, Outro 1400000-{items.Episode1Runtime / 10000}",
+                "/MediaSegments serves the intro and the credits (to the runtime, for a null end) as Intro and Outro");
+            await ExpectSegmentsAsync(jellyfin, items.Episode2, "", "No submissions: no segments");
+            await ExpectSegmentsAsync(jellyfin, items.Movie, "", "An error: no segments");
+            var status = await jellyfin.GetAsync("JellyfinMod/IntroDb/Status");
+            Assert((int?)status!["withTimes"] == 1 && (int?)status["withoutTimes"] == 1 && (int?)status["eligible"] >= 3 && (string?)status["stock"] == "none" &&
+                (int?)status["requestsToday"] >= 3 && status["lastScan"] is not null, "The status counts one title with times and one without", status);
+
+            // B. Remembered: found and not-found titles are not asked again; the title that met an error is.
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 1 && calls[0].Target == Scripts.Movie, "A second scan asks only for the title whose lookup failed", Targets(calls));
+
+            // C. Across a restart nothing is forgotten (plan §1.1).
+            await jellyfin.RestartAsync(name);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 1 && calls[0].Target == Scripts.Movie, "After a restart, found and not-found titles are still not asked", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 10000-40000, Outro 1400000-{items.Episode1Runtime / 10000}", "The times survive the restart");
+
+            // D. Every non-answer keeps the rows: a 500, a timeout, the episode-list fallback, a bare 404 without TheIntroDB's code.
+            await SetRefreshSecondsAsync(jellyfin, 1);
+            // A change of kinds makes every found title due now (G proves it on its own); the short refresh keeps it due.
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = false });
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+            foreach (var (answer, what) in new[]
+            {
+                (FakeAnswer.ServerError, "a 500"),
+                (Times(10000, 40000, 1400000) with { DelayMs = 12000 }, "no answer within the timeout"),
+                (FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","episodes":[{"season":1,"episode":1}]}"""), "the episode-list fallback"),
+                (new FakeAnswer(404, """{"error":"not here"}"""), "a 404 without TheIntroDB's code"),
+                (new FakeAnswer(400, """{"error":"Season 1 Episode 1 does not exist on TVDB for this show (order: default)"}"""), "a refused number")
+            })
+            {
+                fake.Answers[Scripts.Episode1] = answer;
+                await Task.Delay(1500);
+                calls = await ScanAsync(jellyfin, fake);
+                Assert(calls.Any(call => call.Target == Scripts.Episode1), $"The due episode is asked again ({what})", Targets(calls));
+                await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 10000-40000, Outro 1400000-{items.Episode1Runtime / 10000}", $"{what} keeps the rows");
+            }
+
+            // A refused number is remembered until the plugin version changes; the next answer comes once it is forgotten.
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "A refused episode is not asked again by this plugin version", Targets(calls));
+
+            // E. Look Again Now forgets the refusal too. The episode still has rows and no record now, which is what a takeover
+            // looks like: it is remembered as found without a request; once due (the short test refresh), changed times replace
+            // the old ones.
+            fake.Answers[Scripts.Episode1] = Times(11000, 41000, 1400000);
+            var again = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
+            Assert((int?)again!["forgotten"] == 2, "Look Again Now forgets the refused episode and the not-found one", again);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "An episode with rows and no record is remembered as found, not asked", Targets(calls));
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}",
+                "A refresh with changed times replaces the rows");
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "With the short test refresh, a found episode is asked again once due", Targets(calls));
+
+            // F. TheIntroDB's daily limit parks every lookup until its reset; the rows stay.
+            fake.Override = new FakeAnswer(429, """{"error":"Usage limit exceeded","code":"usage_limit_exceeded","retry_after":"20 seconds"}""",
+                new Dictionary<string, string> { ["X-UsageLimit-Limit"] = "5000", ["X-UsageLimit-Remaining"] = "0", ["X-UsageLimit-Reset"] = "20" });
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 1, "The first lookup meets the daily limit and nothing else is asked in that scan", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "A usage-limit 429 keeps the rows");
+            status = await jellyfin.GetAsync("JellyfinMod/IntroDb/Status");
+            Assert((string?)status!["parkReason"] == "usage_limit" && status["parkedUntil"] is not null && (int?)status["requestsToday"] == 5000 &&
+                (int?)status["dailyLimit"] == 5000, "The status says lookups are paused, and today's count is TheIntroDB's own", status);
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "While parked, a scan asks nothing", Targets(calls));
+            fake.Override = null;
+            await WaitUntilAsync(async () => (await jellyfin.GetAsync("JellyfinMod/IntroDb/Status"))!["parkedUntil"] is null, TimeSpan.FromSeconds(60),
+                "the usage-limit pause to end");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Any(call => call.Target == Scripts.Episode1), "After the reset, lookups resume", Targets(calls));
+
+            // G. A change of segment kinds rewrites the found titles at the next scan, even when they are not otherwise due.
+            await SetRefreshSecondsAsync(jellyfin, 0);
+            await Task.Delay(1500);
+            await ScanAsync(jellyfin, fake);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "With the normal refresh, a found episode is not asked", Targets(calls));
+            await PatchAsync(jellyfin, new JsonObject { ["credits"] = false });
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "Turning Credits off makes the found episode due", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 11000-41000", "Without Credits, the Outro row goes");
+            await PatchAsync(jellyfin, new JsonObject { ["credits"] = true });
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With Credits on again, it comes back");
+
+            // I. The switch off: nothing is asked and the rows stay.
+            await SetRefreshSecondsAsync(jellyfin, 1);
+            await PatchAsync(jellyfin, new JsonObject { ["enabled"] = false });
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "With the switch off, a scan asks nothing", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With the switch off, the rows stay");
+            await PatchAsync(jellyfin, new JsonObject { ["enabled"] = true });
+
+            // J. Look Again Now forgets the not-found answers; a missing recap start is the beginning.
+            fake.Answers[Scripts.Episode2] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":2,"recap":[{"start_ms":null,"end_ms":30000}]}""");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode2), "A not-found episode waits for its 14 days", Targets(calls));
+            var forgotten = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
+            Assert((int?)forgotten!["forgotten"] == 1, "Look Again Now forgets the one not-found answer", forgotten);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode2) == 1, "The next scan asks for it again", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode2, "Recap 0-30000", "A recap without a start runs from the beginning");
+
+            // K. The optional key: write-only, tested, sent as a Bearer token; a refused key says so.
+            const string Key = "introdb-fixture-key-0123456789";
+            fake.AcceptedKey = Key;
+            var saved = await PatchAsync(jellyfin, new JsonObject { ["apiKey"] = new JsonObject { ["action"] = "replace", ["value"] = Key } });
+            Assert((bool?)saved["apiKeyConfigured"] == true && !saved.ToJsonString().Contains(Key, StringComparison.Ordinal), "The key is saved and never sent back");
+            var test = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/Settings/IntroDb/Test", new JsonObject());
+            Assert((bool?)test!["ok"] == true, "Test takes the saved key", test);
+            test = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/Settings/IntroDb/Test", new JsonObject { ["apiKey"] = "introdb-wrong-key" });
+            Assert((bool?)test!["ok"] == false && (string?)test["code"] == "unauthorized", "Test reports a refused typed key", test);
+            await Task.Delay(1500);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count > 0 && calls.All(call => call.KeyPrint == FakeIntroDb.Print(Key)), "Lookups carry the saved key", Targets(calls));
+            await PatchAsync(jellyfin, new JsonObject { ["apiKey"] = new JsonObject { ["action"] = "clear" } });
+            fake.AcceptedKey = null;
+
+            // H. The series' display order goes as mapping; an order TheIntroDB does not know skips the series' episodes.
+            var series = await jellyfin.GetItemAsync(items.Series);
+            var order = (string?)series["DisplayOrder"] ?? string.Empty;
+            try
+            {
+                // A new display order makes Jellyfin refresh the series, and JellyfinMod's metadata trigger may ask before the scan
+                // does: every lookup since the change counts.
+                var mark = fake.Calls.Count;
+                await jellyfin.UpdateItemAsync(items.Series, item => item["DisplayOrder"] = "dvd");
+                await Task.Delay(1500);
+                await ScanAsync(jellyfin, fake);
+                calls = fake.Calls.Skip(mark).ToList();
+                // E02 is the due one here (asked again in J with the short refresh); E01 waits for its 30 days since G.
+                Assert(calls.Any(call => call.Target == Scripts.Episode2 && call.Query.GetValueOrDefault("mapping") == "dvd" &&
+                    call.Query.GetValueOrDefault("tvdb_episode_id") == "55188"), "A DVD-ordered series sends mapping=dvd with the episode's TVDB id",
+                    calls.Select(call => call.Target + " " + call.Query.GetValueOrDefault("mapping")));
+                await jellyfin.UpdateItemAsync(items.Series, item => item["DisplayOrder"] = "digital");
+                await Task.Delay(1500);
+                mark = fake.Calls.Count;
+                await Task.Delay(1500);
+                await ScanAsync(jellyfin, fake);
+                calls = fake.Calls.Skip(mark).ToList();
+                Assert(calls.All(call => !call.Target.StartsWith(Scripts.PeepShow, StringComparison.Ordinal)), "An order TheIntroDB does not know asks nothing for the series", Targets(calls));
+                await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "and keeps its rows");
+            }
+            finally
+            {
+                await jellyfin.UpdateItemAsync(items.Series, item => item["DisplayOrder"] = order);
+            }
+
+            // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.
+            await CleanSlateAsync(jellyfin, fake, items);
+            await SetRefreshSecondsAsync(jellyfin, 0);
+            InstallStandIn(workspace, standInFolder);
+            await jellyfin.RestartAsync(name);
+            Assert((string?)(await jellyfin.GetAsync("JellyfinMod/IntroDb/Status"))!["stock"] == "active", "With the stand-in loaded, the stock plugin reads active");
+            fake.Override = Times(10000, 40000, 1400000);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "While the stock plugin is loaded, JellyfinMod asks nothing", Targets(calls));
+            foreach (var item in new[] { items.Episode1, items.Episode2, items.Movie })
+                await ExpectSegmentsAsync(jellyfin, item, "Intro 2000-7000", "The stock plugin's rows are written and JellyfinMod leaves them");
+            status = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/StockPlugin");
+            Assert((string?)status!["stock"] == "turned_off", "Turn Off disables it; it still runs until Jellyfin restarts", status);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "Turned off but still loaded: JellyfinMod still waits", Targets(calls));
+            await jellyfin.RestartAsync(name);
+            status = await jellyfin.GetAsync("JellyfinMod/IntroDb/Status");
+            Assert((string?)status!["stock"] == "none", "After the restart, the stock plugin is gone from the running server", status);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "The takeover scan asks nothing: every title with rows is remembered as found", Targets(calls));
+            foreach (var item in new[] { items.Episode1, items.Episode2, items.Movie })
+                await ExpectSegmentsAsync(jellyfin, item, "Intro 2000-7000", "JellyfinMod serves the same rows");
+            status = await jellyfin.GetAsync("JellyfinMod/IntroDb/Status");
+            Assert((int?)status!["withTimes"] == 3, "The status counts the taken-over titles", status);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "and the next scan asks nothing either", Targets(calls));
+
+            Console.WriteLine($"PASS: IntroDbIntegration — found, remembered across a restart, kept on every non-answer, refresh, daily limit, segment kinds, switch, Look Again Now, key, display order, stock plugin stand-aside and takeover ({watch.Elapsed.TotalSeconds:F0}s)");
+            return 0;
+        }
+        finally
+        {
+            // Leave the environment as it was found: no TheIntroDB rows or records, the settings and the plugin list as before.
+            try
+            {
+                fake.Override = null;
+                fake.AcceptedKey = null;
+                var items = await Items.FindAsync(jellyfin);
+                await CleanSlateAsync(jellyfin, fake, items);
+                if (original is not null)
+                {
+                    original["IntroDbRevision"] = (int?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["revision"] + 1;
+                    await jellyfin.SendAsync(HttpMethod.Post, $"Plugins/{ModPluginId}/Configuration", original);
+                }
+
+                if (Directory.Exists(standInFolder))
+                {
+                    Directory.Delete(standInFolder, true);
+                    await jellyfin.RestartAsync(name);
+                }
+
+                Console.WriteLine("cleanup - settings restored, no TheIntroDB rows or records, no stand-in");
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine("cleanup FAILED: " + error.Message);
+            }
+        }
+    }
+
+    private static FakeAnswer Times(long introStart, long introEnd, long creditsStart) => FakeAnswer.Times(
+        $$"""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":{{introStart}},"end_ms":{{introEnd}}}],"credits":[{"start_ms":{{creditsStart}},"end_ms":null}]}""");
+
+    /// <summary>
+    /// No TheIntroDB rows and no records for the three titles, through the product's own paths: a change of kinds makes every
+    /// found title due, TheIntroDB says it has nothing, the scan removes the rows, and Look Again Now forgets the answers.
+    /// </summary>
+    private static async Task CleanSlateAsync(Jellyfin jellyfin, FakeIntroDb fake, Items items)
+    {
+        fake.Override = FakeAnswer.NoSubmissions;
+        await SetRefreshSecondsAsync(jellyfin, 1);
+        await PatchAsync(jellyfin, new JsonObject { ["enabled"] = true, ["preview"] = false });
+        await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+        await Task.Delay(1500);
+        await ScanAsync(jellyfin, fake);
+        await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
+        fake.Override = null;
+        foreach (var item in new[] { items.Episode1, items.Episode2, items.Movie }) await ExpectSegmentsAsync(jellyfin, item, "", "Clean slate: no TheIntroDB rows");
+    }
+
+    private static Task SetRefreshSecondsAsync(Jellyfin jellyfin, int seconds) =>
+        jellyfin.ConfigureAsync(ModPluginId, config => config["IntroDbTestRefreshSeconds"] = seconds);
+
+    /// <summary>Saves a change against the current revision, as the settings page does.</summary>
+    private static async Task<JsonObject> PatchAsync(Jellyfin jellyfin, JsonObject change)
+    {
+        change["revision"] = (int?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["revision"];
+        return (await jellyfin.SendAsync(HttpMethod.Patch, "JellyfinMod/Settings/IntroDb", change))!.AsObject();
+    }
+
+    /// <summary>Runs Jellyfin's own Media Segment Scan to the end and returns the lookups TheIntroDB saw meanwhile.</summary>
+    private static async Task<List<FakeCall>> ScanAsync(Jellyfin jellyfin, FakeIntroDb fake)
+    {
+        var before = fake.Calls.Count;
+        await jellyfin.RunTaskAsync("TaskExtractMediaSegments");
+        return fake.Calls.Skip(before).ToList();
+    }
+
+    private static async Task ExpectSegmentsAsync(Jellyfin jellyfin, string itemId, string expected, string message)
+    {
+        var segments = (await jellyfin.GetAsync($"MediaSegments/{itemId}"))!["Items"]!.AsArray()
+            .Select(segment => $"{(string?)segment!["Type"]} {(long)segment["StartTicks"]! / 10000}-{(long)segment["EndTicks"]! / 10000}").Order().ToArray();
+        Assert(string.Join(", ", segments) == expected, message, segments);
+    }
+
+    private static string[] Targets(List<FakeCall> calls) => calls.Select(call => call.Target).ToArray();
+
+    private static string Id(JsonNode? node) => ((string?)node ?? string.Empty).Replace("-", string.Empty, StringComparison.Ordinal).ToLowerInvariant();
+
+    private static void InstallStandIn(string workspace, string folder)
+    {
+        var project = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "StandIn", "TheIntroDbStandIn.csproj");
+        project = Path.GetFullPath(project);
+        var output = Path.Combine(Path.GetTempPath(), "jfmod-introdb-standin-" + Guid.NewGuid().ToString("N"));
+        var dotnet = Environment.GetEnvironmentVariable("DOTNET") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", "dotnet");
+        using (var build = Process.Start(new ProcessStartInfo(dotnet, ["build", project, "-c", "Release", "-o", output, "--nologo", "-v", "q"])
+            { RedirectStandardOutput = true, RedirectStandardError = true })!)
+        {
+            build.StandardOutput.ReadToEnd();
+            build.WaitForExit();
+            Assert(build.ExitCode == 0, "The stock-plugin stand-in builds");
+        }
+
+        Directory.CreateDirectory(folder);
+        File.Copy(Path.Combine(output, "TheIntroDbStandIn.dll"), Path.Combine(folder, "TheIntroDbStandIn.dll"));
+        File.WriteAllText(Path.Combine(folder, "meta.json"), """
+            {"category":"General","changelog":"","description":"IntroDbIntegration stand-in","guid":"c9e41b95-63e4-45e2-9db6-b83df21ae5e7",
+             "name":"TheIntroDB","overview":"IntroDbIntegration stand-in","owner":"JellyfinMod tests","targetAbi":"12.0.0.0",
+             "timestamp":"2026-12-01T00:00:00.0000000Z","version":"99.0.0.0","status":"Active","autoUpdate":false,"assemblies":[]}
+            """);
+        Directory.Delete(output, true);
+        _ = workspace;
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan limit, string what)
+    {
+        var until = DateTime.UtcNow + limit;
+        while (!await condition())
+        {
+            if (DateTime.UtcNow > until) throw new Exception($"FAIL: timed out waiting for {what}");
+            await Task.Delay(1000);
+        }
+    }
+
+    private static string FindWorkspace()
+    {
+        for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent)
+            if (File.Exists(Path.Combine(folder.FullName, "envs", "pool.list"))) return folder.FullName;
+        throw new InvalidOperationException("The workspace (with envs/pool.list) was not found above the suite");
+    }
+
+    public static void Assert(bool condition, string message, object? detail = null)
+    {
+        if (!condition && detail is not null) throw new Exception("FAIL: " + message + " :: " + JsonSerializer.Serialize(detail));
+        if (!condition) throw new Exception("FAIL: " + message);
+        Console.WriteLine("ok - " + message);
+    }
+}
+
+/// <summary>The three titles of the local media set the suite works with.</summary>
+internal sealed record Items(string Series, string Episode1, string Episode2, string Movie, long Episode1Runtime)
+{
+    public static async Task<Items> FindAsync(Jellyfin jellyfin)
+    {
+        var list = (await jellyfin.GetAsync($"Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds&userId={jellyfin.UserId}"))!["Items"]!.AsArray();
+        JsonNode Find(Func<JsonNode, bool> match, string what) => list.FirstOrDefault(item => match(item!)) ?? throw new Exception($"FAIL: {what} is not in the library");
+        var e1 = Find(item => (string?)item["SeriesName"] == "Peep Show" && (int?)item["ParentIndexNumber"] == 1 && (int?)item["IndexNumber"] == 1 && (string?)item["LocationType"] == "FileSystem", "Peep Show S01E01");
+        var e2 = Find(item => (string?)item["SeriesName"] == "Peep Show" && (int?)item["ParentIndexNumber"] == 1 && (int?)item["IndexNumber"] == 2 && (string?)item["LocationType"] == "FileSystem", "Peep Show S01E02");
+        var movie = Find(item => (string?)item["ProviderIds"]?["Tmdb"] == "1266701", "Hack Your Health (TMDB 1266701)");
+        return new Items((string)e1["SeriesId"]!, (string)e1["Id"]!, (string)e2["Id"]!, (string)movie["Id"]!, (long)e1["RunTimeTicks"]!);
+    }
+}
+
+/// <summary>Jellyfin's HTTP API, signed in as <c>oleksii</c> with the empty password. The token is never printed.</summary>
+internal sealed class Jellyfin(Uri address, string serverName) : IDisposable
+{
+    private readonly HttpClient _http = new() { BaseAddress = address, Timeout = TimeSpan.FromSeconds(120) };
+    private readonly Dictionary<string, string> _tasks = [];
+    private string _token = string.Empty;
+
+    public string UserId { get; private set; } = string.Empty;
+
+    public async Task SignInAsync()
+    {
+        var info = JsonNode.Parse(await _http.GetStringAsync("System/Info/Public"));
+        Suite.Assert((string?)info!["ServerName"] == serverName, $"The server answering is {serverName}");
+        using var request = new HttpRequestMessage(HttpMethod.Post, "Users/AuthenticateByName")
+        {
+            Content = new StringContent("""{"Username":"oleksii","Pw":""}""", Encoding.UTF8, "application/json")
+        };
+        request.Headers.TryAddWithoutValidation("Authorization", Header(null));
+        using var response = await _http.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        _token = (string)body["AccessToken"]!;
+        UserId = (string)body["User"]!["Id"]!;
+    }
+
+    private static string Header(string? token) =>
+        $"MediaBrowser Client=\"IntroDbIntegration\", Device=\"suite\", DeviceId=\"jfmod-introdb-suite\", Version=\"1.0\"{(token is null ? "" : $", Token=\"{token}\"")}";
+
+    public Task<JsonNode?> GetAsync(string path) => SendAsync(HttpMethod.Get, path);
+
+    public async Task<JsonNode?> SendAsync(HttpMethod method, string path, JsonNode? body = null)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        request.Headers.TryAddWithoutValidation("Authorization", Header(_token));
+        if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        using var response = await _http.SendAsync(request);
+        var text = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode) throw new Exception($"FAIL: {method} {path.Split('?')[0]} answered {(int)response.StatusCode}: {text}");
+        return text.Length == 0 ? null : JsonNode.Parse(text);
+    }
+
+    public async Task ConfigureAsync(string pluginId, Action<JsonObject> change)
+    {
+        var config = (await GetAsync($"Plugins/{pluginId}/Configuration"))!.AsObject();
+        change(config);
+        await SendAsync(HttpMethod.Post, $"Plugins/{pluginId}/Configuration", config);
+    }
+
+    public async Task<JsonObject> GetItemAsync(string id) => (await GetAsync($"Items/{id}?userId={UserId}"))!.AsObject();
+
+    /// <summary>Changes an item as the metadata editor does: its full DTO back to <c>POST /Items/{id}</c>.</summary>
+    public async Task UpdateItemAsync(string id, Action<JsonObject> change)
+    {
+        var item = await GetItemAsync(id);
+        change(item);
+        await SendAsync(HttpMethod.Post, $"Items/{id}", item);
+    }
+
+    public async Task RunTaskAsync(string key)
+    {
+        if (!_tasks.TryGetValue(key, out var id))
+        {
+            id = (string)(await GetAsync("ScheduledTasks"))!.AsArray().First(task => (string?)task!["Key"] == key)!["Id"]!;
+            _tasks[key] = id;
+        }
+
+        var before = (string?)(await GetAsync($"ScheduledTasks/{id}"))!["LastExecutionResult"]?["EndTimeUtc"];
+        await SendAsync(HttpMethod.Post, $"ScheduledTasks/Running/{id}");
+        var until = DateTime.UtcNow.AddMinutes(3);
+        while (true)
+        {
+            await Task.Delay(500);
+            var task = await GetAsync($"ScheduledTasks/{id}");
+            var end = (string?)task!["LastExecutionResult"]?["EndTimeUtc"];
+            if ((string?)task["State"] == "Idle" && end != before)
+            {
+                Suite.Assert((string?)task["LastExecutionResult"]!["Status"] == "Completed", "Media Segment Scan completed");
+                return;
+            }
+
+            if (DateTime.UtcNow > until) throw new Exception("FAIL: the Media Segment Scan did not finish within 3 minutes");
+        }
+    }
+
+    /// <summary>Restarts the environment's container and waits until Jellyfin and JellyfinMod answer again.</summary>
+    public async Task RestartAsync(string name)
+    {
+        using (var restart = Process.Start(new ProcessStartInfo("docker", ["restart", $"jellyfinmod-{name}"]) { RedirectStandardOutput = true })!)
+        {
+            restart.StandardOutput.ReadToEnd();
+            restart.WaitForExit();
+            Suite.Assert(restart.ExitCode == 0, $"jellyfinmod-{name} restarted");
+        }
+
+        var until = DateTime.UtcNow.AddMinutes(3);
+        while (true)
+        {
+            await Task.Delay(1000);
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, "JellyfinMod/Settings/IntroDb");
+                request.Headers.TryAddWithoutValidation("Authorization", Header(_token));
+                using var response = await _http.SendAsync(request);
+                if (response.StatusCode == HttpStatusCode.OK) return;
+            }
+            catch (HttpRequestException)
+            {
+            }
+
+            if (DateTime.UtcNow > until) throw new Exception("FAIL: Jellyfin did not come back within 3 minutes");
+        }
+    }
+
+    public void Dispose() => _http.Dispose();
+}

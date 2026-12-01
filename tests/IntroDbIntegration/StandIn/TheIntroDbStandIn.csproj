@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A throwaway plugin with the stock TheIntroDB plugin's id and provider name, for IntroDbIntegration only: it is what
+       "the stock plugin is loaded" looks like to Jellyfin and to JellyfinMod. Never shipped, never from the stock code. -->
+  <PropertyGroup>
+    <AssemblyName>TheIntroDbStandIn</AssemblyName>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0">
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>

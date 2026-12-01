@@ -1463,6 +1463,36 @@ namespace JellyfinMod.Data.Migrations
                     b.ToTable("IndexerBudgets");
                 });
 
+            modelBuilder.Entity("JellyfinMod.Data.IntroDbLookup", b =>
+                {
+                    b.Property<Guid>("ItemId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("AskedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("DueAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Outcome")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PluginVersion")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Segments")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ItemId");
+
+                    b.HasIndex("Outcome");
+
+                    b.ToTable("IntroDbLookups");
+                });
+
             modelBuilder.Entity("JellyfinMod.Data.Notification", b =>
                 {
                     b.Property<Guid>("Id")

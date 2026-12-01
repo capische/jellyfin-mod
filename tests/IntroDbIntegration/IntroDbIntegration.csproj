@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- TheIntroDB (IDB1): drives a real Jellyfin 12.4 in a local environment (envs/) over HTTP, with a real Kestrel stand-in
+       for TheIntroDB. It references nothing of the plugin: everything goes through Jellyfin's and JellyfinMod's own APIs. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The stock-plugin stand-in is its own project, built and installed by the suite. -->
+    <Compile Remove="StandIn/**" />
+    <Content Remove="StandIn/**" />
+    <None Remove="StandIn/**" />
+  </ItemGroup>
+</Project>
