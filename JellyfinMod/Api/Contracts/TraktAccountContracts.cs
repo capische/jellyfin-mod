@@ -127,6 +127,7 @@ public sealed record TraktLibraryDto(
 /// <param name="Libraries">The person's movie and TV libraries.</param>
 /// <param name="Activity">The person's titles of the last 30 days, newest first.</param>
 /// <param name="QuietMinutes">The minutes after a watch Trakt missed before the sync sends it (10, or the test pace).</param>
+/// <param name="Borrowed">Whether the person's sign-in was borrowed from the stock Trakt plugin (D298); since <c>account.connectedAt</c>.</param>
 public sealed record TraktMeDto(
     [property: JsonPropertyName("app")] bool App,
     [property: JsonPropertyName("stock")] string? Stock,
@@ -137,4 +138,5 @@ public sealed record TraktMeDto(
     [property: JsonPropertyName("outcome")] string? Outcome,
     [property: JsonPropertyName("libraries")] IReadOnlyList<TraktLibraryDto> Libraries,
     [property: JsonPropertyName("activity")] IReadOnlyList<TraktActivityRowDto> Activity,
-    [property: JsonPropertyName("quietMinutes")] int QuietMinutes);
+    [property: JsonPropertyName("quietMinutes")] int QuietMinutes,
+    [property: JsonPropertyName("borrowed")] bool Borrowed);

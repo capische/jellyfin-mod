@@ -97,7 +97,10 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
 
         using var request = new HttpRequestMessage(method, BaseUrl + path);
         request.Headers.Add("trakt-api-version", "2");
-        request.Headers.Add("trakt-api-key", TraktApp.ClientId);
+        // A token call names its app in the body (JellyfinMod's, or the stock plugin's for a borrowed sign-in, D298); the header
+        // names the same app.
+        var bodyApp = accessToken is null && body is not null ? System.Text.Json.JsonSerializer.SerializeToNode(body)?["client_id"]?.GetValue<string>() : null;
+        request.Headers.Add("trakt-api-key", bodyApp ?? TraktApp.KeyFor(accessToken));
         request.Headers.UserAgent.ParseAdd("JellyfinMod/" + (typeof(TraktClient).Assembly.GetName().Version?.ToString() ?? "0"));
         if (accessToken is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         var json = body is null ? null : JsonSerializer.Serialize(body);

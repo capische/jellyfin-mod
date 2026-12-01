@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Xml.Linq;
 using JellyfinMod.Data;
+using MediaBrowser.Common.Configuration;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -27,6 +29,7 @@ public sealed class TraktAccounts(
     TraktClient trakt,
     TraktStockPlugin stock,
     TimeProvider time,
+    IApplicationPaths paths,
     ILogger<TraktAccounts> logger)
 {
     private const string RedirectUri = "urn:ietf:wg:oauth:2.0:oob";
@@ -119,20 +122,26 @@ public sealed class TraktAccounts(
             var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
             var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
             if (row is null || row.State == "reconnect") return null;
-            var tokens = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
+            var tokens = Current(userId, ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false)), row.RefreshAt, out var refreshAt);
             if (tokens is null) return null;
-            if (Now < row.RefreshAt) return tokens.Value.Access;
+            if (tokens.Value.App == TraktApp.Stock) TraktApp.RememberStock(tokens.Value.Access);
+            // While the stock plugin runs, a borrowed sign-in is its to renew (D298): a renewal here would sign that plugin out.
+            if (Now < refreshAt || (tokens.Value.App == TraktApp.Stock && stock.IsLoaded)) return tokens.Value.Access;
 
+            var app = TraktApp.Credentials(tokens.Value.App);
             var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/token", new
             {
                 refresh_token = tokens.Value.Refresh,
-                client_id = TraktApp.ClientId,
-                client_secret = TraktApp.ClientSecret,
+                client_id = app.Id,
+                client_secret = app.Secret,
                 redirect_uri = RedirectUri,
                 grant_type = "refresh_token"
             }, null, cancellationToken).ConfigureAwait(false);
-            if (answer.Ok && ParseTokens(answer.Body) is { } fresh)
+            if (answer.Ok && ParseTokens(answer.Body, tokens.Value.App) is { } fresh)
             {
+                // A borrowed sign-in stays with the stock plugin's app (D298): its renewal belongs to that app.
+                TraktApp.Forget(tokens.Value.Access);
+                if (tokens.Value.App == TraktApp.Stock) TraktApp.RememberStock(fresh.Access);
                 // The new pair is saved before the old one is removed and before it is used, so a failure in between never
                 // leaves the account without a working refresh token.
                 var oldRef = row.TokenRef;
@@ -144,9 +153,9 @@ public sealed class TraktAccounts(
                 return fresh.Access;
             }
 
-            if (answer.Status is 400 or 401)
+            if (answer.Status is 400 or 401 && answer.Body?["error"]?.GetValue<string>() != "invalid_client")
             {
-                // Trakt refused the refresh token (invalid_grant): only now is the sign-in gone. This person pauses until
+                // Trakt refused the refresh token (invalid_grant; not the app, invalid_client): only now is the sign-in gone. This person pauses until
                 // he/she connects again; everyone else goes on.
                 var oldRef = row.TokenRef;
                 row.TokenRef = null;
@@ -208,12 +217,15 @@ public sealed class TraktAccounts(
             var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
             var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
             if (row is null) return false;
-            var tokens = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
-            if (tokens is not null)
+            var tokens = Current(userId, ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false)), row.RefreshAt, out _);
+            // While the stock plugin runs, a borrowed sign-in is also its own: JellyfinMod only forgets its copy.
+            if (tokens is not null && !(tokens.Value.App == TraktApp.Stock && stock.IsLoaded))
             {
+                var app = TraktApp.Credentials(tokens.Value.App);
                 var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/revoke",
-                    new { token = tokens.Value.Access, client_id = TraktApp.ClientId, client_secret = TraktApp.ClientSecret }, null, cancellationToken).ConfigureAwait(false);
+                    new { token = tokens.Value.Access, client_id = app.Id, client_secret = app.Secret }, null, cancellationToken).ConfigureAwait(false);
                 if (!answer.Ok) logger.LogInformation("Trakt did not confirm revoking the sign-in of user {UserId} (status {Status})", userId, answer.Status);
+                TraktApp.Forget(tokens.Value.Access);
             }
 
             database.TraktAccounts.Remove(row);
@@ -226,6 +238,171 @@ public sealed class TraktAccounts(
         {
             gate.Release();
         }
+    }
+
+    /// <summary>Whether the person's sign-in was borrowed from the stock Trakt plugin (D298) and still uses its app.</summary>
+    public async Task<bool> IsBorrowedAsync(TraktAccount account, CancellationToken cancellationToken) =>
+        ReadTokens(await secrets.GetAsync(account.TokenRef, cancellationToken).ConfigureAwait(false))?.App == TraktApp.Stock;
+
+    /// <summary>
+    /// Borrows the sign-ins people had in the stock Trakt plugin (D298), with no step from them: for every person with an entry in
+    /// that plugin's saved settings and no JellyfinMod account, the tokens are checked with one profile read (renewed once when
+    /// Trakt refuses the access token) and become the person's account, renewed from now on with the stock plugin's own app.
+    /// From the very first start, also while that plugin is loaded: then JellyfinMod renews and revokes nothing (two holders of
+    /// one single-use refresh token would sign each other out) and <see cref="Current"/> follows that plugin's renewals. Each person is
+    /// borrowed once: a Disconnect is not undone at the next start. A sign-in whose renewal Trakt refuses (<c>invalid_grant</c>)
+    /// leaves the account in <c>reconnect</c>, so the person is asked to connect again; any other failure leaves the person for the
+    /// next pass.
+    /// </summary>
+    /// <returns>False when a person could not be checked because Trakt did not answer (try again later).</returns>
+    public async Task<bool> BorrowStockSignInsAsync(CancellationToken cancellationToken)
+    {
+        if (!TraktApp.CanCarryOver) return true;
+        var done = BorrowedOnce();
+        // Not readable now (the stock plugin, or the placeholder guard through it, is saving the file): tried again later.
+        if (OldSignIns() is not { } signIns) return false;
+        var complete = true;
+        foreach (var old in signIns)
+        {
+            if (done.Contains(old.UserId) || await GetAsync(old.UserId, cancellationToken).ConfigureAwait(false) is not null) continue;
+            var outcome = await BorrowAsync(old, cancellationToken).ConfigureAwait(false);
+            if (outcome == "unreachable")
+            {
+                complete = false;
+                continue;
+            }
+
+            done.Add(old.UserId);
+            await File.WriteAllLinesAsync(BorrowedFile, done.Select(id => id.ToString("N")), cancellationToken).ConfigureAwait(false);
+        }
+
+        return complete;
+    }
+
+    private string BorrowedFile => Path.Combine(paths.DataPath, "jellyfinmod", "trakt-borrowed.txt");
+
+    private HashSet<Guid> BorrowedOnce()
+    {
+        try
+        {
+            return File.Exists(BorrowedFile)
+                ? File.ReadAllLines(BorrowedFile).Select(line => Guid.TryParse(line, out var id) ? id : Guid.Empty).Where(id => id != Guid.Empty).ToHashSet()
+                : [];
+        }
+        catch (IOException)
+        {
+            return [];
+        }
+    }
+
+    /// <returns><c>linked</c>, <c>expired</c> (Trakt refused the grant: left in reconnect) or <c>unreachable</c> (anything else:
+    /// tried again later).</returns>
+    private async Task<string> BorrowAsync((Guid UserId, string Access, string Refresh, DateTime RefreshAt) old, CancellationToken cancellationToken)
+    {
+        TraktApp.RememberStock(old.Access);
+        var profile = await trakt.SendAsync(HttpMethod.Get, "/users/settings", null, old.Access, cancellationToken).ConfigureAwait(false);
+        var tokens = (old.Access, old.Refresh, RefreshAt: old.RefreshAt > Now ? old.RefreshAt : Now, Json: TokenJson(old.Access, old.Refresh, TraktApp.Stock));
+        if (profile.Status == 0)
+        {
+            TraktApp.Forget(old.Access);
+            return "unreachable";
+        }
+
+        if (profile.Status == 401)
+        {
+            TraktApp.Forget(old.Access);
+            // The stock plugin renews its own sign-in at its next call; it is borrowed at a later pass.
+            if (stock.IsLoaded) return "unreachable";
+            // The access token ran out: renew it once with the stock plugin's app.
+            var app = TraktApp.Credentials(TraktApp.Stock);
+            var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/token", new
+            {
+                refresh_token = old.Refresh,
+                client_id = app.Id,
+                client_secret = app.Secret,
+                redirect_uri = RedirectUri,
+                grant_type = "refresh_token"
+            }, null, cancellationToken).ConfigureAwait(false);
+            // Only Trakt refusing the grant itself means the sign-in is gone; anything else (Trakt down, a refused app) is tried
+            // again later, so the one borrow per person is never spent on it.
+            if (answer.Body?["error"]?.GetValue<string>() == "invalid_grant") return await LostAsync(old.UserId, cancellationToken).ConfigureAwait(false);
+            if (!answer.Ok || ParseTokens(answer.Body, TraktApp.Stock) is not { } fresh)
+            {
+                logger.LogWarning("Trakt did not renew the Trakt plugin's sign-in of user {UserId} (status {Status}); tried again later", old.UserId, answer.Status);
+                return "unreachable";
+            }
+
+            TraktApp.RememberStock(fresh.Access);
+            tokens = fresh;
+        }
+        else if (!profile.Ok && profile.Status != 423)
+        {
+            TraktApp.Forget(old.Access);
+            logger.LogWarning("Trakt did not read the profile of user {UserId} with the Trakt plugin's sign-in (status {Status}); tried again later", old.UserId, profile.Status);
+            return "unreachable";
+        }
+
+        await LinkAsync(old.UserId, tokens, cancellationToken).ConfigureAwait(false);
+        logger.LogInformation("JellyfinMod borrowed the Trakt sign-in user {UserId} had in the Trakt plugin", old.UserId);
+        return "linked";
+    }
+
+    /// <summary>
+    /// The person's tokens as they are now: a borrowed pair JellyfinMod has not renewed itself yet is the stock plugin's to renew
+    /// while that plugin runs, so the pair in its <c>Trakt.xml</c> (the newest) is used instead of the copy.
+    /// </summary>
+    private (string Access, string Refresh, string? App, bool Own)? Current(
+        Guid userId, (string Access, string Refresh, string? App, bool Own)? saved, DateTime savedRefreshAt, out DateTime refreshAt)
+    {
+        refreshAt = savedRefreshAt;
+        if (saved is not { App: TraktApp.Stock, Own: false }) return saved;
+        foreach (var old in (OldSignIns() ?? []).Where(old => old.UserId == userId))
+        {
+            refreshAt = old.RefreshAt;
+            return (old.Access, old.Refresh, TraktApp.Stock, false);
+        }
+
+        return saved;
+    }
+
+    /// <summary>A borrowed sign-in Trakt no longer accepts: the person gets an account in <c>reconnect</c> (connect again).</summary>
+    private async Task<string> LostAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        using var scope = scopes.CreateScope();
+        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+        database.TraktAccounts.Add(new TraktAccount { UserId = userId, ConnectedAt = Now, State = "reconnect", StateSince = Now, RefreshAt = Now });
+        await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        logger.LogWarning("Trakt no longer accepts the sign-in user {UserId} had in the Trakt plugin; he/she has to connect again", userId);
+        return "expired";
+    }
+
+    /// <summary>The people's entries in the stock plugin's saved settings (<c>Trakt.xml</c>); the file is only read. Null when it cannot be read now.</summary>
+    private List<(Guid UserId, string Access, string Refresh, DateTime RefreshAt)>? OldSignIns()
+    {
+        var found = new List<(Guid, string, string, DateTime)>();
+        var file = Path.Combine(paths.PluginConfigurationsPath, "Trakt.xml");
+        try
+        {
+            if (!File.Exists(file)) return found;
+            var users = XDocument.Load(file).Root?.Element("TraktUsers")?.Elements("TraktUser") ?? [];
+            foreach (var user in users)
+            {
+                if (!Guid.TryParse(user.Element("LinkedMbUserId")?.Value, out var id)) continue;
+                var access = user.Element("AccessToken")?.Value;
+                var refresh = user.Element("RefreshToken")?.Value;
+                if (string.IsNullOrWhiteSpace(access) || string.IsNullOrWhiteSpace(refresh)) continue;
+                var refreshAt = DateTime.TryParse(user.Element("AccessTokenExpiration")?.Value, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : Now;
+                found.Add((id, access.Trim(), refresh.Trim(), refreshAt));
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Xml.XmlException)
+        {
+            logger.LogDebug(error, "JellyfinMod could not read the Trakt plugin's saved sign-ins");
+            return null;
+        }
+
+        return found;
     }
 
     private async Task PollAsync(Guid userId, string deviceCode, int interval, TraktConnecting view, CancellationTokenSource cancel)
@@ -247,7 +424,7 @@ public sealed class TraktAccounts(
                     new { code = deviceCode, client_id = TraktApp.ClientId, client_secret = TraktApp.ClientSecret }, null, token).ConfigureAwait(false);
                 switch (answer.Status)
                 {
-                    case 200 when ParseTokens(answer.Body) is { } tokens:
+                    case 200 when ParseTokens(answer.Body, null) is { } tokens:
                         await LinkAsync(userId, tokens, token).ConfigureAwait(false);
                         outcome = "linked";
                         break;
@@ -322,7 +499,7 @@ public sealed class TraktAccounts(
         logger.LogInformation("JellyfinMod linked user {UserId} to Trakt", userId);
     }
 
-    private (string Access, string Refresh, DateTime RefreshAt, string Json)? ParseTokens(JsonNode? body)
+    private (string Access, string Refresh, DateTime RefreshAt, string Json)? ParseTokens(JsonNode? body, string? app)
     {
         var access = body?["access_token"]?.GetValue<string>();
         var refresh = body?["refresh_token"]?.GetValue<string>();
@@ -330,16 +507,26 @@ public sealed class TraktAccounts(
         var lifetime = body?["expires_in"]?.GetValue<long>() ?? 7776000;
         // Renewed at 75 % of its life, as the stock plugin does.
         var refreshAt = Now.AddSeconds(Math.Max(1, lifetime * 3 / 4));
-        return (access, refresh, refreshAt, JsonSerializer.Serialize(new Dictionary<string, string> { ["access"] = access, ["refresh"] = refresh }));
+        return (access, refresh, refreshAt, TokenJson(access, refresh, app, own: true));
     }
 
-    private static (string Access, string Refresh)? ReadTokens(string? json)
+    private static string TokenJson(string access, string refresh, string? app, bool own = false)
+    {
+        var values = new Dictionary<string, string> { ["access"] = access, ["refresh"] = refresh };
+        if (app == TraktApp.Stock) values["app"] = TraktApp.Stock;
+        // JellyfinMod renewed a borrowed pair itself: the stock plugin's saved copy is spent.
+        if (app == TraktApp.Stock && own) values["own"] = "1";
+        return JsonSerializer.Serialize(values);
+    }
+
+    private static (string Access, string Refresh, string? App, bool Own)? ReadTokens(string? json)
     {
         if (json is null) return null;
         try
         {
             var values = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-            return values is not null && values.TryGetValue("access", out var access) && values.TryGetValue("refresh", out var refresh) ? (access, refresh) : null;
+            return values is not null && values.TryGetValue("access", out var access) && values.TryGetValue("refresh", out var refresh)
+                ? (access, refresh, values.GetValueOrDefault("app"), values.ContainsKey("own")) : null;
         }
         catch (JsonException)
         {

@@ -102,12 +102,20 @@ public sealed class TraktSyncService(
 
     private async Task LoopAsync(CancellationToken cancellationToken)
     {
+        var borrowAt = DateTime.MinValue;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
                 await Task.Delay(TestMinutes > 0 ? TimeSpan.FromSeconds(3) : TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
                 var now = DateTime.UtcNow;
+                // Once per start, the stock plugin's sign-ins are borrowed (D298); again in 10 minutes while Trakt does not answer.
+                if (now >= borrowAt)
+                {
+                    borrowAt = DateTime.MaxValue;
+                    if (!await accounts.BorrowStockSignInsAsync(cancellationToken).ConfigureAwait(false)) borrowAt = now.AddMinutes(10);
+                }
+
                 foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
                 {
                     // A Jellyfin user deleted since he/she connected loses the account row and the tokens.

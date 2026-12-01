@@ -1,12 +1,42 @@
+using System.Collections.Concurrent;
+
 namespace JellyfinMod.Services.Trakt;
 
 /// <summary>
 /// JellyfinMod's one Trakt app (Phase 14, D188 option A). <c>ClientId</c> and <c>ClientSecret</c> are generated at build time
 /// (the <c>JfmodTraktApp</c> target in the project) from the build environment or the repository's ignored <c>.env</c>;
 /// both are empty in a build without them, and then nobody can connect (Settings › Trakt says so).
+/// <c>StockClientId</c> and <c>StockClientSecret</c> (D298) are the stock Trakt plugin's own public app, built in the same way:
+/// a sign-in borrowed from that plugin belongs to its app, so it is renewed and used with that app's id.
 /// </summary>
 internal static partial class TraktApp
 {
+    /// <summary>The app name a borrowed sign-in is saved with.</summary>
+    internal const string Stock = "stock";
+
+    // Which app each access token in use belongs to, so a call sends that app's id (only borrowed tokens are listed).
+    private static readonly ConcurrentDictionary<string, byte> StockTokens = new(StringComparer.Ordinal);
+
     /// <summary>Gets a value indicating whether this build carries a Trakt app.</summary>
     internal static bool IsBuiltIn => ClientId.Length > 0 && ClientSecret.Length > 0;
+
+    /// <summary>Gets a value indicating whether this build can borrow sign-ins from the stock plugin.</summary>
+    internal static bool CanCarryOver => StockClientId.Length > 0 && StockClientSecret.Length > 0;
+
+    /// <summary>The client id and secret of an app: <see cref="Stock"/> or JellyfinMod's own (any other value).</summary>
+    internal static (string Id, string Secret) Credentials(string? app) =>
+        app == Stock ? (StockClientId, StockClientSecret) : (ClientId, ClientSecret);
+
+    /// <summary>Remembers that an access token belongs to the stock plugin's app.</summary>
+    internal static void RememberStock(string accessToken) => StockTokens.TryAdd(accessToken, 0);
+
+    /// <summary>Forgets an access token that is no longer used.</summary>
+    internal static void Forget(string? accessToken)
+    {
+        if (accessToken is not null) StockTokens.TryRemove(accessToken, out _);
+    }
+
+    /// <summary>The <c>trakt-api-key</c> for a call made with this access token (or none).</summary>
+    internal static string KeyFor(string? accessToken) =>
+        accessToken is not null && StockTokens.ContainsKey(accessToken) ? StockClientId : ClientId;
 }

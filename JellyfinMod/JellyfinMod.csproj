@@ -53,10 +53,14 @@
       <_JfmodTraktIdValue Condition="'$(_JfmodTraktIdValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_CLIENT_ID=[^\r\n]*').Value.Replace('TRAKT_CLIENT_ID=', '').Trim())</_JfmodTraktIdValue>
       <_JfmodTraktSecretValue>$(TRAKT_CLIENT_SECRET)</_JfmodTraktSecretValue>
       <_JfmodTraktSecretValue Condition="'$(_JfmodTraktSecretValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_CLIENT_SECRET=[^\r\n]*').Value.Replace('TRAKT_CLIENT_SECRET=', '').Trim())</_JfmodTraktSecretValue>
+      <_JfmodStockIdValue>$(TRAKT_STOCK_CLIENT_ID)</_JfmodStockIdValue>
+      <_JfmodStockIdValue Condition="'$(_JfmodStockIdValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_STOCK_CLIENT_ID=[^\r\n]*').Value.Replace('TRAKT_STOCK_CLIENT_ID=', '').Trim())</_JfmodStockIdValue>
+      <_JfmodStockSecretValue>$(TRAKT_STOCK_CLIENT_SECRET)</_JfmodStockSecretValue>
+      <_JfmodStockSecretValue Condition="'$(_JfmodStockSecretValue)' == '' And Exists('$(_JfmodEnvFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(_JfmodEnvFile)')), '(?m)^TRAKT_STOCK_CLIENT_SECRET=[^\r\n]*').Value.Replace('TRAKT_STOCK_CLIENT_SECRET=', '').Trim())</_JfmodStockSecretValue>
       <_JfmodTraktFile>$(IntermediateOutputPath)TraktAppValues.g.cs</_JfmodTraktFile>
     </PropertyGroup>
     <WriteLinesToFile File="$(_JfmodTraktFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
-      Lines="// &lt;auto-generated /&gt; Phase 14: JellyfinMod's Trakt app, from the build environment or the ignored .env.;namespace JellyfinMod.Services.Trakt%3B;internal static partial class TraktApp { internal const string ClientId = &quot;$(_JfmodTraktIdValue)&quot;%3B internal const string ClientSecret = &quot;$(_JfmodTraktSecretValue)&quot;%3B }" />
+      Lines="// &lt;auto-generated /&gt; Phase 14: JellyfinMod's Trakt app and the stock plugin's (D298, borrowed sign-ins), from the build environment or the ignored .env.;namespace JellyfinMod.Services.Trakt%3B;internal static partial class TraktApp { internal const string ClientId = &quot;$(_JfmodTraktIdValue)&quot;%3B internal const string ClientSecret = &quot;$(_JfmodTraktSecretValue)&quot;%3B internal const string StockClientId = &quot;$(_JfmodStockIdValue)&quot;%3B internal const string StockClientSecret = &quot;$(_JfmodStockSecretValue)&quot;%3B }" />
     <ItemGroup>
       <Compile Include="$(_JfmodTraktFile)" />
       <FileWrites Include="$(_JfmodTraktFile)" />

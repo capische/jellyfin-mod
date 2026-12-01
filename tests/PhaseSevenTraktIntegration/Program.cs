@@ -186,8 +186,17 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs)
     void RaiseOutside(User user, BaseItem item, bool played, long position = 0, int playCount = 0) =>
         RaiseAs(false, user, item, UserDataSaveReason.Import, played, position, playCount);
 
+    // The plugin itself (its configuration is read by the services). Its XML is held here: nothing is written to disk.
+    var pluginPaths = Stub<MediaBrowser.Common.Configuration.IApplicationPaths>.Create((method, _) => method.Name switch
+    {
+        "get_DataPath" or "get_PluginsPath" or "get_PluginConfigurationsPath" => folder,
+        _ => null
+    });
+
     void Configure(IServiceCollection services)
     {
+        // The host's paths: TraktAccounts reads the stock plugin's saved sign-ins from its configurations folder (D298); none here.
+        services.AddSingleton(pluginPaths);
         services.AddSingleton(library);
         services.AddSingleton(userData);
         services.AddSingleton(pluginManager);
@@ -202,12 +211,6 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs)
             ActivatorUtilities.CreateInstance<TraktObservationListener>(provider, (TimeSpan?)TimeSpan.FromMilliseconds(300)));
     }
 
-    // The plugin itself (its configuration is read by the services). Its XML is held here: nothing is written to disk.
-    var pluginPaths = Stub<MediaBrowser.Common.Configuration.IApplicationPaths>.Create((method, _) => method.Name switch
-    {
-        "get_DataPath" or "get_PluginsPath" or "get_PluginConfigurationsPath" => folder,
-        _ => null
-    });
     var savedConfiguration = new PluginConfiguration { TraktExportTestMinutes = 1 };
     _ = new Plugin(pluginPaths, Stub<MediaBrowser.Model.Serialization.IXmlSerializer>.Create((method, _) =>
         method.Name == "DeserializeFromFile" ? savedConfiguration : null));

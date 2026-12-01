@@ -59,7 +59,8 @@ public sealed class TraktAccountController(
             accounts.Outcome(user.Id),
             libraries,
             rows.Select(row => new TraktActivityRowDto(Utc(row.At), row.Title, row.Code, row.Kind, row.Direction, row.State, row.Detail)).ToList(),
-            (int)TraktSyncService.Quiet.TotalMinutes);
+            (int)TraktSyncService.Quiet.TotalMinutes,
+            account is not null && await accounts.IsBorrowedAsync(account, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>Starts connecting the signed-in person: asks Trakt for a code, then waits for his/her approval on trakt.tv.</summary>
