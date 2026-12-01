@@ -161,10 +161,13 @@ public sealed class IntroDbController(
             Utc(scan?.EndTimeUtc), parked is { } until ? Utc(until.Until) : null, parked?.Reason);
     }
 
-    private async Task<IntroDbSettingsDto> DtoAsync(PluginConfiguration configuration, CancellationToken cancellationToken) =>
-        new(configuration.IntroDbEnabled, configuration.IntroDbIntro, configuration.IntroDbRecap, configuration.IntroDbCredits, configuration.IntroDbPreview,
+    private async Task<IntroDbSettingsDto> DtoAsync(PluginConfiguration configuration, CancellationToken cancellationToken)
+    {
+        var borrowed = IntroDbStockPlugin.BorrowedKey(configuration);
+        return new(configuration.IntroDbEnabled, configuration.IntroDbIntro, configuration.IntroDbRecap, configuration.IntroDbCredits, configuration.IntroDbPreview,
             configuration.IntroDbRefreshDays, await secrets.HasAsync(configuration.IntroDbApiKeyRef, cancellationToken),
-            IntroDbClient.Override(configuration) is not null, configuration.IntroDbRevision);
+            IntroDbClient.Override(configuration) is not null, configuration.IntroDbRevision, borrowed?.From, borrowed?.At);
+    }
 
     private static DateTime? Utc(DateTime? value) => value is { } at && at != default ? DateTime.SpecifyKind(at, DateTimeKind.Utc) : null;
 

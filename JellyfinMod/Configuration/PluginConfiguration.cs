@@ -133,6 +133,18 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>Gets or sets the secret-store reference for the optional TheIntroDB API key (write-only).</summary>
     public string? IntroDbApiKeyRef { get; set; }
 
+    /// <summary>
+    /// Gets or sets when JellyfinMod borrowed the stock TheIntroDB plugin's API key (UTC), or null when it never did (IDB4). Once
+    /// set it never borrows again, even after the key is changed or cleared.
+    /// </summary>
+    public DateTime? IntroDbKeyBorrowedAt { get; set; }
+
+    /// <summary>
+    /// Gets or sets the secret-store reference the borrowed key was stored under; while <see cref="IntroDbApiKeyRef"/> is still
+    /// this one, Settings says the key was borrowed.
+    /// </summary>
+    public string? IntroDbKeyBorrowedRef { get; set; }
+
     /// <summary>Gets or sets the TheIntroDB settings' revision; a save against an older one is refused.</summary>
     public int IntroDbRevision { get; set; } = 1;
 

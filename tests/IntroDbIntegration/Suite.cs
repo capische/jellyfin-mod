@@ -13,10 +13,10 @@ using System.Text.Json.Nodes;
 /// hidden <c>IntroDbBaseUrl</c>. The stock plugin is a throwaway stand-in with its id and provider name. The environment is left
 /// as it was found: settings restored, no TheIntroDB rows or records, the stand-in removed.
 /// </summary>
-internal static class Suite
+internal static partial class Suite
 {
     private const string ModPluginId = "6f1a2b3c4d5e4f609a718b2c3d4e5f60";
-    private const string StockPluginId = "c9e41b955e4f45e29db6b83df21ae5e7";
+    private const string StockPluginId = "c9e41b9563e445e29db6b83df21ae5e7";
     private static readonly string[] ForbiddenPorts = ["18096", "28096", "48096"];
 
     public static async Task<int> RunAsync()
@@ -295,13 +295,15 @@ internal static class Suite
         $$"""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":{{introStart}},"end_ms":{{introEnd}}}],"credits":[{"start_ms":{{creditsStart}},"end_ms":null}]}""");
 
     /// <summary>
-    /// No TheIntroDB rows and no records for the three titles, through the product's own paths: a change of kinds makes every
-    /// found title due, TheIntroDB says it has nothing, the scan removes the rows, and Look Again Now forgets the answers.
+    /// No TheIntroDB rows and no records for the three titles, through the product's own paths: a first scan remembers rows
+    /// without a record as found, a change of kinds makes every found title due, TheIntroDB says it has nothing, the scan
+    /// removes the rows, and Look Again Now forgets the answers.
     /// </summary>
     private static async Task CleanSlateAsync(Jellyfin jellyfin, FakeIntroDb fake, Items items)
     {
         fake.Override = FakeAnswer.NoSubmissions;
         await SetRefreshSecondsAsync(jellyfin, 1);
+        await ScanAsync(jellyfin, fake);
         await PatchAsync(jellyfin, new JsonObject { ["enabled"] = true, ["preview"] = false });
         await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
         await Task.Delay(1500);
@@ -491,13 +493,22 @@ internal sealed class Jellyfin(Uri address, string serverName) : IDisposable
     /// <summary>Restarts the environment's container and waits until Jellyfin and JellyfinMod answer again.</summary>
     public async Task RestartAsync(string name)
     {
-        using (var restart = Process.Start(new ProcessStartInfo("docker", ["restart", $"jellyfinmod-{name}"]) { RedirectStandardOutput = true })!)
-        {
-            restart.StandardOutput.ReadToEnd();
-            restart.WaitForExit();
-            Suite.Assert(restart.ExitCode == 0, $"jellyfinmod-{name} restarted");
-        }
+        Docker("restart", name);
+        await WaitUpAsync();
+    }
 
+    /// <summary>Runs <c>docker restart|stop|start</c> on the environment's container.</summary>
+    public static void Docker(string verb, string name)
+    {
+        using var docker = Process.Start(new ProcessStartInfo("docker", [verb, $"jellyfinmod-{name}"]) { RedirectStandardOutput = true })!;
+        docker.StandardOutput.ReadToEnd();
+        docker.WaitForExit();
+        Suite.Assert(docker.ExitCode == 0, $"docker {verb} jellyfinmod-{name}");
+    }
+
+    /// <summary>Waits until Jellyfin and JellyfinMod answer again.</summary>
+    public async Task WaitUpAsync()
+    {
         var until = DateTime.UtcNow.AddMinutes(3);
         while (true)
         {

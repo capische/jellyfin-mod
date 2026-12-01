@@ -17,7 +17,7 @@ namespace JellyfinMod.Services.IntroDb;
 /// Looks a title up as soon as it arrives, besides Jellyfin's own Media Segment Scan every 12 hours (plan §3.3): a movie when it
 /// is added, an episode once its series has a TVDB or TMDB id, and either again when its metadata is downloaded. It runs
 /// Jellyfin's own segment pass for the item in the background, outside the library's event callback. Nothing is asked on
-/// playback start.
+/// playback start. On its first start it also borrows the stock plugin's API key (IDB4).
 /// </summary>
 public sealed class IntroDbTriggers(ILibraryManager library, IMediaSegmentManager segments, DatabaseInitializer readiness,
     IntroDbStockPlugin stock, ILogger<IntroDbTriggers> logger) : BackgroundService
@@ -64,6 +64,16 @@ public sealed class IntroDbTriggers(ILibraryManager library, IMediaSegmentManage
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // First start: borrow the stock plugin's API key when JellyfinMod has none (IDB4).
+        try
+        {
+            await stock.BorrowKeyAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
+        {
+            logger.LogWarning("Borrowing the TheIntroDB plugin's API key failed: {ErrorType}", error.GetType().Name);
+        }
+
         await foreach (var id in _queue.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
         {
             _pending.TryRemove(id, out _);

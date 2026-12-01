@@ -2,7 +2,10 @@ using System.Text.Json.Serialization;
 
 namespace JellyfinMod.Api.Contracts;
 
-/// <summary>Settings › TheIntroDB (IDB1); the API key is write-only.</summary>
+/// <summary>
+/// Settings › TheIntroDB (IDB1); the API key is write-only. <c>keyBorrowedFrom</c> and <c>keyBorrowedAt</c> (UTC) are set while
+/// the saved key is still the one borrowed from the stock plugin (IDB4), and null otherwise.
+/// </summary>
 public sealed record IntroDbSettingsDto(
     [property: JsonPropertyName("enabled")] bool Enabled,
     [property: JsonPropertyName("intro")] bool Intro,
@@ -12,7 +15,9 @@ public sealed record IntroDbSettingsDto(
     [property: JsonPropertyName("refreshDays")] int RefreshDays,
     [property: JsonPropertyName("apiKeyConfigured")] bool ApiKeyConfigured,
     [property: JsonPropertyName("providerOverride")] bool ProviderOverride,
-    [property: JsonPropertyName("revision")] int Revision);
+    [property: JsonPropertyName("revision")] int Revision,
+    [property: JsonPropertyName("keyBorrowedFrom"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? KeyBorrowedFrom,
+    [property: JsonPropertyName("keyBorrowedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? KeyBorrowedAt);
 
 /// <summary>A change to Settings › TheIntroDB; a field left out stays as it is.</summary>
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
