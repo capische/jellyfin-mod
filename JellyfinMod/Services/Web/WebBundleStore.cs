@@ -252,6 +252,26 @@ public sealed class WebBundleStore
     internal static bool IsSafeBundleId(string value) =>
         value.Length is > 0 and <= 64 && value.All(character => char.IsAsciiLetterOrDigit(character));
 
+    /// <summary>
+    /// The directory of a retained bundle, or null unless <paramref name="id"/> is a safe bundle id whose full path is a direct
+    /// child of the bundle root and, when it exists, a real directory rather than a link.
+    /// </summary>
+    private string? BundleDirectory(string id)
+    {
+        if (!IsSafeBundleId(id)) return null;
+        var root = Path.GetFullPath(_root);
+        var path = Path.GetFullPath(Path.Combine(root, id));
+        if (!string.Equals(Path.GetDirectoryName(path), root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal)) return null;
+        try
+        {
+            return Directory.Exists(path) && new DirectoryInfo(path).LinkTarget is not null ? null : path;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private void Fail(string blocker, string reason)
     {
         Blocker = blocker;
@@ -290,7 +310,14 @@ public sealed class WebBundleStore
         {
             if (id == currentId || (installedAt >= cutoff && newest.Contains(id))) continue;
             record.Remove(id);
-            var path = Path.Combine(_root, id);
+            // The record is a file on disk that a restore or a hand edit can change: only a key that names a bundle directory
+            // directly inside the bundle root is ever deleted, never one that climbs out or is a link (prod safety review 2, 7).
+            if (BundleDirectory(id) is not { } path)
+            {
+                _logger.LogWarning("JellyfinMod ignored an unsafe entry in its retained web bundle record and deleted nothing for it");
+                continue;
+            }
+
             try
             {
                 if (Directory.Exists(path)) Directory.Delete(path, true);
@@ -341,8 +368,13 @@ public sealed class WebBundleStore
         {
             var path = Path.Combine(_root, RetainedName);
             if (!File.Exists(path)) return new(StringComparer.Ordinal);
-            return JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(path))
-                is { } values ? new(values, StringComparer.Ordinal) : new(StringComparer.Ordinal);
+            if (JsonSerializer.Deserialize<Dictionary<string, DateTime>>(File.ReadAllText(path)) is not { } values)
+                return new(StringComparer.Ordinal);
+            // A key that is not a bundle id is never acted on, kept or advertised (prod safety review 2, 7).
+            var unsafeKeys = values.Keys.Count(key => !IsSafeBundleId(key));
+            if (unsafeKeys > 0)
+                _logger.LogWarning("JellyfinMod ignored {Count} unsafe entries in its retained web bundle record", unsafeKeys);
+            return new(values.Where(pair => IsSafeBundleId(pair.Key)), StringComparer.Ordinal);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {

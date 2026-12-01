@@ -81,6 +81,33 @@ try
         "a second upgrade keeps the bundle that was current, not one that shared its time (Codex round 2 P2): " +
         string.Join(",", secondUpgrade.RetainedBundleIds));
 
+    // ---- Prod safety review 2, finding 7: an altered or wrongly restored retained.json can name anything. A key that climbs out
+    // of the bundle root, and a bundle id that is a link to a folder elsewhere, are both long expired; neither is deleted or
+    // followed, and neither is advertised.
+    var outside = Path.Combine(root, "victim");
+    var linked = Path.Combine(root, "victim-linked");
+    foreach (var folder in new[] { outside, linked })
+    {
+        Directory.CreateDirectory(Path.Combine(folder, "config"));
+        File.WriteAllText(Path.Combine(folder, "config", "jellyfin.db"), "must survive");
+    }
+
+    Directory.CreateSymbolicLink(Path.Combine(bundlesRoot, "00000000000a"), linked);
+    File.WriteAllText(Path.Combine(bundlesRoot, "retained.json"), JsonSerializer.Serialize(new Dictionary<string, DateTime>
+    {
+        ["../../victim"] = DateTime.UtcNow.AddDays(-90), ["00000000000a"] = DateTime.UtcNow.AddDays(-90),
+        [store.Current!.BundleId] = DateTime.UtcNow.AddDays(-1)
+    }));
+    var tampered = new WebBundleStore(Path.Combine(root, "bundles"), Path.GetDirectoryName(package)!, NullLogger<WebBundleStore>.Instance);
+    await tampered.InstallAsync(14, CancellationToken.None);
+    Check(File.Exists(Path.Combine(outside, "config", "jellyfin.db")) && File.Exists(Path.Combine(linked, "config", "jellyfin.db")) &&
+        new DirectoryInfo(Path.Combine(bundlesRoot, "00000000000a")).LinkTarget is not null,
+        "a retained record naming a folder outside the bundle root, or a link, deletes nothing (prod safety 7)");
+    Check(tampered.RetainedBundleIds.SequenceEqual([store.Current.BundleId]) &&
+        !File.ReadAllText(Path.Combine(bundlesRoot, "retained.json")).Contains("victim", StringComparison.Ordinal),
+        "unsafe retained entries are neither kept nor advertised (prod safety 7): " + string.Join(",", tampered.RetainedBundleIds));
+    File.Delete(Path.Combine(bundlesRoot, "00000000000a"));
+
     (WebRootTakeover Engine, string Index, string Stock) Scenario(string name, string prefix = "")
     {
         var web = Path.Combine(root, name, "web");
