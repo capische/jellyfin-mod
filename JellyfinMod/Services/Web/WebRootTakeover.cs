@@ -140,7 +140,8 @@ public sealed class WebRootTakeover
 
         if (!enabled)
         {
-            return marked ? Restore(webRoot, indexPath, record, reason == "restoreStock" ? "restoreStock" : "setting") : new TakeoverState
+            if (marked && !IsOwnDocument(record, observedHash)) ArchiveUnexpected(observed, observedHash);
+            return marked ? Restore(webRoot, indexPath, record, reason is "restoreStock" or "uninstall" ? reason : "setting") : new TakeoverState
             {
                 Status = "stock",
                 WebRoot = "writable",
@@ -153,6 +154,7 @@ public sealed class WebRootTakeover
         {
             // Nothing to patch with. If a previous patch is still in place it must come out, or the page points
             // at a bundle that is no longer served.
+            if (marked && !IsOwnDocument(record, observedHash)) ArchiveUnexpected(observed, observedHash);
             return marked
                 ? Restore(webRoot, indexPath, record, "noBundle")
                 : new TakeoverState { Status = "stock", WebRoot = "writable", Blocker = _bundles.Blocker ?? "web_bundle_missing" };
@@ -167,6 +169,23 @@ public sealed class WebRootTakeover
                     "JellyfinMod found a patched web root with no pristine copy and will not write to it. {Recovery}",
                     ManualRecovery);
                 return new TakeoverState { Status = "inconsistent", WebRoot = "writable", Blocker = "pristine_missing" };
+            }
+
+            // Someone else changed the patched document (an administrator, another plugin): it is kept, archived, and not
+            // replaced again until an administrator restores the stock page or turns the takeover off and on (prod safety
+            // review 2, finding 10). The document this plugin wrote before, still live after a restart between the record and
+            // the rename of a re-render, is its own and is re-rendered as before.
+            if (!IsOwnDocument(record, observedHash))
+            {
+                ArchiveUnexpected(observed, observedHash);
+                _logger.LogWarning(
+                    "JellyfinMod found its patched index.html changed by someone else; it is kept as it is, archived, and not "
+                    + "replaced. Restore the stock page or turn the interface takeover off and on to apply JellyfinMod again.");
+                return new TakeoverState
+                {
+                    Status = "inconsistent", WebRoot = "writable", StockSha256 = record.StockSha256, PatchedSha256 = record.PatchedSha256,
+                    BundleId = record.BundleId, PatchedAt = record.PatchedAt, PatchedBy = record.PatchedBy, Blocker = "patched_file_modified"
+                };
             }
 
             if (observedHash == record.PatchedSha256
@@ -187,13 +206,13 @@ public sealed class WebRootTakeover
             if (observedHash != record.PatchedSha256)
             {
                 _logger.LogWarning(
-                    "JellyfinMod found its patched index.html modified since it was written; re-rendering it from the pristine copy");
+                    "JellyfinMod found the index.html it wrote before an interrupted re-render; re-rendering it from the pristine copy");
             }
 
             // A new bundle or renderer is "bundle"; a hand edit or a changed prefix is the plugin repairing itself.
             var rerender = record.BundleId != bundle.BundleId || record.RendererVersion != WebDocumentRenderer.Version
                 ? "bundle" : "startup";
-            return Patch(webRoot, indexPath, record.StockSha256, bundle, rerender, record);
+            return Patch(webRoot, indexPath, record.StockSha256, bundle, rerender, record, livePatchedHash: observedHash);
         }
 
         // Unmarked. Either the first patch, or the host replaced its own index.html.
@@ -223,7 +242,8 @@ public sealed class WebRootTakeover
         InstalledBundle bundle,
         string reason,
         TakeoverRecord? record,
-        string? stockDocument = null)
+        string? stockDocument = null,
+        string? livePatchedHash = null)
     {
         var pristinePath = Path.Combine(_stateDirectory, PristineName);
 
@@ -266,6 +286,8 @@ public sealed class WebRootTakeover
             WebRoot = webRoot,
             StockSha256 = stockHash,
             PatchedSha256 = patchedHash,
+            // The document this replaces, when it is one this plugin wrote: a restart before the rename below finds it live.
+            PreviousPatchedSha256 = livePatchedHash,
             BundleId = bundle.BundleId,
             RendererVersion = WebDocumentRenderer.Version,
             BaseUrl = _baseUrl,
@@ -312,7 +334,7 @@ public sealed class WebRootTakeover
         if (File.Exists(stockCopy)) File.Delete(stockCopy);
 
         _change = new TakeoverEvent("interface_restored", reason, null, record.BundleId, record.StockSha256, record.PatchedSha256);
-        WriteState(record with { PatchedSha256 = null, BundleId = null, PatchedAt = null, PatchedBy = null });
+        WriteState(record with { PatchedSha256 = null, PreviousPatchedSha256 = null, BundleId = null, PatchedAt = null, PatchedBy = null });
         _logger.LogInformation(
             "JellyfinMod restored the original Jellyfin web interface at /web ({Reason}); sha256 {Hash} matches the original",
             reason, restored);
@@ -390,6 +412,23 @@ public sealed class WebRootTakeover
         }
     }
 
+    /// <summary>Whether a marked document is one this plugin wrote: the recorded one, or the one an interrupted re-render replaced.</summary>
+    private static bool IsOwnDocument(TakeoverRecord? record, string observedHash) =>
+        record is not null && (observedHash == record.PatchedSha256 || observedHash == record.PreviousPatchedSha256);
+
+    /// <summary>
+    /// Keeps a copy of a live document someone else changed, beside the pristine copy, named by its hash (so a restart does not
+    /// keep a second copy of the same document), before anything replaces it.
+    /// </summary>
+    private void ArchiveUnexpected(string document, string hash)
+    {
+        Directory.CreateDirectory(_stateDirectory);
+        var archive = Path.Combine(_stateDirectory, $"index.html.modified-{hash[..16]}");
+        if (File.Exists(archive)) return;
+        WriteAtomic(archive, document);
+        _logger.LogWarning("JellyfinMod archived a changed index.html as {Archive}", Path.GetFileName(archive));
+    }
+
     private void ArchivePreviousPristine()
     {
         var pristine = Path.Combine(_stateDirectory, PristineName);
@@ -434,7 +473,8 @@ public sealed class WebRootTakeover
 /// <param name="EventType"><c>interface_patched</c> or <c>interface_restored</c>.</param>
 /// <param name="By">
 /// For a patch, <c>automatic</c>, <c>setting</c> or <c>bundle</c>; for a restore, <c>setting</c> (the switch is off),
-/// <c>restoreStock</c> (an administrator asked, the switch unchanged) or <c>noBundle</c> (nothing left to serve).
+/// <c>restoreStock</c> (an administrator asked, the switch unchanged), <c>uninstall</c> (the plugin is being removed) or
+/// <c>noBundle</c> (nothing left to serve).
 /// </param>
 /// <param name="BundleId">The bundle now in place, for a patch.</param>
 /// <param name="PreviousBundleId">The bundle the replaced document pointed at, if any.</param>
@@ -461,6 +501,13 @@ public sealed record TakeoverRecord
     /// <summary>Gets the bundle the patched document points at.</summary>
     [JsonPropertyName("bundleId")]
     public string? BundleId { get; init; }
+
+    /// <summary>
+    /// Gets the hash of the patched document a re-render replaced: the record is written before the rename, so after a restart
+    /// in between, this is still the live document, and it is the plugin's own.
+    /// </summary>
+    [JsonPropertyName("previousPatchedSha256")]
+    public string? PreviousPatchedSha256 { get; init; }
 
     /// <summary>Gets the renderer version that produced the patched document.</summary>
     [JsonPropertyName("rendererVersion")]

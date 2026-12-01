@@ -20,6 +20,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         // BasePlugin.DataFolderPath can gain a _<Version> suffix across upgrades, which would
         // orphan the database on every plugin update. Pin an explicit path instead.
         DataPath = Path.Combine(applicationPaths.DataPath, "jellyfinmod");
+        _webPath = (applicationPaths as MediaBrowser.Controller.IServerApplicationPaths)?.WebPath;
         Directory.CreateDirectory(DataPath);
 
         // An older configuration may still hold credentials in plain XML; move them out once (user decision 3).
@@ -73,6 +74,23 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
             _ = error;
         }
 
+        // The host's own index.html goes back too (prod safety review 2, finding 9), in a step of its own so neither stops the
+        // other. A restore that cannot verify the pristine copy writes nothing and leaves index.jellyfinmod-stock.html in place.
+        try
+        {
+            var takeover = JellyfinMod.Services.Web.WebBundleInstaller.Running?.RestoreForUninstallAsync() ??
+                new JellyfinMod.Services.Web.WebRootTakeover(DataPath,
+                        new JellyfinMod.Services.Web.WebBundleStore(DataPath, DataPath,
+                            Microsoft.Extensions.Logging.Abstractions.NullLogger<JellyfinMod.Services.Web.WebBundleStore>.Instance),
+                        Microsoft.Extensions.Logging.Abstractions.NullLogger<JellyfinMod.Services.Web.WebRootTakeover>.Instance)
+                    .ReconcileAsync(false, _webPath, "uninstall", CancellationToken.None);
+            takeover.GetAwaiter().GetResult();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            _ = error;
+        }
+
         base.OnUninstalling();
     }
 
@@ -110,6 +128,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     }
 
     private readonly object _configurationGate = new();
+
+    private readonly string? _webPath;
 
     private static bool HasPlaintextSecret(PluginConfiguration configuration) =>
         configuration.TmdbReadAccessToken.Length > 0 || configuration.TmdbApiKey.Length > 0 ||

@@ -234,6 +234,55 @@ try
         "no history row carries a path");
     Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
 
+    // ---- Prod safety review 2, finding 10: another plugin (or an administrator) edits the patched index.html. A restart keeps
+    // the edit, archives it once, and does not replace the document until an administrator restores the stock page.
+    var edited = Scenario("edited");
+    var editedWeb = Path.GetDirectoryName(edited.Index)!;
+    var editedState = Path.Combine(root, "edited", "data", "web-root");
+    Check((await edited.Engine.ReconcileAsync(true, editedWeb, "startup", default)).Status == "patched", "edited: first patch");
+    var foreign = File.ReadAllText(edited.Index).Replace("</head>", "<script src=\"/other-plugin.js\"></script></head>", StringComparison.Ordinal);
+    File.WriteAllText(edited.Index, foreign);
+    WebRootTakeover EditedEngine() => new(Path.Combine(root, "edited", "data"), store, NullLogger<WebRootTakeover>.Instance);
+    var afterEdit = await EditedEngine().ReconcileAsync(true, editedWeb, "startup", default);
+    string[] Archives() => Directory.GetFiles(editedState, "index.html.modified-*");
+    Check(afterEdit.Status == "inconsistent" && afterEdit.Blocker == "patched_file_modified" && File.ReadAllText(edited.Index) == foreign,
+        "a restart keeps another writer's edit to the patched index.html and reports it (prod safety 10): " + afterEdit.Status);
+    Check(Archives().Length == 1 && File.ReadAllText(Archives()[0]) == foreign, "the edited document is archived (prod safety 10)");
+    Check((await EditedEngine().ReconcileAsync(true, editedWeb, "startup", default)).Status == "inconsistent" &&
+        File.ReadAllText(edited.Index) == foreign && Archives().Length == 1, "a second restart still keeps it and archives it once");
+    Check((await EditedEngine().ReconcileAsync(false, editedWeb, "restoreStock", default)).Status == "stock" &&
+        File.ReadAllText(edited.Index) == edited.Stock && Archives().Length == 1, "Restore stock now restores the original bytes, the edit stays archived");
+    Check((await EditedEngine().ReconcileAsync(true, editedWeb, "setting", default)).Status == "patched", "turning the takeover on patches again");
+
+    // The plugin's own document from before an interrupted re-render (the record names the new document, the rename never
+    // happened) is not someone else's edit: it is re-rendered, and nothing is archived.
+    var editedRecordPath = Path.Combine(editedState, "state.json");
+    var liveHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(File.ReadAllText(edited.Index))));
+    var interruptedRecord = JsonSerializer.Deserialize<TakeoverRecord>(File.ReadAllText(editedRecordPath))! with
+    {
+        PatchedSha256 = new string('a', 64), PreviousPatchedSha256 = liveHash, BundleId = "0123456789ab"
+    };
+    File.WriteAllText(editedRecordPath, JsonSerializer.Serialize(interruptedRecord));
+    var resumed = await EditedEngine().ReconcileAsync(true, editedWeb, "startup", default);
+    Check(resumed.Status == "patched" && resumed.BundleId == store.Current!.BundleId && Archives().Length == 1,
+        "the plugin's own document left by an interrupted re-render is re-rendered, not archived: " + resumed.Status);
+
+    // ---- Prod safety review 2, finding 9: the uninstall puts the host's own index.html back from the verified pristine copy;
+    // without a pristine copy it writes nothing and leaves the stock copy beside the page.
+    var removed = Scenario("uninstall");
+    var removedWeb = Path.GetDirectoryName(removed.Index)!;
+    Check((await removed.Engine.ReconcileAsync(true, removedWeb, "startup", default)).Status == "patched", "uninstall: first patch");
+    Check((await removed.Engine.ReconcileAsync(false, removedWeb, "uninstall", default)).Status == "stock" &&
+        File.ReadAllText(removed.Index) == removed.Stock && !File.Exists(Path.Combine(removedWeb, WebDocumentRenderer.StockCopyName)),
+        "the uninstall restores the original bytes (prod safety 9)");
+    Check((await removed.Engine.ReconcileAsync(true, removedWeb, "startup", default)).Status == "patched", "uninstall: patched again");
+    var patchedDocument = File.ReadAllText(removed.Index);
+    File.Delete(Path.Combine(root, "uninstall", "data", "web-root", "index.html.pristine"));
+    Check((await removed.Engine.ReconcileAsync(false, removedWeb, "uninstall", default)).Status == "inconsistent" &&
+        File.ReadAllText(removed.Index) == patchedDocument &&
+        File.ReadAllText(Path.Combine(removedWeb, WebDocumentRenderer.StockCopyName)) == removed.Stock,
+        "an uninstall without a pristine copy writes nothing and keeps the stock copy (prod safety 9)");
+
     Console.WriteLine("PASS: real filesystem patch, URL prefix, both write failures, process death, restart, exact restore and history rows");
 }
 

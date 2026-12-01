@@ -20,9 +20,20 @@ public sealed class WebBundleInstaller(
     IApplicationPaths paths,
     ILogger<WebBundleInstaller> logger) : IHostedService
 {
+    /// <summary>The installer this server started, for the plugin's uninstall (it has no services of its own).</summary>
+    internal static WebBundleInstaller? Running { get; private set; }
+
+    /// <summary>
+    /// Puts the host's own index.html back as the plugin is removed (prod safety review 2, finding 9): the verified pristine copy
+    /// replaces the patched document. When that cannot be done, nothing is written and the recovery copies stay where they are.
+    /// </summary>
+    internal Task<TakeoverState> RestoreForUninstallAsync() =>
+        takeover.ReconcileAsync(false, (paths as IServerApplicationPaths)?.WebPath, "uninstall", CancellationToken.None);
+
     /// <inheritdoc />
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        Running = this;
         try
         {
             var configuration = Plugin.Instance?.Configuration;
