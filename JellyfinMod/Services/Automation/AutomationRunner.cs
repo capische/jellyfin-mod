@@ -409,6 +409,13 @@ public sealed class AutomationRunner(
         if (qualifying.Length == 0)
         {
             var top = eligible[0];
+            var belowScore = target.Profile.MinimumAutoScore is { } lowest && top.Evaluation.Score < lowest;
+            // The notifications bar's Available (the user, 2026-12-01, Q1 (a)): only here, where a run found releases for a title
+            // without a file and grabbed none; one row per title, not repeated (NotificationStore).
+            if (!target.OnDisk)
+                await NotificationStore.AvailableAsync(database, target.Entry, target.Episode,
+                    $"{eligible.Length} release{(eligible.Length == 1 ? "" : "s")} found · not grabbed: " +
+                    (belowScore ? "below the minimum score" : "too few seeders"), now, cancellationToken).ConfigureAwait(false);
             if (target.Profile.MinimumAutoScore is { } minimumScore && top.Evaluation.Score < minimumScore)
                 return Skip(run, target, row, AutomationReasons.BelowMinimumScore, $"Best score {top.Evaluation.Score} < {minimumScore}.", empty: true);
             return Skip(run, target, row, AutomationReasons.BelowMinimumSeeders,

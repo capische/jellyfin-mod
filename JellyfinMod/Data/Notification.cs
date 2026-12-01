@@ -1,0 +1,63 @@
+namespace JellyfinMod.Data;
+
+/// <summary>
+/// One stored row of the notifications bar (design approved by the user 2026-12-01, workspace <c>reviews/notifications/PLAN.md</c>):
+/// Ready to Watch (an import finished, one row per grab), Available (an automation run found releases it would not grab, one
+/// row per title) or System (one row per key, administrators only). New Release rows are not stored: they are the user's own
+/// New Releases, read when the list is read. Kept 30 days.
+/// </summary>
+public sealed class Notification
+{
+    /// <summary>Gets or sets the row identity.</summary>
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    /// <summary>Gets or sets <c>ready</c>, <c>available</c> or <c>system</c> (<see cref="NotificationTypes"/>).</summary>
+    public string Type { get; set; } = NotificationTypes.System;
+
+    /// <summary>Gets or sets the dedup key: <c>ready:{grab}</c>, <c>available:{entry}</c>, <c>system:{key}</c>. Unique.</summary>
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Jellyfin item the row plays or opens (the episode or the movie), if any.</summary>
+    public Guid? ItemId { get; set; }
+
+    /// <summary>Gets or sets the catalog entry (Available's release picker; Ready's and Available's access check), if any.</summary>
+    public Guid? EntryId { get; set; }
+
+    /// <summary>Gets or sets the movie's or series' name, or the System row's title.</summary>
+    public string Title { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the one line under the title.</summary>
+    public string Detail { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the Settings section a System row opens (<c>trakt</c>, <c>download</c>…), if any.</summary>
+    public string? Section { get; set; }
+
+    /// <summary>Gets or sets when it happened, in UTC. A row is new while this is after the user's seen time.</summary>
+    public DateTime CreatedAt { get; set; }
+}
+
+/// <summary>When a user last opened the notifications list: every row from before it is no longer new for that user.</summary>
+public sealed class NotificationSeen
+{
+    /// <summary>Gets or sets the Jellyfin user.</summary>
+    public Guid UserId { get; set; }
+
+    /// <summary>Gets or sets when the user last opened the list, in UTC.</summary>
+    public DateTime SeenAt { get; set; }
+}
+
+/// <summary>The kinds of notification rows.</summary>
+public static class NotificationTypes
+{
+    /// <summary>A grab finished importing and can be played.</summary>
+    public const string Ready = "ready";
+
+    /// <summary>An automation run found releases for a wanted title but grabbed none (score or seeders).</summary>
+    public const string Available = "available";
+
+    /// <summary>A note for administrators from a service of the plugin.</summary>
+    public const string System = "system";
+
+    /// <summary>An aired episode or season the user has not got yet (read from New Releases, never stored).</summary>
+    public const string Release = "release";
+}

@@ -119,6 +119,12 @@ public class ModDbContext : DbContext
     /// <summary>Gets Settings › Trakt's per-title activity, the last 30 days (Phase 13, D127).</summary>
     public DbSet<TraktActivityEntry> TraktActivity => Set<TraktActivityEntry>();
 
+    /// <summary>Gets the notifications bar's stored rows, the last 30 days (2026-12-01, nb.1).</summary>
+    public DbSet<Notification> Notifications => Set<Notification>();
+
+    /// <summary>Gets when each user last opened the notifications list (nb.1).</summary>
+    public DbSet<NotificationSeen> NotificationsSeen => Set<NotificationSeen>();
+
     /// <summary>
     /// Saves, and saves again after a pause when SQLite reported the database busy (another writer held the write lock past
     /// the busy timeout). A failed save wrote nothing and leaves every tracked change in place, so the retry is the same
@@ -442,6 +448,21 @@ public class ModDbContext : DbContext
             e.Property(x => x.Kind).HasMaxLength(8);
             e.HasIndex(x => new { x.UserId, x.ItemId, x.Direction });
             e.HasIndex(x => x.At);
+        });
+        b.Entity<Notification>(e =>
+        {
+            e.Property(x => x.Type).HasMaxLength(16);
+            e.Property(x => x.Key).HasMaxLength(200);
+            e.Property(x => x.Title).HasMaxLength(300);
+            e.Property(x => x.Detail).HasMaxLength(500);
+            e.Property(x => x.Section).HasMaxLength(64);
+            e.HasIndex(x => x.Key).IsUnique();
+            e.HasIndex(x => x.CreatedAt);
+        });
+        b.Entity<NotificationSeen>(e =>
+        {
+            e.ToTable("NotificationsSeen");
+            e.HasKey(x => x.UserId);
         });
     }
 }

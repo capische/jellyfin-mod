@@ -303,6 +303,8 @@ public sealed class GrabService(
                         GrabId = operation.Id, EpisodeId = claimedEpisode.Id, Held = held, CreatedAt = now,
                         ActiveKey = ClaimKey(claimedEpisode.Id, ClaimsVersion(pack, addVersion, held, mode))
                     });
+                // A title with a grab on its way is no longer Available in the notifications bar.
+                NotificationStore.DropAvailable(database, entry.Id);
                 try
                 {
                     await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);

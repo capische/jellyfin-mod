@@ -588,6 +588,11 @@ internal static class NewReleasesScenarios
             !third.TryGetProperty("firstSeasonNumber", out _) && !first.TryGetProperty("firstSeasonNumber", out _),
             $"A season whose listed episodes outnumber TMDB's count is not out in full: its latest aired episode is the card: {third}");
 
+        // The notifications bar (nb.1) on this host, while the viewer has releases of the last 30 days: an episode file the viewer may see, and one in a library no fixture user reads.
+        var nbShown = Native(MakeSeries("JellyfinMod NB Shown"), 2, 4, false);
+        var nbHidden = Native(MakeSeries("JellyfinMod NB Hidden", libraryC), 2, 4, false);
+        await NotificationsScenarios.RunAsync(address, dbPath, libraryId, viewer, blocked, nbShown, nbHidden);
+
         var calendar = await Read(viewer, "?limit=0&upcoming=true");
         var soon = calendar.GetProperty("upcoming").EnumerateArray().ToArray();
         Assert(calendar.GetProperty("items").GetArrayLength() == 3 && soon.Length == 3 &&

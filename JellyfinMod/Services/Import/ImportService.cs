@@ -1158,6 +1158,9 @@ public sealed class ImportService(
         await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
         await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
         logger.LogInformation("Import {Operation} completed: bound as native item {Item}", operation.Id, nativeItemId);
+        // The notifications bar's Ready to Watch, once the import is committed (it never throws); before the clients are told, so
+        // the list they read again holds it.
+        await NotificationStore.ReadyAsync(database, operation, nativeItemId, logger).ConfigureAwait(false);
         TellClients(operation, nativeItemId);
         // The imported title's ratings are fetched within seconds when they are due (user decision 8); this only wakes the
         // background fetcher, after the import's own transaction has committed.

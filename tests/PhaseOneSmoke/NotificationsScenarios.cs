@@ -1,0 +1,196 @@
+using System.Net;
+using System.Text.Json;
+using Jellyfin.Database.Implementations.Entities;
+using JellyfinMod.Data;
+using JellyfinMod.Services;
+using MediaBrowser.Controller.Entities;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+
+/// <summary>
+/// The notifications bar (nb.1) over the New Releases host (a real Kestrel host: production MVC, authentication, serialization and
+/// SQLite migrations): the stored kinds written through the plugin's own NotificationStore, the user's New Releases read at list
+/// time, who sees what (administrators, library access, an item's own rules), Seen, the dedup keys, the 30-day prune and the cap.
+/// </summary>
+internal static class NotificationsScenarios
+{
+    public static async Task RunAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked,
+        BaseItem shown, BaseItem hidden)
+    {
+        await RunCoreAsync(address, dbPath, libraryId, viewer, blocked, shown, hidden);
+
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases read at list time, Ready to Watch, Available and System written through the store, administrators only for Available and System, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
+    }
+
+    private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, BaseItem shown, BaseItem hidden)
+    {
+        using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
+        using (var refused = await anonymous.GetAsync("/JellyfinMod/Notifications"))
+            Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous list gets 401");
+        using (var refused = await anonymous.PostAsync("/JellyfinMod/Notifications/Seen", null))
+            Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous Seen gets 401");
+
+        HttpClient Client(User user, bool admin)
+        {
+            var client = new HttpClient { BaseAddress = new Uri(address) };
+            client.DefaultRequestHeaders.Add("X-Smoke-User", user.Id.ToString());
+            if (admin) client.DefaultRequestHeaders.Add("X-Smoke-Role", "admin");
+            return client;
+        }
+
+        async Task<JsonElement> List(User user, bool admin = false)
+        {
+            using var client = Client(user, admin);
+            using var response = await client.GetAsync("/JellyfinMod/Notifications");
+            var body = await response.Content.ReadAsStringAsync();
+            Assert(response.StatusCode == HttpStatusCode.OK, $"The list answers: {(int)response.StatusCode} {body}");
+            return JsonDocument.Parse(body).RootElement.Clone();
+        }
+
+        async Task Seen(User user)
+        {
+            using var client = Client(user, false);
+            using var response = await client.PostAsync("/JellyfinMod/Notifications/Seen", null);
+            Assert(response.StatusCode == HttpStatusCode.NoContent, $"Seen answers 204: {(int)response.StatusCode}");
+        }
+
+        static string[] Types(JsonElement list) => list.GetProperty("items").EnumerateArray().Select(row => row.GetProperty("type").GetString()!).ToArray();
+
+        // New Releases: every card of the viewer's own, each dated by its air date, all new before any Seen.
+        JsonElement cards;
+        using (var client = Client(viewer, false))
+            cards = JsonDocument.Parse(await client.GetStringAsync("/JellyfinMod/Home/NewReleases?limit=0&upcoming=true")).RootElement.Clone();
+        var recent = cards.GetProperty("items").EnumerateArray()
+            .Select(card => card.GetProperty("itemId").GetString()!.Replace("-", "", StringComparison.Ordinal)).Order().ToArray();
+        var first = await List(viewer);
+        var releases = first.GetProperty("items").EnumerateArray().Where(row => row.GetProperty("type").GetString() == "release").ToArray();
+        Assert(recent.Length > 0 && releases.Select(row => row.GetProperty("id").GetString()!["release:".Length..]).Order().SequenceEqual(recent) &&
+            releases.All(row => row.GetProperty("isNew").GetBoolean() && row.GetProperty("release").GetProperty("seriesName").GetString() == row.GetProperty("title").GetString()) &&
+            first.GetProperty("newCount").GetInt32() == first.GetProperty("items").GetArrayLength(),
+            $"The list holds every card of the viewer's New Releases, each with its card, all new before the list was ever opened: {first} (cards {cards})");
+
+        // The stored kinds, written through the plugin's own store.
+        Guid entryId = Guid.NewGuid(), episodeId = Guid.NewGuid(), hiddenEntry = Guid.NewGuid(), hiddenEpisode = Guid.NewGuid(), grab = Guid.NewGuid();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            foreach (var (id, episode, title) in new[] { (entryId, episodeId, "JellyfinMod NB Shown"), (hiddenEntry, hiddenEpisode, "JellyfinMod NB Hidden") })
+            {
+                database.Entries.Add(new Entry
+                {
+                    Id = id, MediaType = "series", TmdbId = id == entryId ? 9801 : 9802, Title = title, TargetLibraryId = libraryId, Monitored = true,
+                    MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", 9801, title, null, null, null, null, null, null, false, null, null,
+                        [], [], [], EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: "Returning Series"))
+                });
+                database.Episodes.Add(new JellyfinMod.Data.Episode { Id = episode, EntryId = id, TmdbId = 980101, SeasonNumber = 2, EpisodeNumber = 4, Title = "University" });
+            }
+
+            database.Notifications.Add(new Notification
+            {
+                Type = NotificationTypes.System, Key = "system:old", Title = "JellyfinMod NB Old", Detail = "", CreatedAt = DateTime.UtcNow.AddDays(-31)
+            });
+            await database.SaveChangesAsync();
+        }
+
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await NotificationStore.ReadyAsync(database, new ImportOperation { Id = Guid.NewGuid(), GrabId = grab, EntryId = entryId, EpisodeId = episodeId,
+                VersionLabel = "720p", SourceLogicalBytes = 600_000_000 }, shown.Id, NullLogger.Instance);
+            // The same grab again (a pack's next episode): the one row is written again, not a second.
+            await NotificationStore.ReadyAsync(database, new ImportOperation { Id = Guid.NewGuid(), GrabId = grab, EntryId = entryId, EpisodeId = episodeId,
+                VersionLabel = "1080p", SourceLogicalBytes = 1_200_000_000 }, shown.Id, NullLogger.Instance);
+            await NotificationStore.ReadyAsync(database, new ImportOperation { Id = Guid.NewGuid(), GrabId = Guid.NewGuid(), EntryId = hiddenEntry, EpisodeId = hiddenEpisode,
+                VersionLabel = "1080p" }, hidden.Id, NullLogger.Instance);
+            var entry = await database.Entries.AsNoTracking().SingleAsync(value => value.Id == entryId);
+            var episode = await database.Episodes.AsNoTracking().SingleAsync(value => value.Id == episodeId);
+            await NotificationStore.AvailableAsync(database, entry, episode, "3 releases found · not grabbed: too few seeders", DateTime.UtcNow, default);
+            // The same title in the same run, and in the next: not added again.
+            await NotificationStore.AvailableAsync(database, entry, null, "2 releases found · not grabbed: below the minimum score", DateTime.UtcNow, default);
+            await database.SaveChangesAsync();
+            await NotificationStore.AvailableAsync(database, entry, null, "1 release found · not grabbed: below the minimum score", DateTime.UtcNow, default);
+            await database.SaveChangesAsync();
+            await NotificationStore.SystemAsync(database, "nb-test", "JellyfinMod NB First", "First", "trakt");
+            await NotificationStore.SystemAsync(database, "nb-test", "JellyfinMod NB System", "Replaced", "trakt");
+        }
+
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var stored = await database.Notifications.AsNoTracking().ToListAsync();
+            Assert(stored.Count == 4 && stored.Count(row => row.Key == "ready:" + grab.ToString("N")) == 1 &&
+                stored.Count(row => row.Type == NotificationTypes.Available) == 1 && stored.Count(row => row.Type == NotificationTypes.System) == 1 &&
+                stored.All(row => row.Key != "system:old"),
+                $"One row per key (a grab, a title, a System key) and the row older than 30 days pruned by the writes: {string.Join(", ", stored.Select(row => row.Key))}");
+            var ready = stored.Single(row => row.Key == "ready:" + grab.ToString("N"));
+            Assert(ready.Detail == "S2:E4 · University · 1080p, 1.2 GB" && ready.ItemId == shown.Id && ready.Title == "JellyfinMod NB Shown",
+                $"Ready to Watch names the episode, its quality and size, and plays the imported item: {ready.Detail}");
+            var available = stored.Single(row => row.Type == NotificationTypes.Available);
+            Assert(available.Detail == "S2:E4 · 3 releases found · not grabbed: too few seeders",
+                $"Available keeps its first reason, not repeated by later runs: {available.Detail}");
+            var system = stored.Single(row => row.Type == NotificationTypes.System);
+            Assert(system.Title == "JellyfinMod NB System" && system.Detail == "Replaced" && system.Section == "trakt",
+                $"System is replaced by the same key: {system.Title} {system.Detail}");
+        }
+
+        var plain = await List(viewer);
+        Assert(Types(plain).Count(type => type == "ready") == 1 && !Types(plain).Contains("available") && !Types(plain).Contains("system"),
+            $"A user who is not an administrator sees Ready to Watch for what they may see, and no Available or System: {plain}");
+        var readyRow = plain.GetProperty("items").EnumerateArray().Single(row => row.GetProperty("type").GetString() == "ready");
+        Assert(Guid.Parse(readyRow.GetProperty("itemId").GetString()!) == shown.Id && readyRow.GetProperty("itemType").GetString() == "Episode" &&
+            readyRow.GetProperty("isNew").GetBoolean() && readyRow.GetProperty("imageType").GetString() == "Backdrop",
+            $"The Ready row names its item, its kind and its picture (an episode without a still shows its series' backdrop): {readyRow}");
+        var admin = await List(viewer, admin: true);
+        Assert(Types(admin).Count(type => type == "ready") == 1 && Types(admin).Contains("available") && Types(admin).Contains("system"),
+            $"An administrator also sees Available and System, and still no Ready row for an item outside their libraries: {admin}");
+        var stranger = await List(blocked, admin: true);
+        Assert(!Types(stranger).Contains("ready") && !Types(stranger).Contains("available") && Types(stranger).Contains("system"),
+            $"An administrator without the library sees neither its Ready nor its Available row: {stranger}");
+
+        await Seen(viewer);
+        var seen = await List(viewer, admin: true);
+        Assert(seen.GetProperty("newCount").GetInt32() == 0 && seen.GetProperty("items").EnumerateArray().All(row => !row.GetProperty("isNew").GetBoolean()),
+            $"After Seen nothing is new for that user: {seen}");
+        Assert((await List(blocked, admin: true)).GetProperty("newCount").GetInt32() > 0, "Seen is per user");
+        await using (var database = new ModDbContext(dbPath))
+            await NotificationStore.SystemAsync(database, "nb-test", "JellyfinMod NB System", "Again", "trakt");
+        var again = await List(viewer, admin: true);
+        Assert(again.GetProperty("newCount").GetInt32() == 1 && again.GetProperty("items")[0].GetProperty("type").GetString() == "system",
+            $"A System row written again with its key is new again, at the top: {again}");
+
+        // A grab admitted for the title drops its Available row.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            NotificationStore.DropAvailable(database, entryId);
+            await database.SaveChangesAsync();
+        }
+
+        Assert(!Types(await List(viewer, admin: true)).Contains("available"), "A grab's admission drops the title's Available row");
+
+        // At most 50 rows, newest first.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            for (var index = 0; index < 60; index++)
+                database.Notifications.Add(new Notification
+                {
+                    Type = NotificationTypes.System, Key = "system:nb-cap-" + index, Title = "JellyfinMod NB Cap", Detail = "", CreatedAt = DateTime.UtcNow.AddMinutes(-index)
+                });
+            await database.SaveChangesAsync();
+        }
+
+        var capped = await List(viewer, admin: true);
+        var times = capped.GetProperty("items").EnumerateArray().Select(row => row.GetProperty("createdAt").GetDateTime()).ToArray();
+        Assert(times.Length == 50 && times.SequenceEqual(times.OrderByDescending(time => time)), $"The list holds at most 50 rows, newest first: {times.Length}");
+
+        await using (var database = new ModDbContext(dbPath))
+        {
+            database.Notifications.RemoveRange(database.Notifications);
+            database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
+            database.Episodes.RemoveRange(database.Episodes.Where(episode => episode.EntryId == entryId || episode.EntryId == hiddenEntry));
+            database.Entries.RemoveRange(database.Entries.Where(entry => entry.Id == entryId || entry.Id == hiddenEntry));
+            await database.SaveChangesAsync();
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}

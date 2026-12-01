@@ -42,6 +42,9 @@ public sealed class DatabaseInitializer(
             if (interrupted > 0)
                 logger.LogWarning("JellyfinMod marked {Count} unfinished reconciliation runs as interrupted", interrupted);
             await ReconciliationRunHistory.PruneAsync(database, cancellationToken).ConfigureAwait(false);
+            // The notifications bar keeps 30 days; its writes prune too, so this only catches a server that wrote nothing lately.
+            await JellyfinMod.Services.NotificationStore.PruneAsync(database, DateTime.UtcNow, cancellationToken).ConfigureAwait(false);
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             var quarantined = await database.Entries.CountAsync(entry => entry.TargetLibraryId == null ||
                 (entry.MetadataJson == null && entry.JellyfinItemId == null), cancellationToken).ConfigureAwait(false);
             if (quarantined > 0)
