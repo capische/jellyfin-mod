@@ -97,6 +97,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<RetentionEventListener>());
         // The Trakt indicator (P7.Q16): the host's plugin list, and a listener of its own for Trakt's history imports.
         services.AddSingleton<TraktPluginState>();
+        // Before anything that makes a placeholder: the Trakt plugin never sends one (prod safety review 2, finding 1).
+        services.AddSingleton<IHostedService, TraktPlaceholderGuard>();
         services.AddSingleton<IHostedService, TraktObservationListener>();
         // Missed watches to Trakt (Phase 13): JellyfinMod decides when the Trakt plugin's own export runs.
         services.AddSingleton<TraktActivityLog>();

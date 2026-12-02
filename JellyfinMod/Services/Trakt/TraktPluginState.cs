@@ -65,7 +65,8 @@ public sealed record TraktLink(Guid UserId, bool Linked, bool ReconnectNeeded, D
 
 /// <summary>
 /// Reads the host's own plugin list and scheduled tasks for the stock Trakt plugin, and (Phase 13, user decision Q2) the
-/// plugin's per-user link state read-only. JellyfinMod never calls Trakt for the plugin; it reads a token's value for one
+/// plugin's per-user link state. It writes one thing there, the placeholder exclusion (<see cref="ExcludePlaceholders"/>).
+/// JellyfinMod never calls Trakt for the plugin; it reads a token's value for one
 /// call only, the linked account's profile (decision D49, <see cref="ReadProfileAccess"/>), on the server.
 /// </summary>
 public sealed class TraktPluginState(IPluginManager plugins, ITaskManager tasks, ILogger<TraktPluginState> logger)
@@ -229,6 +230,57 @@ public sealed class TraktPluginState(IPluginManager plugins, ITaskManager tasks,
         {
             logger.LogDebug(error, "JellyfinMod could not read the Trakt plugin's links; they are reported unknown");
             return null;
+        }
+    }
+
+    private readonly object _exclusionGate = new();
+    private bool _exclusionUnsaved;
+
+    /// <summary>
+    /// Puts <see cref="Placeholders.PlaceholderItems.Scheme"/> in every Trakt user's excluded locations where it is missing, and
+    /// saves the Trakt plugin's settings when that changed one; the only thing the plugin writes there. Every loaded copy counts,
+    /// one disabled until the next restart included, as it still sends. True when no loaded copy would send a placeholder; false
+    /// when one's settings do not have the shape of v31 to v33 or could not be saved.
+    /// </summary>
+    public bool ExcludePlaceholders()
+    {
+        lock (_exclusionGate)
+        {
+            try
+            {
+                foreach (var plugin in plugins.Plugins.ToArray().Where(candidate => candidate.Id == PluginId && candidate.Instance is not null))
+                {
+                    if (plugin.Instance is not IHasPluginConfiguration configured || configured.Configuration is not { } configuration ||
+                        configuration.GetType().GetProperty("TraktUsers", BindingFlags.Public | BindingFlags.Instance)?.GetValue(configuration)
+                            is not IEnumerable users)
+                        return false;
+                    var changed = 0;
+                    foreach (var user in users)
+                    {
+                        if (user is null) continue;
+                        var property = user.GetType().GetProperty("LocationsExcluded", BindingFlags.Public | BindingFlags.Instance);
+                        if (property is null || property.PropertyType != typeof(string[]) || !property.CanWrite) return false;
+                        var current = property.GetValue(user) as string[] ?? [];
+                        if (current.Contains(Placeholders.PlaceholderItems.Scheme, StringComparer.OrdinalIgnoreCase)) continue;
+                        property.SetValue(user, current.Append(Placeholders.PlaceholderItems.Scheme).ToArray());
+                        changed++;
+                    }
+
+                    if (changed == 0 && !_exclusionUnsaved) continue;
+                    // Excluded in memory already; a save that fails is tried again at the next check.
+                    _exclusionUnsaved = true;
+                    configured.UpdateConfiguration(configuration);
+                    _exclusionUnsaved = false;
+                    logger.LogInformation("JellyfinMod excluded its placeholders from the Trakt plugin for {Count} user(s)", changed);
+                }
+
+                return true;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                logger.LogDebug("JellyfinMod could not update the Trakt plugin's excluded locations: {Error}", error.GetType().Name);
+                return false;
+            }
         }
     }
 

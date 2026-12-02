@@ -42,6 +42,18 @@ public static class PlaceholderItems
     public const string Scheme = "jellyfinmod://";
 
     /// <summary>
+    /// Answers whether a placeholder may be made now; null allows it. The stock Trakt plugin must have been told to
+    /// leave placeholders out first (<see cref="Trakt.TraktPlaceholderGuard"/>).
+    /// </summary>
+    internal static Func<bool>? MayCreate { get; set; }
+
+    private static void RequireCreatable()
+    {
+        if (MayCreate?.Invoke() == false)
+            throw new InvalidOperationException("The Trakt plugin could not be told to leave placeholders out.");
+    }
+
+    /// <summary>
     /// The line a placeholder item's overview starts with, then a blank line and the title's own overview (user, 2026-10-19): native
     /// apps show a placeholder as an ordinary item, and this is all they are told. The web app removes it (it shows its own marks).
     /// </summary>
@@ -189,6 +201,7 @@ public static class PlaceholderItems
         var path = SeriesPath(libraryId, info.TmdbId);
         var id = library.GetNewItemId(path, typeof(Series));
         if (Stored(library, id) is Series existing) return existing;
+        RequireCreatable();
         var series = new Series
         {
             Id = id, Path = path, Name = info.Title, ProductionYear = info.Year, Overview = info.Overview, PremiereDate = info.PremiereDate
@@ -208,6 +221,7 @@ public static class PlaceholderItems
         var path = MoviePath(libraryId, info.TmdbId);
         var id = library.GetNewItemId(path, typeof(Movie));
         if (Stored(library, id) is Movie existing) return existing;
+        RequireCreatable();
         var movie = new Movie
         {
             Id = id, Path = path, Name = info.Title, ProductionYear = info.Year, Overview = info.Overview, PremiereDate = info.PremiereDate,
@@ -259,6 +273,7 @@ public static class PlaceholderItems
         var path = EpisodePath(series.Id, info.Season, info.Episode);
         var id = library.GetNewItemId(path, typeof(JellyfinEpisode));
         if (Stored(library, id) is JellyfinEpisode existing) return existing;
+        RequireCreatable();
         var episode = new JellyfinEpisode
         {
             Id = id, Path = path, Name = string.IsNullOrWhiteSpace(info.Title) ? null : info.Title, Overview = info.Overview,
