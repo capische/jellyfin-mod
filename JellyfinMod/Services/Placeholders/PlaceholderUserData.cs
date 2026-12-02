@@ -21,9 +21,12 @@ namespace JellyfinMod.Services.Placeholders;
 /// keep saying so until the server restarts. <c>/Items/{id}</c> (<c>GetUserData</c>, no cache) and the played and favourite
 /// filters (SQL) are right throughout.</para>
 /// <para>The remedy: once a new movie or episode's first refresh has saved it, and only when it then holds stored user data
-/// (which a brand-new item never does: such rows exist only when Jellyfin re-attached them), each such user's data is saved
-/// again, unchanged, through <c>IUserDataManager.SaveUserData</c>, the one public call that replaces the cache entry. It
-/// writes the same rows. The save is marked <see cref="IsResaving"/> on its thread and uses
+/// (which a brand-new item never does: such rows exist only when Jellyfin re-attached them), each such user's cached answer is
+/// compared with the rows as stored now (prod safety review 2, finding 2). When they agree, which is nearly always, nothing is
+/// written. When the cache is stale, the stored value just read goes through <c>IUserDataManager.SaveUserData</c>, the one public
+/// call that replaces the cache entry. Never a snapshot read earlier: a Trakt import or a play saved through another instance of
+/// the item since then stays. What is left is the instant between that read and that save. The save is marked
+/// <see cref="IsResaving"/> on its thread and uses
 /// <see cref="UserDataSaveReason.UpdateUserData"/>: the plugin's retention listener skips it (no completion is ever recorded
 /// from it), the Trakt plugin acts only on <c>TogglePlayed</c>, the plugin's Trakt indicator only on <c>Import</c>; InfuseSync
 /// records the item as changed, which only makes Infuse read its data again.</para>
@@ -38,7 +41,7 @@ public static class PlaceholderUserData
 
     /// <summary>
     /// Saves one user's data of an item with <see cref="UserDataSaveReason.UpdateUserData"/> under the quiet flag, as
-    /// <see cref="Resave"/> does: the retention listener records no completion from it and the Trakt plugin sends nothing (the
+    /// <see cref="RefreshCache"/> does: the retention listener records no completion from it and the Trakt plugin sends nothing (the
     /// watched restore, P1.FU27).
     /// </summary>
     public static void SaveQuietly(IUserDataManager userData, Jellyfin.Database.Implementations.Entities.User user, BaseItem item,
@@ -118,39 +121,41 @@ public static class PlaceholderUserData
     public static bool IsCandidate(BaseItem item) => item is Movie or Episode && item.Path is { Length: > 0 };
 
     /// <summary>
-    /// Saves each user's stored data of <paramref name="item"/> again, unchanged, so Jellyfin's per-user cache holds it. Only
-    /// users with stored data are touched. Returns how many were saved; never throws.
+    /// Makes Jellyfin's per-user cache of an item agree with what is stored, for each user with stored rows. Nothing is written for
+    /// a user whose cached answer already agrees. Returns how many were refreshed; never throws.
     /// </summary>
-    public static int Resave(IUserDataManager userData, IUserManager users, BaseItem item, ILogger logger)
+    public static int RefreshCache(IUserDataManager userData, IUserManager users, ILibraryManager library, Guid itemId, ILogger logger)
     {
-        var saved = 0;
+        var refreshed = 0;
         try
         {
-            var owners = (item.UserData ?? []).Where(row => row.ItemId == item.Id).Select(row => row.UserId).Distinct().ToArray();
-            foreach (var userId in owners)
+            if (StoredUserData.TryItem(library, itemId, out var listed, out _) != StoredRead.Found || listed is null) return 0;
+            foreach (var userId in (listed.UserData ?? []).Where(row => row.ItemId == itemId).Select(row => row.UserId).Distinct().ToArray())
             {
-                if (users.GetUserById(userId) is not { } user || userData.GetUserData(user, item) is not { } data) continue;
-                _resaving = true;
-                try
-                {
-                    userData.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserData, CancellationToken.None);
-                    saved++;
-                }
-                finally
-                {
-                    _resaving = false;
-                }
+                if (users.GetUserById(userId) is not { } user) continue;
+                // A miss is filled from the fresh instance's own rows, so it agrees; a hit is what list answers give now.
+                if (!userData.GetUserDataBatch([listed], user).TryGetValue(itemId, out var cached)) continue;
+                // Read again for each user, right before the one write that can follow.
+                if (StoredUserData.TryItem(library, itemId, out var fresh, out _) != StoredRead.Found || fresh is null) return refreshed;
+                if (userData.GetUserData(user, fresh) is not { } stored || SameData(cached, stored)) continue;
+                SaveQuietly(userData, user, library.GetItemById(itemId) ?? fresh, stored, CancellationToken.None);
+                refreshed++;
             }
 
-            if (saved > 0)
+            if (refreshed > 0)
                 logger.LogInformation("JellyfinMod refreshed Jellyfin's cached user data of new item {Item} for {Count} user(s) after Jellyfin re-attached it",
-                    item.Id, saved);
+                    itemId, refreshed);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            logger.LogWarning("JellyfinMod could not refresh the cached user data of item {Item}: {Error}", item.Id, error.Message);
+            logger.LogWarning("JellyfinMod could not refresh the cached user data of item {Item}: {Error}", itemId, error.Message);
         }
 
-        return saved;
+        return refreshed;
     }
+
+    private static bool SameData(UserItemData left, UserItemData right) =>
+        left.Played == right.Played && left.PlayCount == right.PlayCount && left.LastPlayedDate == right.LastPlayedDate &&
+        left.PlaybackPositionTicks == right.PlaybackPositionTicks && left.IsFavorite == right.IsFavorite && left.Rating == right.Rating &&
+        left.Likes == right.Likes && left.AudioStreamIndex == right.AudioStreamIndex && left.SubtitleStreamIndex == right.SubtitleStreamIndex;
 }

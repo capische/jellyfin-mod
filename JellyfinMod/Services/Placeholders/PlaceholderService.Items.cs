@@ -324,7 +324,7 @@ public sealed partial class PlaceholderService
         try
         {
             await item.ReattachUserDataAsync(cancellationToken).ConfigureAwait(false);
-            if (userData is not null && users is not null) PlaceholderUserData.Resave(userData, users, item, logger);
+            if (userData is not null && users is not null) PlaceholderUserData.RefreshCache(userData, users, library, item.Id, logger);
         }
         catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
         {

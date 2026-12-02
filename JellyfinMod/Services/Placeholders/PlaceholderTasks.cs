@@ -120,7 +120,7 @@ public sealed class PlaceholderItemListener(ILibraryManager library, Reconciliat
                         if (item.DateLastRefreshed != DateTime.MinValue && fresh.TryRemove(id, out _))
                         {
                             if (PlaceholderItems.IsOwn(item)) await item.ReattachUserDataAsync(cancellationToken).ConfigureAwait(false);
-                            if (userData is not null && users is not null) PlaceholderUserData.Resave(userData, users, item, logger);
+                            if (userData is not null && users is not null) PlaceholderUserData.RefreshCache(userData, users, library, id, logger);
                         }
 
                         // Saving fires this listener again, which then finds the overview right and queues nothing.
