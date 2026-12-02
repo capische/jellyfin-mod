@@ -4,7 +4,7 @@ namespace JellyfinMod.Data;
 /// One stored row of the notifications bar (design approved by the user 2026-12-01, workspace <c>reviews/notifications/PLAN.md</c>):
 /// Ready to Watch (an import finished, one row per grab), Available (an automation run found releases it would not grab, one
 /// row per title) or System (one row per key, administrators only). New Release rows are not stored: they are the user's own
-/// New Releases, read when the list is read. Kept 30 days.
+/// New Releases aired in the last 30 days, read when the list is read. Kept 30 days.
 /// </summary>
 public sealed class Notification
 {

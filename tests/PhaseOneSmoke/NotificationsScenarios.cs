@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Jellyfin.Database.Implementations.Entities;
@@ -19,7 +20,7 @@ internal static class NotificationsScenarios
     {
         await RunCoreAsync(address, dbPath, libraryId, viewer, blocked, shown, hidden);
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases read at list time, Ready to Watch, Available and System written through the store, administrators only for Available and System, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and System, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
     }
 
     private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, BaseItem shown, BaseItem hidden)
@@ -56,18 +57,25 @@ internal static class NotificationsScenarios
 
         static string[] Types(JsonElement list) => list.GetProperty("items").EnumerateArray().Select(row => row.GetProperty("type").GetString()!).ToArray();
 
-        // New Releases: every card of the viewer's own, each dated by its air date, all new before any Seen.
+        // New Releases: the cards of the viewer's own that aired in the last 30 days, each dated by its air date, all new before any
+        // Seen. The fixture's third card (NewReleasesScenarios' renumbered show) aired 40 days ago and is not listed.
         JsonElement cards;
         using (var client = Client(viewer, false))
             cards = JsonDocument.Parse(await client.GetStringAsync("/JellyfinMod/Home/NewReleases?limit=0&upcoming=true")).RootElement.Clone();
-        var recent = cards.GetProperty("items").EnumerateArray()
-            .Select(card => card.GetProperty("itemId").GetString()!.Replace("-", "", StringComparison.Ordinal)).Order().ToArray();
+        var since = DateTime.UtcNow.Date.AddDays(-30);
+        var aired = cards.GetProperty("items").EnumerateArray().ToLookup(
+            card => DateTime.ParseExact(card.GetProperty("airDate").GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture) >= since,
+            card => card.GetProperty("itemId").GetString()!.Replace("-", "", StringComparison.Ordinal));
+        var recent = aired[true].Order().ToArray();
         var first = await List(viewer);
         var releases = first.GetProperty("items").EnumerateArray().Where(row => row.GetProperty("type").GetString() == "release").ToArray();
-        Assert(recent.Length > 0 && releases.Select(row => row.GetProperty("id").GetString()!["release:".Length..]).Order().SequenceEqual(recent) &&
+        var listed = releases.Select(row => row.GetProperty("id").GetString()!["release:".Length..]).Order().ToArray();
+        Assert(recent.Length > 0 && aired[false].Any(), $"The fixture holds a card aired in the last 30 days and an older one: {cards}");
+        Assert(!listed.Intersect(aired[false]).Any(), $"A release aired more than 30 days ago is not listed: {first} (cards {cards})");
+        Assert(listed.SequenceEqual(recent) &&
             releases.All(row => row.GetProperty("isNew").GetBoolean() && row.GetProperty("release").GetProperty("seriesName").GetString() == row.GetProperty("title").GetString()) &&
             first.GetProperty("newCount").GetInt32() == first.GetProperty("items").GetArrayLength(),
-            $"The list holds every card of the viewer's New Releases, each with its card, all new before the list was ever opened: {first} (cards {cards})");
+            $"The list holds the cards of the viewer's New Releases aired in the last 30 days, each with its card, all new before the list was ever opened: {first} (cards {cards})");
 
         // The stored kinds, written through the plugin's own store.
         Guid entryId = Guid.NewGuid(), episodeId = Guid.NewGuid(), hiddenEntry = Guid.NewGuid(), hiddenEpisode = Guid.NewGuid(), grab = Guid.NewGuid();

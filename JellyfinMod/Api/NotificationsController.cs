@@ -20,9 +20,9 @@ namespace JellyfinMod.Api;
 /// <summary>
 /// The notifications bar (nb.1, design approved by the user 2026-12-01; workspace <c>reviews/notifications/PLAN.md</c>). The list is
 /// read for the signed-in user only: Ready to Watch rows the user may see (library access and the item's own rules), Available and
-/// System rows for administrators only (all three kept 30 days), and every card of the user's own New Releases, each dated by its
-/// air date, until the user plays or downloads it as on the New Releases page (the plan's table, approved 2026-12-01). Opening
-/// the list (<c>POST Seen</c>) makes every row so far no longer new. No per-row read state, no dismiss.
+/// System rows for administrators only (all three kept 30 days), and the cards of the user's own New Releases that aired in the
+/// last 30 days (the user's decision), each dated by its air date, until it is older or the user plays or downloads it as on the
+/// New Releases page. Opening the list (<c>POST Seen</c>) makes every row so far no longer new. No per-row read state, no dismiss.
 /// </summary>
 [ApiController, Authorize, Route("JellyfinMod/Notifications")]
 public sealed class NotificationsController(
@@ -34,7 +34,7 @@ public sealed class NotificationsController(
     IAuthorizationService authorization,
     ILogger<NotificationsController> logger) : ControllerBase
 {
-    /// <summary>The newest rows (stored ones of the last 30 days, every New Releases card), at most 50, and how many are new.</summary>
+    /// <summary>The newest rows (stored ones and New Releases cards of the last 30 days), at most 50, and how many are new.</summary>
     [HttpGet]
     public async Task<ActionResult<NotificationsResult>> List(CancellationToken cancellationToken)
     {
@@ -77,6 +77,7 @@ public sealed class NotificationsController(
             // New by its air date: a release learnt of after it aired shows in the list but does not light the bell (the plan's cost).
             if (!DateTime.TryParseExact(card.AirDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var aired)) continue;
+            if (aired < cutoff.Date) continue;
             rows.Add(new NotificationRow("release:" + card.ItemId.ToString("N"), NotificationTypes.Release, card.SeriesName, string.Empty,
                 aired, aired > seenAt) { ItemId = card.OpenItemId ?? card.ItemId, SeriesId = card.SeriesId, Release = card });
         }
