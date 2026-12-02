@@ -696,13 +696,16 @@ public sealed class ImportService(
                 operation.UpdatedAt = Now;
                 await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
 
-                var created = new List<string>();
+                // Only a folder this attempt provably made (mkdir succeeded here) is ever removed again; one another process
+                // made meanwhile is used and kept (prod safety review 2, finding 8).
+                var created = new List<(string Path, string Identity)>();
                 try
                 {
                     foreach (var directory in plan.MissingDirectories)
                     {
-                        Directory.CreateDirectory(directory);
-                        created.Add(directory);
+                        if (files.CreateOwnDirectory(directory, out var existed) is { } identity) created.Add((directory, identity));
+                        else if (!existed && !Directory.Exists(directory))
+                            throw new IOException("The folder " + directory + " could not be created.");
                     }
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -736,7 +739,7 @@ public sealed class ImportService(
 
                 // The host's watcher reports the topmost folder this link created; its refresher groups this import
                 // under that folder, or under the file when the folders already existed (P5.I5 scan wait).
-                operation.RefreshAnchorPath = created.Count > 0 ? created[0] : plan.Path;
+                operation.RefreshAnchorPath = created.Count > 0 ? created[0].Path : plan.Path;
                 await MarkLinkedAsync(operation, linked).ConfigureAwait(false);
                 SwapPlaceholders(operation, episode);
                 logger.LogInformation("Import {Operation} hardlinked the download into library {Library}", operation.Id,
@@ -776,10 +779,10 @@ public sealed class ImportService(
         await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
-    private void RemoveCreated(List<string> created)
+    private void RemoveCreated(List<(string Path, string Identity)> created)
     {
-        // Only folders this attempt created, deepest first, and only while they are still empty.
-        for (var index = created.Count - 1; index >= 0; index--) files.RemoveEmptyDirectory(created[index]);
+        // Only folders this attempt created, deepest first, and only while they are still the same folder and empty.
+        for (var index = created.Count - 1; index >= 0; index--) files.RemoveOwnDirectory(created[index].Path, created[index].Identity);
     }
 
     /// <summary>

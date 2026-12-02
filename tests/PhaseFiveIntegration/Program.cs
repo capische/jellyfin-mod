@@ -914,9 +914,52 @@ internal static partial class Phase5
         Assert(blockedD.Reason == ImportReasons.CrossFilesystem && LibraryFiles(world).SequenceEqual(libraryFilesBefore) &&
             !Directory.Exists(Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]")),
             "A download on another mount is blocked as cross_filesystem; nothing is copied or created in the library");
-        // Restoring the single-mount layout and pressing Retry succeeds.
+        // Prod safety review 2, finding 8: back on one mount, another organizer makes the movie's folder, which this process may not
+        // write, after the import planned it as missing and before the import makes it. The import does not take it for its own:
+        // the link fails and the empty folder stays. The library lease holds the retried import at its link step; a write lock on
+        // the database then holds it after it planned the folder and before it records the destination, while the other process
+        // makes the folder.
         transmission.Torrents[hashD].DownloadDir = downloadDirD;
         transmission.Progress(hashD, 1.0);
+        var crossFolder = Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]");
+        var writer = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+        await writer.OpenAsync();
+        Task racedTick;
+        var movieLease = await host.Service<ReconciliationLibraryLock>().AcquireAsync(world.Movies.Id, CancellationToken.None);
+        try
+        {
+            await ReadAsync(await admin.PostAsync($"/JellyfinMod/Imports/{blockedD.Id}/Retry", null), 202, "Administrator retries the import");
+            racedTick = Tick();
+            await WaitAsync(async () => (await ImportFor(dbPath, grabD)).State == ImportStates.Linking ? true : (bool?)null,
+                "The retried import reaches its link step and waits for the library");
+            await using var begin = writer.CreateCommand();
+            begin.CommandText = "BEGIN IMMEDIATE";
+            await begin.ExecuteNonQueryAsync();
+        }
+        finally
+        {
+            await movieLease.DisposeAsync();
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        Assert(!Directory.Exists(crossFolder), "Precondition: the import has not made the folder yet");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Phase 5 runs on Linux");
+        Directory.CreateDirectory(crossFolder, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        await using (var commit = writer.CreateCommand())
+        {
+            commit.CommandText = "COMMIT";
+            await commit.ExecuteNonQueryAsync();
+        }
+
+        await writer.DisposeAsync();
+        await racedTick;
+        var racedD = await BlockedAsync(dbPath, grabD, Tick);
+        Assert(racedD.Reason == ImportReasons.DestinationNotWritable && Directory.Exists(crossFolder),
+            $"A folder another process made while the import planned it is used and never removed by the import's recovery (prod safety 8): " +
+            $"{racedD.State}/{racedD.Reason}, folder kept {Directory.Exists(crossFolder)}");
+        Directory.Delete(crossFolder);
+
+        // On the single-mount layout, with nothing in the way, pressing Retry succeeds.
         Assert((await ordinary.PostAsync($"/JellyfinMod/Imports/{blockedD.Id}/Retry", null)).StatusCode == HttpStatusCode.Forbidden,
             "Ordinary users cannot retry");
         await ReadAsync(await admin.PostAsync($"/JellyfinMod/Imports/{blockedD.Id}/Retry", null), 202, "Administrator retries");
@@ -1499,6 +1542,78 @@ internal static partial class Phase5
             $"kept {File.Exists(lockedDownload)}");
         await SetManifestKAsync(files => [.. files.Where(file => file.Path != lockedRecorded && file.Path != replacedBefore.CanonicalPath)]);
         Directory.Delete(lockedParent, true);
+        // Prod safety review 2, finding 5: a movie in a tracked library ("Alias Shared") whose folder a second library of a type
+        // JellyfinMod does not track ("Alias Home Videos", home videos) shows through the other mount. Its binding is due, but
+        // that library's users were never asked: the reclaim is refused and the file stays. Before, the shared-file rule counted
+        // the catalog's bindings only, and the file was unlinked.
+        var sharedTracked = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Shared", CollectionType = Jellyfin.Data.Enums.CollectionType.movies,
+            Location = Path.Combine(aliasA!, aliasRoot, "shared")
+        };
+        var sharedHome = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Home Videos", CollectionType = Jellyfin.Data.Enums.CollectionType.homevideos,
+            Location = Path.Combine(aliasB!, aliasRoot, "shared")
+        };
+        var sharedMovie = Path.Combine(aliasA!, aliasRoot, "shared", "Shared Alias (2017) [tmdbid-126]", "Shared Alias (2017).mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(sharedMovie)!);
+        await File.WriteAllBytesAsync(sharedMovie, new byte[4096]);
+        aliasLibraries.Add(sharedTracked);
+        aliasLibraries.Add(sharedHome);
+        await using (var database = new ModDbContext(dbPath))
+        {
+            AddEntry(database, ids, "movieSharedAlias", "movie", 126, "Shared Alias", 2017, "tt0000126", null, sharedTracked.Id);
+            await database.SaveChangesAsync();
+        }
+
+        world.Native.Scan(sharedMovie);
+        var sharedBinding = await WaitAsync(async () =>
+        {
+            await using var database = new ModDbContext(dbPath);
+            return await database.EntryBindings.AsNoTracking().FirstOrDefaultAsync(value => value.EntryId == ids["movieSharedAlias"]);
+        }, "The shared movie is bound in its tracked library");
+        await admin.GetStringAsync("/JellyfinMod/Retention/Preview");
+        time.Offset += TimeSpan.FromDays(2);
+        var sharedDue = PreviewItem(Json.Parse(await admin.GetStringAsync("/JellyfinMod/Retention/Preview")), sharedBinding.Id);
+        Assert(sharedDue.GetProperty("state").GetString() == "due",
+            $"The shared movie is due: {sharedDue.GetProperty("state")}/{sharedDue.GetProperty("reason")}");
+        var sharedReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(sharedReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never unlinks a file another library shows through a bind mount (prod safety 5): " +
+            $"{sharedReclaim.State}/{sharedReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+        // The same through an overlapping folder: the untracked library is a folder above the tracked one, on the same mount.
+        aliasLibraries.Remove(sharedHome);
+        var overlapping = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Everything", CollectionType = Jellyfin.Data.Enums.CollectionType.homevideos,
+            Location = Path.Combine(aliasA!, aliasRoot)
+        };
+        aliasLibraries.Add(overlapping);
+        var overlapReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(overlapReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never unlinks a file an overlapping untracked library shows (prod safety 5): " +
+            $"{overlapReclaim.State}/{overlapReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+        aliasLibraries.Remove(overlapping);
+        // And a second movie library over the same folder: Jellyfin's one item is in both, the catalog binds it in the first only.
+        var secondMovies = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Second Movies", CollectionType = Jellyfin.Data.Enums.CollectionType.movies,
+            Location = Path.Combine(aliasA!, aliasRoot, "shared")
+        };
+        aliasLibraries.Add(secondMovies);
+        var secondReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(secondReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never unlinks a file a second movie library shows with no binding of its own (prod safety 5): " +
+            $"{secondReclaim.State}/{secondReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+        aliasLibraries.Remove(secondMovies);
+        aliasLibraries.Remove(sharedTracked);
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await database.EntryBindings.Where(value => value.EntryId == ids["movieSharedAlias"]).ExecuteDeleteAsync();
+            await database.Entries.Where(value => value.Id == ids["movieSharedAlias"]).ExecuteDeleteAsync();
+        }
+
         foreach (var (hash, held) in unmappedTorrents) transmission.Torrents[hash] = held;
 
         // Nothing in this build deletes a recorded download: every one is still on disk.

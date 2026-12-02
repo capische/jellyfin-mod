@@ -484,7 +484,8 @@ internal sealed partial class NativeWorld
                 var folders = Libraries.Select(folder => new VirtualFolderInfo
                 {
                     ItemId = folder.Id.ToString(), Name = folder.Name, Locations = [folder.Location],
-                    CollectionType = folder.CollectionType == CollectionType.tvshows ? CollectionTypeOptions.tvshows : CollectionTypeOptions.movies,
+                    CollectionType = folder.CollectionType == CollectionType.tvshows ? CollectionTypeOptions.tvshows
+                        : folder.CollectionType == CollectionType.homevideos ? CollectionTypeOptions.homevideos : CollectionTypeOptions.movies,
                     // Jellyfin answers with the library's configured paths too (its options.xml).
                     LibraryOptions = new MediaBrowser.Model.Configuration.LibraryOptions { PathInfos = [new MediaBrowser.Model.Configuration.MediaPathInfo(folder.Location)] }
                 }).ToList();
@@ -517,7 +518,13 @@ internal sealed partial class NativeWorld
                 })).Select(item => item.Id).ToList();
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
-                return LibraryOf((BaseItem)arguments![0]!) is { } owner ? new List<Folder> { owner } : new List<Folder>();
+            {
+                // Every library over the item's folder, as Jellyfin answers for overlapping libraries.
+                var shown = (BaseItem)arguments![0]!;
+                var owner = LibraryOf(shown);
+                return Libraries.Where(folder => folder == owner || shown.Path is { } path && path.StartsWith(folder.Location + "/", StringComparison.Ordinal))
+                    .Cast<Folder>().ToList();
+            }
             case "DeleteItem": Delete((BaseItem)arguments![0]!); return null;
             // Jellyfin saving an item (the placeholder sync stamps a stub's date and runtime, P1.FU24): the fixtures keep the
             // one instance, so there is nothing more to store.

@@ -245,7 +245,7 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the unlink must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operation.MediaPath, operation.PhysicalIdentity);
+        var unlink = files.UnlinkPinned(operation.MediaPath, observed.FileFingerprint);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -345,7 +345,7 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the unlink must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operation.MediaPath, operation.PhysicalIdentity);
+        var unlink = files.UnlinkPinned(operation.MediaPath, observed.FileFingerprint);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -553,6 +553,8 @@ public sealed class RetentionExecutor(
         // A file another binding shares (an overlapping library, a hardlinked copy bound elsewhere) is not this version alone.
         var sharing = await CurrentBindingSetAsync(observed.CanonicalPath, cancellationToken).ConfigureAwait(false);
         if (sharing.Count != 1) return (RetentionPreviewReasons.SharedPathNotAllEligible, observed);
+        if (ExposureReason(observed.CanonicalPath, new HashSet<Guid> { target.LibraryId }, new HashSet<Guid> { target.ItemId }) is { } exposed)
+            return (exposed, observed);
         if (PlayingReason(target.ItemId) is { } playing) return (playing, observed);
 
         return (null, observed);
@@ -660,6 +662,9 @@ public sealed class RetentionExecutor(
             .Select(operation => (operation.EpisodeId ?? operation.EntryId)!.Value)).ToHashSet();
         var currentPreview = await preview.PreviewAsync(cancellationToken,
             replacement ? operations.Select(operation => operation.BindingId).ToHashSet() : null, actionTargets).ConfigureAwait(false);
+        // The content fingerprint every binding recorded, checked here and again at the unlink itself (prod safety review 2,
+        // finding 6): a rewrite in place keeps the device, inode and birth time, and only the fingerprint tells it apart.
+        string? expectedFingerprint = null;
         foreach (var operation in operations)
         {
             var candidate = Find(currentPreview, operation.BindingId);
@@ -680,6 +685,10 @@ public sealed class RetentionExecutor(
                         ? RetentionPreviewReasons.MediaIdentityChanged
                         : inspectionReason,
                     null, cancellationToken).ConfigureAwait(false);
+            if (await FingerprintReasonAsync(candidate, observed, cancellationToken).ConfigureAwait(false) is { } fingerprintReason)
+                return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked, fingerprintReason, null,
+                    cancellationToken).ConfigureAwait(false);
+            expectedFingerprint ??= observed.FileFingerprint;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -734,6 +743,13 @@ public sealed class RetentionExecutor(
             return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked,
                 RetentionExecutionReasons.RetainedDownload, new IOException(retained), cancellationToken).ConfigureAwait(false);
 
+        // Every library that shows the file must be one whose binding is removed here, at this very path (prod safety review 2,
+        // finding 5): a library over an overlapping folder or a bind mount may show it to users whose watching nothing here read.
+        if (ExposureReason(operations[0].MediaPath, operations.Select(operation => operation.TargetLibraryId).ToHashSet(),
+                operations.Select(operation => operation.JellyfinItemId).ToHashSet()) is { } exposed)
+            return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked, exposed, null, cancellationToken)
+                .ConfigureAwait(false);
+
         // After every safeguard, so a blocked action changes nothing; and the file stays unless every user's data is on the
         // copies that stay (D279).
         foreach (var operation in operations)
@@ -747,7 +763,7 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the unlink must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operations[0].MediaPath, operations[0].PhysicalIdentity);
+        var unlink = files.UnlinkPinned(operations[0].MediaPath, expectedFingerprint!);
         if (!unlink.Removed)
             return await FinishAsync(operations, requestedBindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -1358,6 +1374,38 @@ public sealed class RetentionExecutor(
             .Select(candidate => candidate.Id).ToHashSet();
     }
 
+    /// <summary>
+    /// Why a file must not be unlinked although its bindings allow it, or null. Every library that shows it counts (prod safety
+    /// review 2, finding 5): one that shows it under another name (a bind mount or another name for a folder above it), or one
+    /// of a type the catalog does not bind, refuses. Another movie or TV library over the same folder is accounted for by its
+    /// bindings, which the caller has read, as long as every item Jellyfin holds at the path is one being removed here, shown only
+    /// by the libraries whose bindings are removed: an item with no usable identity has no binding, and one item can be in two
+    /// libraries with a binding in one. What cannot be read refuses.
+    /// </summary>
+    private string? ExposureReason(string canonicalPath, IReadOnlySet<Guid> libraries, IReadOnlySet<Guid> itemIds)
+    {
+        try
+        {
+            if (Import.LibraryExposure.Find(library, files, canonicalPath) is not { } hits) return RetentionExecutionReasons.SharedExposure;
+            foreach (var hit in hits)
+            {
+                if (hit.Relation != Import.ExposureRelation.SamePath) return RetentionExecutionReasons.SharedExposure;
+                if (!hit.Tracked && !(hit.LibraryId is { } id && libraries.Contains(id))) return RetentionExecutionReasons.SharedExposure;
+            }
+
+            return library.GetItemList(new InternalItemsQuery
+                {
+                    Path = canonicalPath, GroupByPresentationUniqueKey = false, IncludeAlternateVersions = true, IncludeOwnedItems = true
+                })
+                .All(item => itemIds.Contains(item.Id) && library.GetCollectionFolders(item).All(folder => libraries.Contains(folder.Id)))
+                ? null : RetentionExecutionReasons.SharedExposure;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return RetentionExecutionReasons.SharedExposure;
+        }
+    }
+
     /// <summary>Libraries whose configured roots contain the path, which must all be locked around its unlink.</summary>
     private IEnumerable<Guid> LibrariesContaining(string? path)
     {
@@ -1475,4 +1523,10 @@ internal static class RetentionExecutionReasons
 
     /// <summary>A pack replacement was stopped before its unlink; it is prepared again with every check.</summary>
     public const string ReplacementInterrupted = "replacement_interrupted";
+
+    /// <summary>
+    /// A library shows the file where no binding being removed does (another library over an overlapping folder or a bind
+    /// mount, of any type), or that could not be established; the file stays (prod safety review 2, finding 5).
+    /// </summary>
+    public const string SharedExposure = "shared_exposure_unaccounted";
 }

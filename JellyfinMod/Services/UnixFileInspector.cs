@@ -36,12 +36,7 @@ public sealed partial class UnixFileInspector
                 if ((mask & StatxRequiredStats) != StatxRequiredStats) return false;
                 var linkCount = unchecked((uint)Marshal.ReadInt32(buffer, 16));
                 var size = unchecked((ulong)Marshal.ReadInt64(buffer, 40));
-                var modifiedSeconds = Marshal.ReadInt64(buffer, 112);
-                var modifiedNanoseconds = unchecked((uint)Marshal.ReadInt32(buffer, 120));
-                snapshot = new UnixFileSnapshot(resolved, Identity(buffer), linkCount, size)
-                {
-                    ContentStamp = $"{size:x}:{modifiedSeconds:x}.{modifiedNanoseconds:x8}"
-                };
+                snapshot = new UnixFileSnapshot(resolved, Identity(buffer), linkCount, size) { ContentStamp = ContentStamp(buffer) };
                 return true;
             }
             finally
@@ -233,10 +228,40 @@ public sealed partial class UnixFileInspector
         }
     }
 
-    /// <summary>Removes one empty directory the caller created; anything else is left alone.</summary>
-    public bool RemoveEmptyDirectory(string path)
+    private const int ErrorExists = 17;
+
+    /// <summary>
+    /// Creates one directory with <c>mkdir(2)</c>, which fails when anything already has the name, so a directory another process
+    /// made meanwhile is never taken for the caller's own (prod safety review 2, finding 8). Returns the new directory's device and
+    /// inode, or null when it was not made here: <paramref name="existed"/> is then true when the name was already there, false
+    /// when the directory could not be made. Off Linux the directory is made as before and never called the caller's own.
+    /// </summary>
+    public string? CreateOwnDirectory(string path, out bool existed)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        existed = false;
+        if (!OperatingSystem.IsLinux())
+        {
+            existed = Directory.Exists(path);
+            if (!existed) Directory.CreateDirectory(path);
+            return null;
+        }
+
+        if (NativeMethods.MakeDirectory(path, 0x1ff) != 0)
+        {
+            existed = Marshal.GetLastPInvokeError() == ErrorExists;
+            return null;
+        }
+
+        return TryGetDirectoryId(path, out var id) ? id : null;
+    }
+
+    /// <summary>
+    /// Removes a directory the caller made with <see cref="CreateOwnDirectory"/>, only while it is still that same directory
+    /// (<paramref name="identity"/>) and empty; anything else is left alone.
+    /// </summary>
+    public bool RemoveOwnDirectory(string path, string identity)
+    {
+        if (!OperatingSystem.IsLinux() || !TryGetDirectoryId(path, out var current) || current != identity) return false;
         return NativeMethods.RemoveDirectory(path) == 0;
     }
 
@@ -254,15 +279,17 @@ public sealed partial class UnixFileInspector
     /// <summary>
     /// Unlinks the verified file (P3.T12). Every directory from <c>/</c> down is opened relative to its parent without
     /// following symbolic links, so a directory swapped for a symlink before the walk cannot redirect the unlink; the final
-    /// name is checked to be the same device and inode just before the unlink, so a same-name replacement made before that
-    /// check is detected and kept.
+    /// name is checked, through that pinned folder, to be the very file with the same content fingerprint (device, inode,
+    /// birth time, size and modification time, <see cref="UnixFileSnapshot.FileFingerprint"/>) just before the unlink, so a
+    /// same-name replacement and a rewrite in place made before that check are both detected and kept (prod safety review 2,
+    /// finding 6).
     /// </summary>
     /// <remarks>
     /// The check and the unlink are two system calls (<c>statx</c>, then <c>unlinkat</c> on the same folder descriptor), not
     /// one: a replacement made in that instant is unlinked instead, and a folder moved after the walk is unlinked from in its
-    /// new place (Codex delta review 9, P3 8).
+    /// new place (Codex delta review 9, P3 8). The two calls run back to back with nothing between them.
     /// </remarks>
-    public PinnedUnlinkResult UnlinkPinned(string canonicalPath, string expectedPhysicalIdentity)
+    public PinnedUnlinkResult UnlinkPinned(string canonicalPath, string expectedFingerprint)
     {
         if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalPath))
             return PinnedUnlinkResult.Failed("Pinned unlink needs Linux and a canonical path.");
@@ -286,10 +313,12 @@ public sealed partial class UnixFileInspector
             }
 
             var name = segments[^1];
-            if (!TryReadIdentity(directory, name, out var identity, out var isRegular))
+            if (!TryReadIdentity(directory, name, out var identity, out var fingerprint, out var isRegular))
                 return PinnedUnlinkResult.Replaced("The media file is gone or unreadable at unlink time.");
-            if (!isRegular || !string.Equals(identity, expectedPhysicalIdentity, StringComparison.Ordinal))
-                return PinnedUnlinkResult.Replaced("A different file now has the media file's name.");
+            if (!isRegular || !string.Equals(identity + "|" + fingerprint, expectedFingerprint, StringComparison.Ordinal))
+                return PinnedUnlinkResult.Replaced(isRegular && expectedFingerprint.StartsWith(identity + "|", StringComparison.Ordinal)
+                    ? "The media file was rewritten since it was checked."
+                    : "A different file now has the media file's name.");
             if (NativeMethods.UnlinkAt(directory, name, 0) != 0)
                 return PinnedUnlinkResult.Failed($"unlinkat failed ({Marshal.GetLastPInvokeError()}).");
             return PinnedUnlinkResult.Unlinked;
@@ -495,9 +524,11 @@ public sealed partial class UnixFileInspector
         /// unlinked. Nothing that cannot be read is called kept: a read that fails is <see cref="MarkedRemoval.Failed"/>.
         /// </summary>
         /// <remarks>
-        /// The last check and the unlink are two system calls (<c>statx</c>, then <c>unlinkat</c> on this folder's descriptor), as in
-        /// <see cref="UnlinkPinned"/>: a file renamed into the name in that instant, or the same file rewritten in place after it was
-        /// read, is unlinked instead. Accepted for the one-time clean-up of the stubs line's files at start.
+        /// The open file is read again after its first bytes, and the name must then still be that file with the same size, times
+        /// and status change time (prod safety review 2, finding 6), so a write after the read is detected and kept. The last check
+        /// and the unlink are still two system calls (<c>statx</c>, then <c>unlinkat</c> on this folder's descriptor), as in
+        /// <see cref="UnlinkPinned"/>: a file renamed into the name in that instant is unlinked instead. Accepted for the one-time
+        /// clean-up of the stubs line's files at start.
         /// </remarks>
         public MarkedRemoval RemoveMarked(string name, ReadOnlySpan<byte> head, long maxBytes)
         {
@@ -514,13 +545,21 @@ public sealed partial class UnixFileInspector
             var buffer = Marshal.AllocHGlobal(256);
             try
             {
+                // The open file is read again after its first bytes were: a write meanwhile changed it, and it is kept (prod
+                // safety review 2, finding 6).
+                for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+                if (NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath | AtSymlinkNoFollow,
+                        StatxBasicStats | StatxBirthTime, buffer) != 0)
+                    return MarkedRemoval.Failed;
+                if (!string.Equals(WriteState(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
                 for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
                 if (NativeMethods.Statx(descriptor, name, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) != 0)
                     return Marshal.GetLastPInvokeError() == ErrorNoEntry ? MarkedRemoval.Kept : MarkedRemoval.Failed;
                 // A type or inode the filesystem did not report cannot prove the name is still that file.
                 if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxTypeAndInode) != StatxTypeAndInode) return MarkedRemoval.Failed;
                 var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
-                if ((mode & 0xF000) != 0x8000 || !string.Equals(Identity(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
+                // The name must still be that file, unchanged since it was read: same identity, size, times and status change.
+                if ((mode & 0xF000) != 0x8000 || !string.Equals(WriteState(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
             }
             finally
             {
@@ -566,7 +605,7 @@ public sealed partial class UnixFileInspector
             var needed = singleLink ? StatxRequiredStats : StatxSize;
             if ((mask & needed) != needed) return null;
             if (size > maxBytes || size < head.Length || (singleLink && links != 1)) return false;
-            identity = Identity(buffer);
+            identity = WriteState(buffer);
         }
         finally
         {
@@ -645,6 +684,23 @@ public sealed partial class UnixFileInspector
     /// a freed inode number is often reused at once, so device and inode alone cannot tell a same-name
     /// replacement from the original (P3.T12).
     /// </summary>
+    /// <summary>Size and modification time, the content half of <see cref="UnixFileSnapshot.FileFingerprint"/>.</summary>
+    private static string ContentStamp(IntPtr statx)
+    {
+        var size = unchecked((ulong)Marshal.ReadInt64(statx, 40));
+        var modifiedSeconds = Marshal.ReadInt64(statx, 112);
+        var modifiedNanoseconds = unchecked((uint)Marshal.ReadInt32(statx, 120));
+        return $"{size:x}:{modifiedSeconds:x}.{modifiedNanoseconds:x8}";
+    }
+
+    /// <summary>
+    /// Everything a write changes, for a check made within one short window: identity, size, modification time and the status
+    /// change time, which no writer can set back.
+    /// </summary>
+    private static string WriteState(IntPtr statx) =>
+        Identity(statx) + "|" + ContentStamp(statx) + "|c" + Marshal.ReadInt64(statx, 96).ToString("x", System.Globalization.CultureInfo.InvariantCulture) +
+        "." + unchecked((uint)Marshal.ReadInt32(statx, 104)).ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
+
     private static string Identity(IntPtr statx)
     {
         var mask = unchecked((uint)Marshal.ReadInt32(statx, 0));
@@ -658,9 +714,10 @@ public sealed partial class UnixFileInspector
         return $"{deviceMajor:x8}:{deviceMinor:x8}:{inode:x16}:{(hasBirth ? 'b' : 'm')}{seconds:x}.{nanoseconds:x8}";
     }
 
-    private static bool TryReadIdentity(int directory, string name, out string identity, out bool isRegular)
+    private static bool TryReadIdentity(int directory, string name, out string identity, out string contentStamp, out bool isRegular)
     {
         identity = string.Empty;
+        contentStamp = string.Empty;
         isRegular = false;
         var buffer = Marshal.AllocHGlobal(256);
         try
@@ -671,6 +728,7 @@ public sealed partial class UnixFileInspector
             var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
             isRegular = (mode & 0xF000) == 0x8000;
             identity = Identity(buffer);
+            contentStamp = ContentStamp(buffer);
             return true;
         }
         finally
@@ -730,6 +788,9 @@ public sealed partial class UnixFileInspector
 
         [LibraryImport("libc", EntryPoint = "rmdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         internal static partial int RemoveDirectory(string path);
+
+        [LibraryImport("libc", EntryPoint = "mkdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        internal static partial int MakeDirectory(string path, uint mode);
     }
 }
 

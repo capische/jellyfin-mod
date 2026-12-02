@@ -351,6 +351,10 @@ static async Task VerifyPreviewHttpAsync(
             linkedVersions.GetValueOrDefault(owner.Id) ?? Array.Empty<MediaBrowser.Controller.Entities.Video>(),
         "GetUserRootFolder" => root,
         "GetVirtualFolders" => virtualFolders,
+        "GetItemList" when arguments?[0] is InternalItemsQuery { Path: { } queried } =>
+            items.Values.Where(item => item.Path == queried).ToList(),
+        "GetCollectionFolders" when arguments?[0] is BaseItem shown => new[] { libraryFolder, sharedLibraryFolder, tvLibraryFolder }
+            .Where(folder => folder.Items.Any(item => item.Id == shown.Id)).Cast<Folder>().ToList(),
         "GetItemById" when arguments?[0] is Guid id => items.GetValueOrDefault(id),
         "RetrieveItem" when arguments?[0] is Guid id => Retrieve(id),
         "DeleteItem" when arguments?[0] is BaseItem item => items.Remove(item.Id),
@@ -971,6 +975,8 @@ static async Task VerifyPreviewHttpAsync(
             liveStates);
         await VerifyMovieBaselineAsync(api.Services, databasePath, libraryPath, storage, clock, libraryFolder, items, liveStates, user.Id);
         await VerifyUnlinkSurvivesBusyDatabaseAsync(api.Services, databasePath, libraryPath, storage, clock, settings, items,
+            user.Id, libraryFolder.Id, hook => userDataRead = hook);
+        await VerifyInPlaceRewriteAsync(api.Services, databasePath, libraryPath, storage, clock, settings, items,
             user.Id, libraryFolder.Id, hook => userDataRead = hook);
         await VerifyVersionRemovalAsync(api.Services, databasePath, libraryPath, storage, clock, settings, items, user.Id,
             libraryFolder.Id, localVersionIds, linkedVersions, liveStates, retrieveFailures);
@@ -2034,6 +2040,67 @@ static async Task VerifyUnlinkSurvivesBusyDatabaseAsync(
     await services.GetRequiredService<RetentionPolicyService>().SyncAsync(settings, default);
 }
 
+// Prod safety review 2, finding 6: a conversion rewrites the due file in place (same device, inode and birth time, same size)
+// after the checks and before the unlink. The unlink itself reads the whole fingerprint again, so the new contents stay.
+static async Task VerifyInPlaceRewriteAsync(
+    IServiceProvider services,
+    string databasePath,
+    string libraryPath,
+    MediaStorageIdentity storage,
+    FixedTimeProvider clock,
+    PluginConfiguration settings,
+    IDictionary<Guid, BaseItem> nativeItems,
+    Guid userId,
+    Guid libraryId,
+    Action<Action<Guid>?> setUserDataRead)
+{
+    settings.RetentionEnabled = true;
+    var policy = await services.GetRequiredService<RetentionPolicyService>().SyncAsync(settings, default);
+    var fixture = await SeedRecoveryFixtureAsync(databasePath, libraryPath, storage, clock, nativeItems, userId, libraryId,
+        900404, "ps6-rewrite", RetentionOperationStatesForTest.Prepared, keep: false);
+    Guid itemId, entryId;
+    await using (var database = new ModDbContext(databasePath))
+    {
+        var operation = await database.RetentionOperations.SingleAsync(candidate => candidate.Id == fixture.OperationId);
+        operation.PolicyVersion = policy.Version;
+        (await database.RetentionEvaluations.SingleAsync(candidate => candidate.TargetId == operation.EntryId)).PolicyVersion = policy.Version;
+        await database.SaveChangesAsync();
+        (itemId, entryId) = (operation.JellyfinItemId, operation.EntryId!.Value);
+    }
+
+    var inspector = new UnixFileInspector();
+    Assert(inspector.TryInspect(fixture.MediaPath, out var before), "The in-place fixture is read");
+    var replacement = Enumerable.Repeat((byte)7, checked((int)before.LogicalBytes)).ToArray();
+    var rewritten = false;
+    setUserDataRead(id =>
+    {
+        if (id != itemId || rewritten) return;
+        rewritten = true;
+        using var stream = new FileStream(fixture.MediaPath, FileMode.Open, FileAccess.Write);
+        stream.Write(replacement);
+        stream.Flush(true);
+    });
+    var result = (await services.GetRequiredService<RetentionExecutor>().RecoverAsync(default))
+        .Single(candidate => candidate.OperationId == fixture.OperationId);
+    setUserDataRead(null);
+    Assert(rewritten && inspector.TryInspect(fixture.MediaPath, out var after) && after.PhysicalIdentity == before.PhysicalIdentity &&
+        after.LogicalBytes == before.LogicalBytes && after.FileFingerprint != before.FileFingerprint,
+        "Precondition: the file was rewritten in place after the checks, keeping its identity and size");
+    Assert(result.State == "blocked" && result.Reason == "media_identity_changed" &&
+        File.ReadAllBytes(fixture.MediaPath).AsSpan().SequenceEqual(replacement),
+        $"A file rewritten in place between the checks and the unlink is kept (prod safety 6): {result.State}/{result.Reason}");
+    await using (var database = new ModDbContext(databasePath))
+    {
+        database.Entries.Remove(await database.Entries.SingleAsync(candidate => candidate.Id == entryId));
+        await database.SaveChangesAsync();
+    }
+
+    File.Delete(fixture.MediaPath);
+    File.Delete(fixture.SidecarPath);
+    settings.RetentionEnabled = false;
+    await services.GetRequiredService<RetentionPolicyService>().SyncAsync(settings, default);
+}
+
 static JsonElement FindRow(JsonElement preview, Guid jellyfinItemId) =>
     preview.GetProperty("items").EnumerateArray()
         .Single(item => Guid.Parse(item.GetProperty("jellyfinItemId").GetString()!) == jellyfinItemId)
@@ -2873,7 +2940,7 @@ static async Task VerifyPinnedExecutionAsync(
     Assert(inspector.TryInspect(episode, out var verified), "The pinned-unlink fixture has inode evidence");
     Directory.Move(season, season + ".moved");
     Directory.CreateSymbolicLink(season, decoy);
-    var swapped = inspector.UnlinkPinned(verified.CanonicalPath, verified.PhysicalIdentity);
+    var swapped = inspector.UnlinkPinned(verified.CanonicalPath, verified.FileFingerprint);
     Assert(!swapped.Removed && swapped.IsReplacement && File.Exists(Path.Combine(decoy, "episode.mkv")) &&
         File.Exists(Path.Combine(season + ".moved", "episode.mkv")),
         $"A parent directory swapped for a symlink cannot redirect the unlink: {swapped.Detail}");
@@ -2883,12 +2950,12 @@ static async Task VerifyPinnedExecutionAsync(
     // A same-name replacement is a different inode and is not deleted.
     File.Delete(episode);
     await File.WriteAllBytesAsync(episode, new byte[512]);
-    var replaced = inspector.UnlinkPinned(verified.CanonicalPath, verified.PhysicalIdentity);
+    var replaced = inspector.UnlinkPinned(verified.CanonicalPath, verified.FileFingerprint);
     Assert(!replaced.Removed && replaced.IsReplacement && File.Exists(episode),
         $"A same-name replacement is detected by inode and kept: {replaced.Detail}");
 
     Assert(inspector.TryInspect(episode, out var current) &&
-        inspector.UnlinkPinned(current.CanonicalPath, current.PhysicalIdentity).Removed && !File.Exists(episode),
+        inspector.UnlinkPinned(current.CanonicalPath, current.FileFingerprint).Removed && !File.Exists(episode),
         "The pinned unlink removes exactly the verified file");
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
