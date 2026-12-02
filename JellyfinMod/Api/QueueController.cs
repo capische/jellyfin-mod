@@ -478,19 +478,11 @@ public sealed class QueueController(
     private bool LibraryLinkPresent(SeedReleaseOperation seed) =>
         files.TryInspect(seed.LibraryPath, out var file) && file.PhysicalIdentity == seed.SeedingPhysicalIdentity;
 
-    private bool InsideLibrary(string path)
-    {
-        try
-        {
-            return library.GetVirtualFolders().SelectMany(folder => folder.Locations ?? [])
-                .Select(location => files.TryCanonicalize(location, out var canonical) ? canonical : location)
-                .Any(root => ImportPaths.Normalize(root) is { } normalized && ImportPaths.Within(normalized, path));
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            return true;
-        }
-    }
+    /// <summary>
+    /// Whether any library shows the path, under its own name or another (a bind mount or another name of a folder above it), or
+    /// whether that cannot be established (prod safety review 2, finding 4): either way the client never deletes it.
+    /// </summary>
+    private bool InsideLibrary(string path) => LibraryExposure.ShownByAnyLibrary(library, files, path);
 
     private bool CanSee(User user, bool administrator, Entry? entry, Episode? episode)
     {

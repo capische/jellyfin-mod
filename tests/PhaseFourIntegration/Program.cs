@@ -1343,7 +1343,8 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
 
         var accepted = await WaitForStateAsync(admin, movieGrabId, "accepted");
         Assert(transmission.AddCalls == 1 && transmission.Torrents.TryGetValue(movieTorrent.InfoHash, out var added) &&
-            added.DownloadDir == "/downloads/jellyfinmod" &&
+            // Each grab downloads into a new folder of its own (prod safety review 2, finding 3).
+            added.DownloadDir == "/downloads/jellyfinmod/jellyfinmod-" + movieGrabId.ToString("N") &&
             added.Labels.SequenceEqual(["jellyfinmod-test", "jfmod-" + movieGrabId.ToString("N")]) &&
             added.SeedRatioMode == 2 && added.SeedIdleMode == 2,
             "Transmission holds exactly one torrent with the label, directory, ownership label and unlimited seed modes");

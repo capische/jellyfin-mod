@@ -189,7 +189,7 @@ internal static class NextUpScenarios
         var early = (await ChildrenAsync(firstId))[ids["nxfirste1"]];
         var inspector = new UnixFileInspector();
         Assert(transmission.Torrents[firstHash].Left > 0 && inspector.TryInspect(early.DestinationPath!, out var linked) &&
-            inspector.TryInspect(transmission.Local("/data/torrents/jfmod/" + firstPack.Files[0].Path), out var seeding) &&
+            inspector.TryInspect(transmission.Local(transmission.Torrents[firstHash].DownloadDir + "/" + firstPack.Files[0].Path), out var seeding) &&
             linked.PhysicalIdentity == seeding.PhysicalIdentity && linked.HardlinkCount == 2,
             "The early episode is a hardlink of the torrent's file, imported before the torrent completed");
         await using (var database = new ModDbContext(dbPath))

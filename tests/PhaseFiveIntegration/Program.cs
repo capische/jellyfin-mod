@@ -476,7 +476,10 @@ internal static partial class Phase5
         var completedA = await CompleteAsync(dbPath, grabA, Tick);
         var destinationA = Path.Combine(world.Movies.Location, "Example Movie (2024) [tmdbid-100]",
             "Example Movie (2024) [tmdbid-100] - 1080p WEB-DL.mkv");
-        var sourceA = transmission.Local("/data/torrents/jfmod/" + fixtures["movieA"].Name);
+        // Each grab downloads into a folder of its own under the client's download folder (prod safety review 2, finding 3).
+        Assert(transmission.Torrents[hashA].DownloadDir == "/data/torrents/jfmod/jellyfinmod-" + grabA.ToString("N"),
+            "A grab downloads into a new folder of its own: " + transmission.Torrents[hashA].DownloadDir);
+        var sourceA = transmission.Local(transmission.Torrents[hashA].DownloadDir + "/" + fixtures["movieA"].Name);
         Assert(completedA.DestinationPath == destinationA && completedA.VersionLabel == "1080p WEB-DL",
             "The movie lands at the documented folder and multi-version file name");
         var inspector = new UnixFileInspector();
@@ -904,6 +907,7 @@ internal static partial class Phase5
 
         // EXDEV: the data sits on another filesystem; the mapping is verified, but the library is on a different mount.
         var (grabD, hashD) = await GrabAsync(admin, ids["movieD"], null, fixtures["movieD"]);
+        var downloadDirD = transmission.Torrents[hashD].DownloadDir;
         transmission.Torrents[hashD].DownloadDir = "/other/torrents/jfmod";
         transmission.Progress(hashD, 1.0);
         var blockedD = await BlockedAsync(dbPath, grabD, Tick);
@@ -911,7 +915,7 @@ internal static partial class Phase5
             !Directory.Exists(Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]")),
             "A download on another mount is blocked as cross_filesystem; nothing is copied or created in the library");
         // Restoring the single-mount layout and pressing Retry succeeds.
-        transmission.Torrents[hashD].DownloadDir = "/data/torrents/jfmod";
+        transmission.Torrents[hashD].DownloadDir = downloadDirD;
         transmission.Progress(hashD, 1.0);
         Assert((await ordinary.PostAsync($"/JellyfinMod/Imports/{blockedD.Id}/Retry", null)).StatusCode == HttpStatusCode.Forbidden,
             "Ordinary users cannot retry");
@@ -954,9 +958,9 @@ internal static partial class Phase5
         var removedF = await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedF.Id}")
             { Content = JsonContent.Create(new { removeFromClient = false, blocklist = false }) }), 200, "Remove without the client");
         Assert(removedF.GetProperty("state").GetString() == "cancelled" && transmission.Torrents.ContainsKey(hashF) &&
-            File.Exists(transmission.Local("/data/torrents/jfmod/Ambiguous.Movie.2021.1080p.WEB-DL-GRP/part.one.mkv")),
+            File.Exists(transmission.Local(transmission.Torrents[hashF].DownloadDir + "/Ambiguous.Movie.2021.1080p.WEB-DL-GRP/part.one.mkv")),
             "Removing without the client leaves the torrent and its data");
-        var archiveData = transmission.Local("/data/torrents/jfmod/Archive.Movie.2021.1080p.WEB-DL-GRP/archive.rar");
+        var archiveData = transmission.Local(transmission.Torrents[hashG].DownloadDir + "/Archive.Movie.2021.1080p.WEB-DL-GRP/archive.rar");
         var archiveFolder = Path.GetDirectoryName(archiveData)!;
         var libraryFilesBeforeRemove = LibraryFiles(world);
         var inspectedArchive = inspector.TryInspect(archiveData, out var archiveBefore);
@@ -1299,7 +1303,6 @@ internal static partial class Phase5
             Id = Guid.NewGuid(), Name = "Alias Downloads", CollectionType = Jellyfin.Data.Enums.CollectionType.movies,
             Location = Path.Combine(aliasA!, aliasRoot, "dl")
         };
-        aliasLibraries.Add(aliasDownloads);
         transmission.Roots["/data/alias"] = Path.Combine(aliasB!, aliasRoot);
         // The client's own mapping for the aliased folder, saved through the API as an administrator would.
         var aliasClient = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/DownloadClients")).EnumerateArray().First();
@@ -1321,8 +1324,43 @@ internal static partial class Phase5
         var aliasFile = transmission.Local("/data/alias/dl/" + heldAliasK.Files[0].Name);
         Directory.CreateDirectory(Path.GetDirectoryName(aliasFile)!);
         await File.WriteAllBytesAsync(aliasFile, new byte[Size]);
+        // Prod safety review 2, finding 4: once a library shows the download folder under another mount ("Alias Downloads" is the
+        // same folder through the first mount), the queue never lets the client delete the torrent's data, which is library media
+        // there, and the folder is refused as a download folder. Before, both compared path strings and the client deleted it.
+        aliasLibraries.Add(aliasDownloads);
+        using (var aliasDelete = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedK.Id}")
+               { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true, blocklist = false }) }))
+        {
+            var aliasDeleteBody = await aliasDelete.Content.ReadAsStringAsync();
+            Assert(aliasDelete.StatusCode == HttpStatusCode.Conflict && aliasDeleteBody.Contains("delete_not_allowed", StringComparison.Ordinal) &&
+                File.Exists(aliasFile) && transmission.Torrents.ContainsKey(hashK) && transmission.RemoveDeletedData.All(deleted => !deleted),
+                $"The queue never deletes a torrent's data that a library shows through a bind mount (prod safety 4): " +
+                $"{(int)aliasDelete.StatusCode} {aliasDeleteBody} file={File.Exists(aliasFile)}");
+        }
+
+        await ExpectAsync(admin.PostAsJsonAsync("/JellyfinMod/Settings/DownloadClients", new
+        {
+            name = "Aliased download folder", kind = "transmission", baseUrl = transmission.Endpoint.ToString(), username = transmission.Username,
+            password = new { action = "replace", value = transmission.Password }, enabled = true, label = "jellyfinmod-alias",
+            downloadDirectory = "/data/alias/dl", localDirectory = Path.Combine(aliasB!, aliasRoot, "dl"), openUrl = "http://127.0.0.1:9/"
+        }), 400, "destination_inside_library", "A download folder a library shows through a bind mount is refused (prod safety 4)");
+        // The folder above it, with the ordinary library under it set aside, holds the alias library under the other mount only.
+        var aliasMovies = aliasLibraries.Single(library => library.Name == "Alias Movies");
+        aliasLibraries.Remove(aliasMovies);
+        await ExpectAsync(admin.PostAsJsonAsync("/JellyfinMod/Settings/DownloadClients", new
+        {
+            name = "Folder above an aliased library", kind = "transmission", baseUrl = transmission.Endpoint.ToString(), username = transmission.Username,
+            password = new { action = "replace", value = transmission.Password }, enabled = true, label = "jellyfinmod-alias",
+            downloadDirectory = "/data/alias", localDirectory = Path.Combine(aliasB!, aliasRoot), openUrl = "http://127.0.0.1:9/"
+        }), 400, "library_inside_destination", "A download folder holding a library under a bind mount is refused (prod safety 4)");
+        aliasLibraries.Add(aliasMovies);
+
+        // The rest of this case is the kept download retention must not unlink: the torrent was detached (data kept) before the
+        // alias library was added.
+        aliasLibraries.Remove(aliasDownloads);
         await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedK.Id}")
             { Content = JsonContent.Create(new { removeFromClient = true, blocklist = false }) }), 200, "Remove the aliased torrent from the queue");
+        aliasLibraries.Add(aliasDownloads);
         // The alias library scans the same directory entry under its own name, and the catalog binds it.
         await using (var database = new ModDbContext(dbPath))
         {
@@ -1764,7 +1802,8 @@ internal static partial class Phase5
         var (grabM, hashM) = await GrabAsync(admin, ids["movieM"], null, fixtureM);
         transmission.Progress(hashM, 1.0);
         var completedM = await CompleteAsync(dbPath, grabM, Tick);
-        Assert(transmission.Torrents[hashM].DownloadDir == "/data/torrents/jfmod" && !File.Exists("/data/torrents/jfmod/" + fixtureM.Name) &&
+        Assert(transmission.Torrents[hashM].DownloadDir.StartsWith("/data/torrents/jfmod/", StringComparison.Ordinal) &&
+            !File.Exists(transmission.Torrents[hashM].DownloadDir + "/" + fixtureM.Name) &&
             File.Exists(completedM.SourceLocalPath!), "The daemon reports a path that exists only through the client's mapping");
         // The administrator drops the row but keeps the torrent seeding; the plugin no longer tracks a release for it.
         await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{completedM.Id}")

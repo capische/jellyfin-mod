@@ -42,6 +42,20 @@ public sealed class DownloadDestinationValidator(ILibraryManager library, UnixFi
             }
         }
 
+        // A library may show the download folder, or the download folder a library, under another name: a bind mount or another
+        // name for a folder above it, which the canonical paths above cannot show (prod safety review 2, finding 4).
+        if (Import.MountExposure.Read() is not { } exposure)
+            return new(false, "destination_inside_library", "Whether a library shows the download folder could not be established.", []);
+        foreach (var location in (library.GetVirtualFolders() ?? []).SelectMany(folder => folder.Locations ?? []))
+        {
+            if (Import.LibraryExposure.Relate(files, exposure, directory, location) != Import.ExposureRelation.None)
+                return new(false, "destination_inside_library",
+                    "The download folder is inside a watched library folder; the library would scan partial downloads.", []);
+            if (files.TryCanonicalize(location, out var root) &&
+                Import.LibraryExposure.Relate(files, exposure, root, directory) != Import.ExposureRelation.None)
+                return new(false, "library_inside_destination", "A library folder is inside the download folder.", []);
+        }
+
         return compatible.Count == 0
             ? new(false, "destination_not_same_filesystem",
                 "No movie or TV library root shares the download folder's filesystem and mount, so imports could not hardlink.", [])

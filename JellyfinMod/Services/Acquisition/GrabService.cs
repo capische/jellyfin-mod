@@ -252,10 +252,16 @@ public sealed class GrabService(
             RawTitle = candidate.RawTitle, ParsedJson = JsonSerializer.Serialize(candidate.Parsed), Size = candidate.Size ?? locator.Size,
             ProfileId = snapshot.Profile.Id, ProfileRevision = snapshot.Profile.Revision, ScoringVersion = ReleaseEvaluator.Version,
             Score = candidate.Evaluation.Score, DownloadClientId = client.Id, DownloadClientRevision = client.Revision,
-            InfoHash = locator.InfoHash, Label = client.Label, DownloadDirectory = client.DownloadDirectory,
+            InfoHash = locator.InfoHash, Label = client.Label,
             SeedRatio = candidate.SeedRatio, SeedMinutes = candidate.SeedMinutes, State = GrabStates.Pending,
             CreatedAt = now, UpdatedAt = now, HoldUntil = now + hold.Hold
         };
+        // Every grab downloads into a new folder of its own under the configured one (prod safety review 2, finding 3): a torrent
+        // whose file names match an older download's never writes into that file, which may be hardlinked into a library. The
+        // folder must not exist yet; the client creates it.
+        operation.DownloadDirectory = GrabFolder(client.DownloadDirectory, operation.Id);
+        if (Path.Exists(GrabFolder(client.LocalDirectory, operation.Id)))
+            throw new GrabException(409, "download_folder_exists", "The grab's own download folder already exists; nothing was sent.");
         // The library lease makes the insert atomic with entry removal, which checks for active grabs under it.
         // Admission is one step with the insert (Codex round 2 P2): the target is read and checked again here, after the
         // torrent was fetched, under the library lease that changes to its monitoring take too, and every grab is inserted
@@ -1034,6 +1040,10 @@ public sealed class GrabService(
 
     private static bool IsOwned(GrabOperation operation, DownloadClientTorrent torrent) =>
         torrent.Labels.Contains(OwnerLabel(operation.Id), StringComparer.Ordinal);
+
+    /// <summary>The folder of one grab's download under a configured download folder (as the client or as this server sees it).</summary>
+    internal static string GrabFolder(string downloadDirectory, Guid operationId) =>
+        downloadDirectory.TrimEnd('/') + "/jellyfinmod-" + operationId.ToString("N", System.Globalization.CultureInfo.InvariantCulture);
 
     private static bool SameDirectory(string? observed, string expected) =>
         observed is not null && observed.TrimEnd('/') == expected.TrimEnd('/');
