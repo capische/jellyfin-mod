@@ -591,7 +591,7 @@ internal static class NewReleasesScenarios
         // The notifications bar (nb.1) on this host, while the viewer has releases of the last 30 days: an episode file the viewer may see, and one in a library no fixture user reads.
         var nbShown = Native(MakeSeries("JellyfinMod NB Shown"), 2, 4, false);
         var nbHidden = Native(MakeSeries("JellyfinMod NB Hidden", libraryC), 2, 4, false);
-        await NotificationsScenarios.RunAsync(address, dbPath, libraryId, viewer, blocked, nbShown, nbHidden);
+        await NotificationsScenarios.RunAsync(address, dbPath, libraryId, viewer, blocked, other, nbShown, nbHidden);
 
         var calendar = await Read(viewer, "?limit=0&upcoming=true");
         var soon = calendar.GetProperty("upcoming").EnumerateArray().ToArray();

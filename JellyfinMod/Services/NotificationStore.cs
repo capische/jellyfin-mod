@@ -22,13 +22,17 @@ public static class NotificationStore
     public const int MaxRows = 50;
 
     /// <summary>
-    /// A note for administrators, replaced by the next one with the same <paramref name="key"/>, which also makes it new again.
-    /// <paramref name="section"/> is the Settings section the row opens (<c>#/catalog/settings?section=…</c>). Saved at once.
+    /// A note for administrators, or for the one person <paramref name="userId"/> names (an administrator or not; nobody else sees
+    /// it). It is replaced by the next one with the same <paramref name="key"/> for the same person, which also makes it new again;
+    /// each person's and the shared one are separate rows. <paramref name="section"/> is the Settings section the row opens
+    /// (<c>#/catalog/settings?section=…</c>). Saved at once.
     /// </summary>
     public static async Task SystemAsync(ModDbContext database, string key, string title, string detail, string? section = null,
-        CancellationToken cancellationToken = default)
+        Guid? userId = null, CancellationToken cancellationToken = default)
     {
-        var row = await RowAsync(database, "system:" + key, NotificationTypes.System, cancellationToken).ConfigureAwait(false);
+        var row = await RowAsync(database, "system:" + key + (userId is { } person ? ":" + person.ToString("N") : ""),
+            NotificationTypes.System, cancellationToken).ConfigureAwait(false);
+        row.UserId = userId;
         (row.Title, row.Detail, row.Section, row.ItemId, row.EntryId) = (Clip(title, 300), Clip(detail, 500), section, null, null);
         row.CreatedAt = DateTime.UtcNow;
         await PruneAsync(database, row.CreatedAt, cancellationToken).ConfigureAwait(false);

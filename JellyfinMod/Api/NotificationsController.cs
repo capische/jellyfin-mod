@@ -20,9 +20,10 @@ namespace JellyfinMod.Api;
 /// <summary>
 /// The notifications bar (nb.1, design approved by the user 2026-12-01; workspace <c>reviews/notifications/PLAN.md</c>). The list is
 /// read for the signed-in user only: Ready to Watch rows the user may see (library access and the item's own rules), Available and
-/// System rows for administrators only (all three kept 30 days), and the cards of the user's own New Releases that aired in the
-/// last 30 days (the user's decision), each dated by its air date, until it is older or the user plays or downloads it as on the
-/// New Releases page. Opening the list (<c>POST Seen</c>) makes every row so far no longer new. No per-row read state, no dismiss.
+/// System rows for administrators only, but a System row written for one person for that person alone (all three kept 30 days), and
+/// the cards of the user's own New Releases that aired in the last 30 days (the user's decision), each dated by its air date, until
+/// it is older or the user plays or downloads it as on the New Releases page. Opening the list (<c>POST Seen</c>) makes every row so
+/// far no longer new. No per-row read state, no dismiss.
 /// </summary>
 [ApiController, Authorize, Route("JellyfinMod/Notifications")]
 public sealed class NotificationsController(
@@ -56,7 +57,8 @@ public sealed class NotificationsController(
         foreach (var row in stored)
         {
             if (rows.Count >= NotificationStore.MaxRows) break;
-            if (row.Type is NotificationTypes.Available or NotificationTypes.System && !administrator) continue;
+            // A System row for one person is theirs alone, administrator or not.
+            if (row.UserId is { } person ? person != user.Id : row.Type is NotificationTypes.Available or NotificationTypes.System && !administrator) continue;
             var item = row.ItemId is { } itemId ? Item(itemId) : null;
             if (row.Type == NotificationTypes.Ready && (item is null || !Visible(user, item))) continue;
             if (row.Type == NotificationTypes.Available &&

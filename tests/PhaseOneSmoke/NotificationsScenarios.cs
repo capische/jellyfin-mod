@@ -15,15 +15,15 @@ using Microsoft.Extensions.Logging.Abstractions;
 /// </summary>
 internal static class NotificationsScenarios
 {
-    public static async Task RunAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked,
+    public static async Task RunAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other,
         BaseItem shown, BaseItem hidden)
     {
-        await RunCoreAsync(address, dbPath, libraryId, viewer, blocked, shown, hidden);
+        await RunCoreAsync(address, dbPath, libraryId, viewer, blocked, other, shown, hidden);
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and System, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
     }
 
-    private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, BaseItem shown, BaseItem hidden)
+    private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other, BaseItem shown, BaseItem hidden)
     {
         using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
         using (var refused = await anonymous.GetAsync("/JellyfinMod/Notifications"))
@@ -162,6 +162,42 @@ internal static class NotificationsScenarios
         var again = await List(viewer, admin: true);
         Assert(again.GetProperty("newCount").GetInt32() == 1 && again.GetProperty("items")[0].GetProperty("type").GetString() == "system",
             $"A System row written again with its key is new again, at the top: {again}");
+
+        // The same System key shared and for two people: three rows, each person's seen by that person alone (administrator or not)
+        // and the shared one by administrators alone; a person's row written again is new again for that person only.
+        static string[] Systems(JsonElement list) => list.GetProperty("items").EnumerateArray().Where(row => row.GetProperty("type").GetString() == "system")
+            .Select(row => row.GetProperty("title").GetString()!).Where(title => title.StartsWith("JellyfinMod NB Person ", StringComparison.Ordinal))
+            .Select(title => title["JellyfinMod NB Person ".Length..]).Order().ToArray();
+        await Seen(other);
+        await Seen(blocked);
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Shared", "", "trakt");
+            await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Viewer", "", "trakt", viewer.Id);
+            await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Blocked", "", "trakt", blocked.Id);
+            Assert(await database.Notifications.CountAsync(row => row.Key.StartsWith("system:nb-person")) == 3, "One key holds a shared row and one per person");
+        }
+
+        var mine = await List(viewer);
+        Assert(Systems(mine).SequenceEqual(["Viewer"]) && mine.GetProperty("newCount").GetInt32() == 1,
+            $"A person who is not an administrator sees their own System row alone, counted as new: {mine}");
+        Assert(Systems(await List(blocked)).SequenceEqual(["Blocked"]), "Another person sees their own row of the key alone");
+        var bystander = await List(other, admin: true);
+        Assert(Systems(bystander).SequenceEqual(["Shared"]) && bystander.GetProperty("newCount").GetInt32() == 1,
+            $"An administrator a row is not for sees the shared row alone: {bystander}");
+        Assert(Systems(await List(viewer, admin: true)).SequenceEqual(["Shared", "Viewer"]), "An administrator sees the shared row and their own");
+
+        await Seen(viewer);
+        await Seen(blocked);
+        await Seen(other);
+        Assert((await List(viewer)).GetProperty("newCount").GetInt32() == 0, "Seen covers a person's own System row");
+        await using (var database = new ModDbContext(dbPath))
+            await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Viewer Again", "", "trakt", viewer.Id);
+        mine = await List(viewer, admin: true);
+        Assert(Systems(mine).SequenceEqual(["Shared", "Viewer Again"]) && mine.GetProperty("newCount").GetInt32() == 1 &&
+            mine.GetProperty("items")[0].GetProperty("title").GetString() == "JellyfinMod NB Person Viewer Again" &&
+            (await List(blocked)).GetProperty("newCount").GetInt32() == 0 && (await List(other, admin: true)).GetProperty("newCount").GetInt32() == 0,
+            $"One person's System row written again replaces it and is new again for that person only: {mine}");
 
         // A grab admitted for the title drops its Available row.
         await using (var database = new ModDbContext(dbPath))

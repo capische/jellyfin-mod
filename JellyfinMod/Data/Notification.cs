@@ -3,7 +3,7 @@ namespace JellyfinMod.Data;
 /// <summary>
 /// One stored row of the notifications bar (design approved by the user 2026-12-01, workspace <c>reviews/notifications/PLAN.md</c>):
 /// Ready to Watch (an import finished, one row per grab), Available (an automation run found releases it would not grab, one
-/// row per title) or System (one row per key, administrators only). New Release rows are not stored: they are the user's own
+/// row per title) or System (one row per key, for administrators or for one person). New Release rows are not stored: they are the user's own
 /// New Releases aired in the last 30 days, read when the list is read. Kept 30 days.
 /// </summary>
 public sealed class Notification
@@ -14,8 +14,12 @@ public sealed class Notification
     /// <summary>Gets or sets <c>ready</c>, <c>available</c> or <c>system</c> (<see cref="NotificationTypes"/>).</summary>
     public string Type { get; set; } = NotificationTypes.System;
 
-    /// <summary>Gets or sets the dedup key: <c>ready:{grab}</c>, <c>available:{entry}</c>, <c>system:{key}</c>. Unique.</summary>
+    /// <summary>Gets or sets the dedup key: <c>ready:{grab}</c>, <c>available:{entry}</c>, <c>system:{key}</c> or
+    /// <c>system:{key}:{user}</c>. Unique.</summary>
     public string Key { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the one person a System row is for; without one it is for administrators.</summary>
+    public Guid? UserId { get; set; }
 
     /// <summary>Gets or sets the Jellyfin item the row plays or opens (the episode or the movie), if any.</summary>
     public Guid? ItemId { get; set; }
@@ -55,7 +59,7 @@ public static class NotificationTypes
     /// <summary>An automation run found releases for a wanted title but grabbed none (score or seeders).</summary>
     public const string Available = "available";
 
-    /// <summary>A note for administrators from a service of the plugin.</summary>
+    /// <summary>A note for administrators, or for one person, from a service of the plugin.</summary>
     public const string System = "system";
 
     /// <summary>An aired episode or season the user has not got yet (read from New Releases, never stored).</summary>
