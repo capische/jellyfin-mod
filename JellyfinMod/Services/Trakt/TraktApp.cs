@@ -17,8 +17,17 @@ internal static partial class TraktApp
     // Which app each access token in use belongs to, so a call sends that app's id (only borrowed tokens are listed).
     private static readonly ConcurrentDictionary<string, byte> StockTokens = new(StringComparer.Ordinal);
 
-    /// <summary>Gets a value indicating whether this build carries a Trakt app.</summary>
-    internal static bool IsBuiltIn => ClientId.Length > 0 && ClientSecret.Length > 0;
+    /// <summary>Gets a value indicating whether this build carries JellyfinMod's own Trakt app.</summary>
+    internal static bool HasOwn => ClientId.Length > 0 && ClientSecret.Length > 0;
+
+    /// <summary>Gets a value indicating whether anyone can connect: JellyfinMod's own app, or else the stock plugin's.</summary>
+    internal static bool IsBuiltIn => HasOwn || CanCarryOver;
+
+    /// <summary>
+    /// The app a new connection uses (user, 2026-12-02: "for now use stock app"): JellyfinMod's own once a build carries it,
+    /// else the stock plugin's (<see cref="Stock"/>). Its sign-ins are renewed with the same app.
+    /// </summary>
+    internal static string? ConnectApp => HasOwn ? null : Stock;
 
     /// <summary>Gets a value indicating whether this build can borrow sign-ins from the stock plugin.</summary>
     internal static bool CanCarryOver => StockClientId.Length > 0 && StockClientSecret.Length > 0;
@@ -38,5 +47,5 @@ internal static partial class TraktApp
 
     /// <summary>The <c>trakt-api-key</c> for a call made with this access token (or none).</summary>
     internal static string KeyFor(string? accessToken) =>
-        accessToken is not null && StockTokens.ContainsKey(accessToken) ? StockClientId : ClientId;
+        accessToken is not null && StockTokens.ContainsKey(accessToken) || !HasOwn ? StockClientId : ClientId;
 }
