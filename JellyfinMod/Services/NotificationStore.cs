@@ -42,7 +42,8 @@ public static class NotificationStore
     /// <summary>
     /// An automation run found releases for a title that has no file but grabbed none (below the profile's minimum score or
     /// seeders). One row per title: a title already listed is left as it is, so later runs do not make it new again. Added to the
-    /// run's own unit of work; the run saves it.
+    /// run's own unit of work; the run saves it. It keeps the catalog's episode, not an item: the list finds that episode's or
+    /// movie's item (a placeholder comes and goes) when it is read.
     /// </summary>
     public static async Task AvailableAsync(ModDbContext database, Entry entry, Episode? episode, string reason, DateTime now,
         CancellationToken cancellationToken)
@@ -52,7 +53,7 @@ public static class NotificationStore
             await database.Notifications.AnyAsync(row => row.Key == key, cancellationToken).ConfigureAwait(false)) return;
         database.Notifications.Add(new Notification
         {
-            Type = NotificationTypes.Available, Key = key, EntryId = entry.Id, ItemId = episode?.JellyfinItemId ?? entry.JellyfinItemId,
+            Type = NotificationTypes.Available, Key = key, EntryId = entry.Id, ItemId = episode?.Id,
             Title = Clip(entry.Title, 300), Detail = Clip(episode is null ? reason : $"{EpisodeCode(episode)} · {reason}", 500), CreatedAt = now
         });
         await PruneAsync(database, now, cancellationToken).ConfigureAwait(false);

@@ -59,7 +59,9 @@ internal static class NewReleasesScenarios
         var tvC = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
         // A fourth, readable TV library a catalog entry still names after Jellyfin moved its series to the private one.
         var tvD = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.tvshows };
-        var root = new Root(blocked.Id, [tv, tvB, tvD]);
+        // A movie library, for the notifications bar's movie row.
+        var movies = new Library { Id = Guid.NewGuid(), CollectionType = CollectionType.movies };
+        var root = new Root(blocked.Id, [tv, tvB, tvD, movies]);
         var items = new Dictionary<Guid, BaseItem>();
         // Which library each series is in; a user's blocked tags hide a series or an episode from that user's queries, as in Jellyfin.
         var seriesLibrary = new Dictionary<Guid, Guid>();
@@ -111,7 +113,7 @@ internal static class NewReleasesScenarios
                 new() { ItemId = tv.Id.ToString(), Name = "Shows" }, new() { ItemId = tvB.Id.ToString(), Name = "Shows B" },
                 new() { ItemId = tvC.Id.ToString(), Name = "Shows C" }, new() { ItemId = tvD.Id.ToString(), Name = "Shows D" }
             },
-            "GetCollectionFolders" when args?[0] is BaseItem item => new[] { tv, tvB, tvC, tvD }
+            "GetCollectionFolders" when args?[0] is BaseItem item => new[] { tv, tvB, tvC, tvD, movies }
                 .Where(folder => seriesLibrary.GetValueOrDefault(item is JellyfinEpisode episode ? episode.SeriesId : item.Id) == folder.Id)
                 .Cast<Folder>().ToList(),
             "get_IsScanRunning" => false,
@@ -214,7 +216,7 @@ internal static class NewReleasesScenarios
         http.BaseAddress = new Uri(address);
 
         await PreloadAsync(app.Services, dbPath, tv.Id, today, tmdbRequests);
-        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, tvC.Id, tvD.Id, today, viewer, other, blocked, tagged, follower, skipper, items, played, seriesLibrary, notices);
+        await EndpointAsync(address, dbPath, tv.Id, tvB.Id, tvC.Id, tvD.Id, movies.Id, today, viewer, other, blocked, tagged, follower, skipper, items, played, seriesLibrary, notices);
     }
 
     /// <summary>nr.t1, checks 1–2: a series that has not ended is refreshed once a day, an ended one never, an old one once.</summary>
@@ -294,7 +296,7 @@ internal static class NewReleasesScenarios
     }
 
     /// <summary>nr.t2: the endpoint over authenticated HTTP.</summary>
-    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, Guid libraryB, Guid libraryC, Guid libraryD, DateTime today, User viewer, User other, User blocked, User tagged,
+    private static async Task EndpointAsync(string address, string dbPath, Guid libraryId, Guid libraryB, Guid libraryC, Guid libraryD, Guid movieLibrary, DateTime today, User viewer, User other, User blocked, User tagged,
         User follower, User skipper, Dictionary<Guid, BaseItem> items, Dictionary<Guid, List<JellyfinEpisode>> played, Dictionary<Guid, Guid> seriesLibrary, Notices notices)
     {
         var seriesIds = new List<Guid>();
@@ -589,9 +591,23 @@ internal static class NewReleasesScenarios
             $"A season whose listed episodes outnumber TMDB's count is not out in full: its latest aired episode is the card: {third}");
 
         // The notifications bar (nb.1) on this host, while the viewer has releases of the last 30 days: an episode file the viewer may see, and one in a library no fixture user reads.
-        var nbShown = Native(MakeSeries("JellyfinMod NB Shown"), 2, 4, false);
+        // Placeholders of an episode and a movie with no file, the episode's with a still.
+        var nbSeries = MakeSeries("JellyfinMod NB Shown");
+        var nbShown = Native(nbSeries, 2, 4, false);
         var nbHidden = Native(MakeSeries("JellyfinMod NB Hidden", libraryC), 2, 4, false);
-        await NotificationsScenarios.RunAsync(address, dbPath, libraryId, viewer, blocked, other, nbShown, nbHidden);
+        var nbMissing = Native(nbSeries, 2, 5, true);
+        nbMissing.ImageInfos = [new ItemImageInfo { Type = ImageType.Primary, Path = "/still.jpg" }];
+        var moviePath = PlaceholderItems.MoviePath(movieLibrary, 9804);
+        var nbMovie = new MediaBrowser.Controller.Entities.Movies.Movie
+        {
+            Id = ItemId(moviePath, typeof(MediaBrowser.Controller.Entities.Movies.Movie)), Name = "JellyfinMod NB Movie", IsPlaceHolder = true, Path = moviePath
+        };
+        items[nbMovie.Id] = nbMovie;
+        seriesLibrary[nbMovie.Id] = movieLibrary;
+        await NotificationsScenarios.RunAsync(address, dbPath, libraryId, movieLibrary, libraryC, viewer, blocked, other, nbShown, nbHidden, nbMissing, nbMovie,
+            items, seriesLibrary);
+        items.Remove(nbMissing.Id);
+        items.Remove(nbMovie.Id);
 
         var calendar = await Read(viewer, "?limit=0&upcoming=true");
         var soon = calendar.GetProperty("upcoming").EnumerateArray().ToArray();
@@ -894,6 +910,8 @@ internal static class NewReleasesScenarios
     private sealed class NrSeries : Series
     {
         public static Func<Series, InternalItemsQuery, IReadOnlyList<BaseItem>> Episodes { get; set; } = (_, _) => [];
+
+        public override string GetClientTypeName() => nameof(Series);
 
         protected override MediaBrowser.Model.Querying.QueryResult<BaseItem> GetItemsInternal(InternalItemsQuery query)
         {

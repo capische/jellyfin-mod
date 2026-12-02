@@ -2,9 +2,11 @@ using System.Globalization;
 using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Placeholders;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
+using Series = MediaBrowser.Controller.Entities.TV.Series;
 using TvEpisode = MediaBrowser.Controller.Entities.TV.Episode;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
@@ -54,16 +56,30 @@ public sealed class NotificationsController(
         var entryIds = stored.Where(row => row.EntryId is not null).Select(row => row.EntryId!.Value).Distinct().ToList();
         var entries = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
             .ToDictionaryAsync(entry => entry.Id, cancellationToken).ConfigureAwait(false);
+        var episodeIds = stored.Where(row => row.Type == NotificationTypes.Available && row.ItemId is not null).Select(row => row.ItemId!.Value).ToList();
+        var episodes = await database.Episodes.AsNoTracking().Where(episode => episodeIds.Contains(episode.Id))
+            .ToDictionaryAsync(episode => episode.Id, cancellationToken).ConfigureAwait(false);
+        var bound = (await database.EntryBindings.AsNoTracking().Where(binding => entryIds.Contains(binding.EntryId))
+            .Select(binding => new { binding.EntryId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(binding => binding.EntryId, binding => binding.JellyfinItemId);
         foreach (var row in stored)
         {
             if (rows.Count >= NotificationStore.MaxRows) break;
             // A System row for one person is theirs alone, administrator or not.
             if (row.UserId is { } person ? person != user.Id : row.Type is NotificationTypes.Available or NotificationTypes.System && !administrator) continue;
-            var item = row.ItemId is { } itemId ? Item(itemId) : null;
+            BaseItem? item = null;
+            if (row.Type == NotificationTypes.Available)
+            {
+                if (row.EntryId is not { } entryId || !entries.TryGetValue(entryId, out var entry) || !access.CanRead(user, entry)) continue;
+                item = ItemsOf(entry, row.ItemId is { } episodeId ? episodes.GetValueOrDefault(episodeId) : null, bound[entryId])
+                    .FirstOrDefault(found => Visible(user, found));
+            }
+            else if (row.ItemId is { } itemId)
+            {
+                item = Item(itemId);
+            }
+
             if (row.Type == NotificationTypes.Ready && (item is null || !Visible(user, item))) continue;
-            if (row.Type == NotificationTypes.Available &&
-                (row.EntryId is not { } entryId || !entries.TryGetValue(entryId, out var entry) || !access.CanRead(user, entry))) continue;
-            if (row.Type == NotificationTypes.Available && item is not null && !Visible(user, item)) item = null;
             var (imageId, imageType) = Image(item);
             // SQLite gives the time back without its kind; it was written in UTC, and the client reads it as UTC.
             rows.Add(new NotificationRow(row.Id.ToString("N"), row.Type, row.Title, row.Detail, DateTime.SpecifyKind(row.CreatedAt, DateTimeKind.Utc),
@@ -119,6 +135,28 @@ public sealed class NotificationsController(
             logger.LogDebug("JellyfinMod listed notifications without New Releases: {Error}", error.Message);
             return [];
         }
+    }
+
+    /// <summary>
+    /// The items an Available row can stand for, best first, as Jellyfin holds them now (a placeholder comes and goes, and a real
+    /// series replaces the plugin's own): the episode's or the movie's own item, else its placeholder, else an episode's series.
+    /// </summary>
+    private IEnumerable<BaseItem> ItemsOf(Entry entry, Episode? episode, IEnumerable<Guid> bound)
+    {
+        // The order the entry's own page reads them in, so the release picker finds the episode by the item named here.
+        var titles = new List<Guid>();
+        if (entry.JellyfinItemId is { } own) titles.Add(own);
+        if (entry.TargetLibraryId is { } libraryId)
+            titles.Add(entry.MediaType == "movie"
+                ? library.GetNewItemId(PlaceholderItems.MoviePath(libraryId, entry.TmdbId), typeof(Movie))
+                : library.GetNewItemId(PlaceholderItems.SeriesPath(libraryId, entry.TmdbId), typeof(Series)));
+        titles.AddRange(bound.Order());
+        var ids = episode is null
+            ? titles
+            : titles.Select(seriesId => library.GetNewItemId(
+                    PlaceholderItems.EpisodePath(seriesId, episode.SeasonNumber, episode.EpisodeNumber), typeof(TvEpisode)))
+                .Prepend(episode.JellyfinItemId ?? Guid.Empty).Concat(titles);
+        return ids.Where(id => id != Guid.Empty).Select(Item).OfType<BaseItem>();
     }
 
     private BaseItem? Item(Guid id)

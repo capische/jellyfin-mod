@@ -21,7 +21,8 @@ public sealed class Notification
     /// <summary>Gets or sets the one person a System row is for; without one it is for administrators.</summary>
     public Guid? UserId { get; set; }
 
-    /// <summary>Gets or sets the Jellyfin item the row plays or opens (the episode or the movie), if any.</summary>
+    /// <summary>Gets or sets the Jellyfin item a Ready row plays (the episode or the movie); an Available row's catalog episode, if
+    /// it is for one.</summary>
     public Guid? ItemId { get; set; }
 
     /// <summary>Gets or sets the catalog entry (Available's release picker; Ready's and Available's access check), if any.</summary>

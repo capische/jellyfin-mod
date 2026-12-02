@@ -7,6 +7,7 @@ using JellyfinMod.Services;
 using MediaBrowser.Controller.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using TvEpisode = MediaBrowser.Controller.Entities.TV.Episode;
 
 /// <summary>
 /// The notifications bar (nb.1) over the New Releases host (a real Kestrel host: production MVC, authentication, serialization and
@@ -15,15 +16,18 @@ using Microsoft.Extensions.Logging.Abstractions;
 /// </summary>
 internal static class NotificationsScenarios
 {
-    public static async Task RunAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other,
-        BaseItem shown, BaseItem hidden)
+    public static async Task RunAsync(string address, string dbPath, Guid libraryId, Guid movieLibrary, Guid privateLibrary, User viewer, User blocked,
+        User other, BaseItem shown, BaseItem hidden, TvEpisode missing, BaseItem missingMovie, Dictionary<Guid, BaseItem> items,
+        Dictionary<Guid, Guid> libraryOf)
     {
-        await RunCoreAsync(address, dbPath, libraryId, viewer, blocked, other, shown, hidden);
+        await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
 
-    private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other, BaseItem shown, BaseItem hidden)
+    private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, Guid movieLibrary, Guid privateLibrary, User viewer, User blocked,
+        User other, BaseItem shown, BaseItem hidden, TvEpisode missing, BaseItem missingMovie, Dictionary<Guid, BaseItem> items,
+        Dictionary<Guid, Guid> libraryOf)
     {
         using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
         using (var refused = await anonymous.GetAsync("/JellyfinMod/Notifications"))
@@ -208,6 +212,59 @@ internal static class NotificationsScenarios
 
         Assert(!Types(await List(viewer, admin: true)).Contains("available"), "A grab's admission drops the title's Available row");
 
+        // An Available row stands for its own episode or movie, found when the list is read: the placeholder, which comes and goes;
+        // an episode without one stands for its series, and nothing the user may not see is named.
+        Guid seriesEntry = Guid.NewGuid(), movieEntry = Guid.NewGuid();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            Entry Title(Guid id, string type, int tmdb, string title, Guid inLibrary, Guid? itemId) => new()
+            {
+                Id = id, MediaType = type, TmdbId = tmdb, Title = title, TargetLibraryId = inLibrary, JellyfinItemId = itemId, Monitored = true,
+                MetadataJson = JsonSerializer.Serialize(new TmdbMetadata(type, tmdb, title, null, null, null, null, null, null, false, null, null,
+                    [], [], [], EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: "Released"))
+            };
+            var series = Title(seriesEntry, "series", 9803, "JellyfinMod NB Shown", libraryId, missing.SeriesId);
+            var movie = Title(movieEntry, "movie", 9804, "JellyfinMod NB Movie", movieLibrary, null);
+            var episode = new JellyfinMod.Data.Episode { EntryId = seriesEntry, TmdbId = 980305, SeasonNumber = 2, EpisodeNumber = 5, Title = "Missing" };
+            database.Entries.AddRange(series, movie);
+            database.Episodes.Add(episode);
+            await NotificationStore.AvailableAsync(database, series, episode, "1 release found · not grabbed: too few seeders", DateTime.UtcNow, default);
+            await NotificationStore.AvailableAsync(database, movie, null, "1 release found · not grabbed: too few seeders", DateTime.UtcNow, default);
+            await database.SaveChangesAsync();
+        }
+
+        async Task<JsonElement> Available(Guid id) => (await List(viewer, admin: true)).GetProperty("items").EnumerateArray()
+            .Single(row => row.GetProperty("type").GetString() == "available" && Guid.Parse(row.GetProperty("entryId").GetString()!) == id);
+        static Guid? Named(JsonElement row, string name) => row.TryGetProperty(name, out var value) ? Guid.Parse(value.GetString()!) : null;
+        var episodeRow = await Available(seriesEntry);
+        Assert(Named(episodeRow, "itemId") == missing.Id && episodeRow.GetProperty("itemType").GetString() == "Episode" &&
+            Named(episodeRow, "seriesId") == missing.SeriesId && Named(episodeRow, "imageItemId") == missing.Id &&
+            episodeRow.GetProperty("imageType").GetString() == "Primary",
+            $"An Available row for an episode with no file names that episode's placeholder and its still: {episodeRow}");
+        var movieRow = await Available(movieEntry);
+        Assert(Named(movieRow, "itemId") == missingMovie.Id && movieRow.GetProperty("itemType").GetString() == "Movie" &&
+            Named(movieRow, "imageItemId") == missingMovie.Id, $"An Available row for a movie with no file names its placeholder and its picture: {movieRow}");
+        items.Remove(missing.Id);
+        episodeRow = await Available(seriesEntry);
+        Assert(Named(episodeRow, "itemId") == missing.SeriesId && episodeRow.GetProperty("itemType").GetString() == "Series",
+            $"Without a placeholder the row stands for the series: {episodeRow}");
+        items[missing.Id] = missing;
+        Assert(Named(await Available(seriesEntry), "itemId") == missing.Id, "A placeholder made again is the row's episode again");
+        var shelf = libraryOf[missing.SeriesId];
+        libraryOf[missing.SeriesId] = privateLibrary;
+        episodeRow = await Available(seriesEntry);
+        Assert(Named(episodeRow, "itemId") is null && Named(episodeRow, "imageItemId") is null,
+            $"An item Jellyfin now files in a library the user cannot read is not named: {episodeRow}");
+        libraryOf[missing.SeriesId] = shelf;
+        var blockedList = await List(blocked, admin: true);
+        Assert(!Types(blockedList).Contains("available"), $"An administrator without the libraries sees neither row: {blockedList}");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            NotificationStore.DropAvailable(database, seriesEntry);
+            NotificationStore.DropAvailable(database, movieEntry);
+            await database.SaveChangesAsync();
+        }
+
         // At most 50 rows, newest first.
         await using (var database = new ModDbContext(dbPath))
         {
@@ -227,8 +284,10 @@ internal static class NotificationsScenarios
         {
             database.Notifications.RemoveRange(database.Notifications);
             database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
-            database.Episodes.RemoveRange(database.Episodes.Where(episode => episode.EntryId == entryId || episode.EntryId == hiddenEntry));
-            database.Entries.RemoveRange(database.Entries.Where(entry => entry.Id == entryId || entry.Id == hiddenEntry));
+            database.Episodes.RemoveRange(database.Episodes.Where(episode => episode.EntryId == entryId || episode.EntryId == hiddenEntry ||
+                episode.EntryId == seriesEntry));
+            database.Entries.RemoveRange(database.Entries.Where(entry => entry.Id == entryId || entry.Id == hiddenEntry || entry.Id == seriesEntry ||
+                entry.Id == movieEntry));
             await database.SaveChangesAsync();
         }
     }
