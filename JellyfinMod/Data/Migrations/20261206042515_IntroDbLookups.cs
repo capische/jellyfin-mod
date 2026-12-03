@@ -22,8 +22,7 @@ namespace JellyfinMod.Data.Migrations
                     AskedAt = table.Column<DateTime>(type: "TEXT", nullable: false),
                     Outcome = table.Column<string>(type: "TEXT", maxLength: 16, nullable: false),
                     DueAt = table.Column<DateTime>(type: "TEXT", nullable: true),
-                    Segments = table.Column<int>(type: "INTEGER", nullable: false),
-                    PluginVersion = table.Column<string>(type: "TEXT", maxLength: 32, nullable: true)
+                    Segments = table.Column<int>(type: "INTEGER", nullable: false)
                 },
                 constraints: table =>
                 {

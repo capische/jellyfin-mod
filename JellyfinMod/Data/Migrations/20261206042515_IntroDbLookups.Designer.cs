@@ -1482,10 +1482,6 @@ namespace JellyfinMod.Data.Migrations
                         .HasMaxLength(16)
                         .HasColumnType("TEXT");
 
-                    b.Property<string>("PluginVersion")
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
                     b.Property<int>("Segments")
                         .HasColumnType("INTEGER");
 

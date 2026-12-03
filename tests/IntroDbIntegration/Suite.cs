@@ -40,6 +40,8 @@ internal static partial class Suite
         using var jellyfin = new Jellyfin(new Uri($"http://127.0.0.1:{port}/"), $"jellyfinmod-{name}");
         await jellyfin.SignInAsync();
         JsonObject? original = null;
+        // What the run reached, so cleanup undoes only that: a failed precondition changes nothing.
+        bool pointed = false, installed = false;
         try
         {
             Assert(Directory.Exists(plugins) && !Directory.Exists(standInFolder), $"{name}'s plugin folder is on this Mac and holds no stand-in");
@@ -55,7 +57,11 @@ internal static partial class Suite
                 config["IntroDbTestRefreshSeconds"] = 1;
                 config["IntroDbEnabled"] = true;
                 foreach (var kind in new[] { "IntroDbIntro", "IntroDbRecap", "IntroDbCredits", "IntroDbPreview" }) config[kind] = true;
+                // No key during the run, set aside rather than cleared, so the environment's own key survives step K's changes and
+                // comes back with the restored settings.
+                config["IntroDbApiKeyRef"] = null;
             });
+            pointed = true;
             Assert((bool?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["providerOverride"] == true,
                 "The hidden IntroDbBaseUrl points JellyfinMod at the stand-in and the settings say so");
             await CleanSlateAsync(jellyfin, fake, items);
@@ -113,10 +119,10 @@ internal static partial class Suite
                 await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 10000-40000, Outro 1400000-{items.Episode1Runtime / 10000}", $"{what} keeps the rows");
             }
 
-            // A refused number is remembered until the plugin version changes; the next answer comes once it is forgotten.
+            // A refused number waits 14 days, like a title TheIntroDB has nothing for; Look Again Now forgets it sooner.
             await Task.Delay(1500);
             calls = await ScanAsync(jellyfin, fake);
-            Assert(calls.All(call => call.Target != Scripts.Episode1), "A refused episode is not asked again by this plugin version", Targets(calls));
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "A refused episode waits 14 days, as one TheIntroDB has nothing for does", Targets(calls));
 
             // E. Look Again Now forgets the refusal too. The episode still has rows and no record now, which is what a takeover
             // looks like: it is remembered as found without a request; once due (the short test refresh), changed times replace
@@ -234,6 +240,7 @@ internal static partial class Suite
             // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.
             await CleanSlateAsync(jellyfin, fake, items);
             await SetRefreshSecondsAsync(jellyfin, 0);
+            installed = true;
             InstallStandIn(workspace, standInFolder);
             await jellyfin.RestartAsync(name);
             Assert((string?)(await jellyfin.GetAsync("JellyfinMod/IntroDb/Status"))!["stock"] == "active", "With the stand-in loaded, the stock plugin reads active");
@@ -268,15 +275,15 @@ internal static partial class Suite
             {
                 fake.Override = null;
                 fake.AcceptedKey = null;
-                var items = await Items.FindAsync(jellyfin);
-                await CleanSlateAsync(jellyfin, fake, items);
+                // Rows and records are cleared only through the stand-in; settings are restored only when they were read.
+                if (pointed) await CleanSlateAsync(jellyfin, fake, await Items.FindAsync(jellyfin));
                 if (original is not null)
                 {
                     original["IntroDbRevision"] = (int?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["revision"] + 1;
                     await jellyfin.SendAsync(HttpMethod.Post, $"Plugins/{ModPluginId}/Configuration", original);
                 }
 
-                if (Directory.Exists(standInFolder))
+                if (installed && Directory.Exists(standInFolder))
                 {
                     Directory.Delete(standInFolder, true);
                     await jellyfin.RestartAsync(name);

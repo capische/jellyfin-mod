@@ -50,6 +50,8 @@ internal static partial class Suite
         using var jellyfin = new Jellyfin(new Uri($"http://127.0.0.1:{port}/"), $"jellyfinmod-{name}");
         await jellyfin.SignInAsync();
         JsonObject? original = null;
+        // What the run reached, so cleanup undoes only that: a failed precondition changes nothing.
+        bool pointed = false, stopped = false, copied = false, xmlWritten = false;
         try
         {
             Assert(Directory.GetDirectories(plugins, "TheIntroDB*").Length == 0, $"{name} has no TheIntroDB plugin installed before the run");
@@ -63,6 +65,7 @@ internal static partial class Suite
                 config["IntroDbEnabled"] = true;
                 foreach (var kind in new[] { "IntroDbIntro", "IntroDbRecap", "IntroDbCredits", "IntroDbPreview" }) config[kind] = true;
             });
+            pointed = true;
             // The scan inside the clean slate also restarts the Media Segment Scan's 12-hour interval, so it cannot run while the
             // real stock plugin is loaded below.
             await CleanSlateAsync(jellyfin, fake, items);
@@ -77,9 +80,12 @@ internal static partial class Suite
 
             // Stage the server the stock plugin ran on, with Jellyfin stopped: its folder, its settings with a key, its rows.
             Jellyfin.Docker("stop", name);
+            stopped = true;
             foreach (var file in new[] { "", "-wal", "-shm" }.Select(suffix => database + suffix).Where(File.Exists))
                 File.Copy(file, Path.Combine(pool, Path.GetFileName(file) + ".introdb-first-install.bak"), true);
+            copied = true;
             CopyFolder(stockSource!, stockFolder);
+            xmlWritten = true;
             new XDocument(new XElement("PluginConfiguration",
                 new XElement("ApiKey", key),
                 new XElement("EnableIntro", true), new XElement("EnableRecap", true), new XElement("EnableCredits", true), new XElement("EnablePreview", true),
@@ -95,6 +101,7 @@ internal static partial class Suite
                 """);
             var borrowsBefore = CountInLogs(logs, BorrowLine);
             Jellyfin.Docker("start", name);
+            stopped = false;
             await jellyfin.WaitUpAsync();
 
             // a. The key is borrowed on the first start, stored write-only, and the log says so without it.
@@ -175,19 +182,23 @@ internal static partial class Suite
             {
                 fake.Override = null;
                 fake.AcceptedKey = null;
-                var stockFolders = Directory.GetDirectories(plugins, "TheIntroDB_*");
-                if (stockFolders.Length > 0)
+                if (copied && Directory.Exists(stockFolder))
                 {
                     Jellyfin.Docker("stop", name);
-                    foreach (var folder in stockFolders) Directory.Delete(folder, true);
+                    stopped = true;
+                    Directory.Delete(stockFolder, true);
                 }
 
-                if (stockXmlBefore is not null) File.WriteAllBytes(stockXml, stockXmlBefore);
-                else if (File.Exists(stockXml)) File.Delete(stockXml);
-                Jellyfin.Docker("start", name);
-                await jellyfin.WaitUpAsync();
-                var items = await Items.FindAsync(jellyfin);
-                await CleanSlateAsync(jellyfin, fake, items);
+                if (xmlWritten && stockXmlBefore is not null) File.WriteAllBytes(stockXml, stockXmlBefore);
+                else if (xmlWritten && File.Exists(stockXml)) File.Delete(stockXml);
+                if (stopped)
+                {
+                    Jellyfin.Docker("start", name);
+                    await jellyfin.WaitUpAsync();
+                }
+
+                // Rows and records are cleared only through the stand-in; settings are restored only when they were read.
+                if (pointed) await CleanSlateAsync(jellyfin, fake, await Items.FindAsync(jellyfin));
                 if (original is not null)
                 {
                     original["IntroDbRevision"] = (int?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["revision"] + 1;
@@ -196,7 +207,7 @@ internal static partial class Suite
 
                 // The safety copy of jellyfin.db is only for a cleanup that fails; a clean one leaves nothing behind.
                 foreach (var copy in Directory.GetFiles(pool, "jellyfin.db*.introdb-first-install.bak")) File.Delete(copy);
-                Console.WriteLine("cleanup - stock plugin removed, its settings restored, no TheIntroDB rows or records, JellyfinMod settings restored");
+                Console.WriteLine($"cleanup - undid what the run reached: stock plugin copy {(copied ? "removed" : "never made")}, TheIntroDB rows and records {(pointed ? "cleared" : "untouched")}, JellyfinMod settings {(original is not null ? "restored" : "untouched")}");
             }
             catch (Exception error)
             {
@@ -205,15 +216,15 @@ internal static partial class Suite
         }
     }
 
-    /// <summary>
-    /// Copies the stock plugin's folder with its automatic update off: Jellyfin's Update Plugins task runs at every start and
-    /// would otherwise download the newest release from the plugin repository mid-run.
-    /// </summary>
     /// <summary>The notifications bar's System rows about the borrowed key, as the bar reads them for the signed-in user.</summary>
     private static async Task<List<JsonNode>> BorrowRowsAsync(Jellyfin jellyfin) =>
         (await jellyfin.GetAsync("JellyfinMod/Notifications"))!["items"]!.AsArray()
             .Where(row => (string?)row!["type"] == "system" && (string?)row["title"] == "TheIntroDB Key Borrowed").Select(row => row!).ToList();
 
+    /// <summary>
+    /// Copies the stock plugin's folder with its automatic update off: Jellyfin's Update Plugins task runs at every start and
+    /// would otherwise download the newest release from the plugin repository mid-run.
+    /// </summary>
     private static void CopyFolder(string from, string to)
     {
         Directory.CreateDirectory(to);

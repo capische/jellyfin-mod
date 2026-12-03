@@ -59,18 +59,10 @@ public sealed class IntroDbController(
         {
             Status = 409, Type = "revision_conflict", Title = "This configuration changed since it was loaded. Reload and try again."
         });
+        // The database first, then the configuration: a database failure leaves the settings as they were.
         var kinds = (configuration.IntroDbIntro, configuration.IntroDbRecap, configuration.IntroDbCredits, configuration.IntroDbPreview);
-        var previous = configuration.IntroDbApiKeyRef;
-        if (request.Enabled is { } enabled) configuration.IntroDbEnabled = enabled;
-        if (request.Intro is { } intro) configuration.IntroDbIntro = intro;
-        if (request.Recap is { } recap) configuration.IntroDbRecap = recap;
-        if (request.Credits is { } credits) configuration.IntroDbCredits = credits;
-        if (request.Preview is { } preview) configuration.IntroDbPreview = preview;
-        if (request.RefreshDays is { } days) configuration.IntroDbRefreshDays = days;
-        if (request.ApiKey.Action != "unchanged")
-            configuration.IntroDbApiKeyRef = request.ApiKey.Action == "replace" ? await secrets.AddAsync(request.ApiKey.Value!.Trim(), cancellationToken) : null;
-        configuration.IntroDbRevision++;
-        if (kinds != (configuration.IntroDbIntro, configuration.IntroDbRecap, configuration.IntroDbCredits, configuration.IntroDbPreview))
+        var nextKinds = (request.Intro ?? kinds.Item1, request.Recap ?? kinds.Item2, request.Credits ?? kinds.Item3, request.Preview ?? kinds.Item4);
+        if (kinds != nextKinds)
         {
             var now = clock.GetUtcNow().UtcDateTime;
             await database.IntroDbLookups.Where(row => row.Outcome == IntroDbOutcomes.Found)
@@ -81,9 +73,22 @@ public sealed class IntroDbController(
         database.History.Add(new HistoryRecord
         {
             EntryId = Guid.Empty, EventType = "settings_changed", Summary = "Settings changed: TheIntroDB",
-            Data = JsonSerializer.Serialize(new { area = "introdb", revision = configuration.IntroDbRevision, userId })
+            Data = JsonSerializer.Serialize(new { area = "introdb", revision = configuration.IntroDbRevision + 1, userId })
         });
         await database.SaveChangesAsync(cancellationToken);
+
+        var previous = configuration.IntroDbApiKeyRef;
+        var keyRef = request.ApiKey.Action switch
+        {
+            "replace" => await secrets.AddAsync(request.ApiKey.Value!.Trim(), cancellationToken),
+            "clear" => null,
+            _ => previous
+        };
+        if (request.Enabled is { } enabled) configuration.IntroDbEnabled = enabled;
+        (configuration.IntroDbIntro, configuration.IntroDbRecap, configuration.IntroDbCredits, configuration.IntroDbPreview) = nextKinds;
+        if (request.RefreshDays is { } days) configuration.IntroDbRefreshDays = days;
+        configuration.IntroDbApiKeyRef = keyRef;
+        configuration.IntroDbRevision++;
         Plugin.Instance.UpdateConfiguration(configuration);
         if (previous != configuration.IntroDbApiKeyRef) await secrets.RemoveAsync(previous, CancellationToken.None);
         return await DtoAsync(configuration, cancellationToken);

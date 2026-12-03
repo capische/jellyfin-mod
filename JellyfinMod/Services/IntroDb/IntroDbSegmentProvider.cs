@@ -36,13 +36,16 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// <summary>The provider's name, shared with the stock plugin on purpose (plan Q1).</summary>
     public const string ProviderName = "TheIntroDB";
 
-    /// <summary>How long an item TheIntroDB has nothing for waits before it is asked again.</summary>
+    /// <summary>
+    /// How long an item TheIntroDB has nothing for, or whose numbers it refused (a season TVDB does not list yet), waits before it
+    /// is asked again.
+    /// </summary>
     public static readonly TimeSpan NotFoundWait = TimeSpan.FromDays(14);
 
-    /// <summary>The plugin version a refusal is recorded against; a new version asks again.</summary>
-    public static readonly string Version = typeof(IntroDbSegmentProvider).Assembly.GetName().Version?.ToString() ?? "0";
-
     private readonly ConcurrentDictionary<Guid, byte> _loggedSeries = new();
+
+    // The key reference a refused key was last logged for, so a scan logs it once, not once per title.
+    private string? _refusedKeyLogged;
 
     /// <inheritdoc />
     public string Name => ProviderName;
@@ -98,16 +101,24 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
             case IntroDbAnswers.Found:
             {
                 var segments = Map(answer.Ranges, item, settings);
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false), null, segments.Count, cancellationToken)
-                    .ConfigureAwait(false);
-                return segments;
+                // An answer that maps to nothing while a kind is switched on (empty arrays, ranges dropped for want of a runtime)
+                // is not TheIntroDB's "nothing here": keep the rows. With every kind off, empty is meant and clears them.
+                var anyKind = settings.IntroDbIntro || settings.IntroDbRecap || settings.IntroDbCredits || settings.IntroDbPreview;
+                var kept = segments.Count == 0 && anyKind;
+                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false),
+                    kept ? existing.Count : segments.Count, cancellationToken).ConfigureAwait(false);
+                return kept ? existing : segments;
             }
 
             case IntroDbAnswers.NotFound:
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + NotFoundWait, null, 0, cancellationToken).ConfigureAwait(false);
+                await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + NotFoundWait, 0, cancellationToken).ConfigureAwait(false);
                 return [];
             case IntroDbAnswers.Refused:
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, null, Version, existing.Count, cancellationToken).ConfigureAwait(false);
+                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, now + NotFoundWait, existing.Count, cancellationToken).ConfigureAwait(false);
+                return existing;
+            case IntroDbAnswers.Unauthorized:
+                if (Interlocked.Exchange(ref _refusedKeyLogged, settings.IntroDbApiKeyRef ?? string.Empty) != (settings.IntroDbApiKeyRef ?? string.Empty))
+                    logger.LogWarning("TheIntroDB refused JellyfinMod's API key; lookups keep the existing skip times until the key is changed in Settings › TheIntroDB");
                 return existing;
             default:
                 return existing;
@@ -116,14 +127,13 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     /// <summary>
     /// Whether a recorded item is asked now. A found item waits for its due time, unless its rows are no longer the ones it
-    /// wrote (Jellyfin's segment editor, a replace-all refresh removed them): then it is asked at once. A not-found item waits for its due time; a refused one for a new
-    /// plugin version.
+    /// wrote (Jellyfin's segment editor, a replace-all refresh removed them): then it is asked at once. A not-found or refused
+    /// item waits for its due time.
     /// </summary>
     private static bool Due(IntroDbLookup record, int existingCount, DateTime now) => record.Outcome switch
     {
         IntroDbOutcomes.Found => existingCount != record.Segments || record.DueAt is not { } due || due <= now,
-        IntroDbOutcomes.NotFound => record.DueAt is not { } due || due <= now,
-        IntroDbOutcomes.Refused => record.PluginVersion != Version,
+        IntroDbOutcomes.NotFound or IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now,
         _ => true
     };
 
@@ -139,7 +149,7 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         return TimeSpan.FromDays(days * factor);
     }
 
-    private static async Task RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due, string? version,
+    private static async Task RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due,
         int segments, CancellationToken cancellationToken)
     {
         if (record is null)
@@ -151,7 +161,6 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         record.AskedAt = DateTime.UtcNow;
         record.Outcome = outcome;
         record.DueAt = due;
-        record.PluginVersion = version;
         record.Segments = segments;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
     }

@@ -496,7 +496,6 @@ public class ModDbContext : DbContext
             e.HasKey(x => x.ItemId);
             e.Property(x => x.ItemId).ValueGeneratedNever();
             e.Property(x => x.Outcome).HasMaxLength(16);
-            e.Property(x => x.PluginVersion).HasMaxLength(32);
             e.HasIndex(x => x.Outcome);
         });
     }

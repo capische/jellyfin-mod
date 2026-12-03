@@ -11,10 +11,11 @@ using Microsoft.Extensions.Logging;
 namespace JellyfinMod.Services.IntroDb;
 
 /// <summary>
-/// The stock TheIntroDB plugin as Jellyfin's own plugin list reports it (plan §3.2, Q2). <c>active</c>: enabled and loaded;
-/// <c>turned_off</c>: disabled while its assembly is still loaded, so it still runs until Jellyfin restarts; <c>none</c>: absent,
-/// or disabled and not loaded. Of the plugin's files JellyfinMod reads one value, once: its API key, borrowed on the first start
-/// (IDB4, user 2026-12-01, which supersedes plan §3.2's "never its settings or files").
+/// The stock TheIntroDB plugin as Jellyfin's own plugin list reports it (plan §3.2, Q2). <c>active</c>: a copy is enabled and a
+/// copy is loaded (after an automatic update the loaded copy is Superseded and the new one is Active until a restart, and the
+/// plugin still runs); <c>turned_off</c>: a copy is loaded and none is enabled, so it still runs until Jellyfin restarts;
+/// <c>none</c>: absent, or disabled and not loaded. Of the plugin's files JellyfinMod reads one value: its API key, borrowed
+/// once (IDB4, user 2026-12-01, which supersedes plan §3.2's "never its settings or files").
 /// </summary>
 public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths paths, AcquisitionSecretStore secrets, IServiceScopeFactory scopes,
     ILogger<IntroDbStockPlugin> logger)
@@ -31,8 +32,8 @@ public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths
         get
         {
             var copies = Copies() ?? [];
-            if (copies.Any(plugin => plugin.Manifest.Status == PluginStatus.Active && plugin.Instance is not null)) return "active";
-            return copies.Any(plugin => plugin.Instance is not null) ? "turned_off" : "none";
+            if (!copies.Any(plugin => plugin.Instance is not null)) return "none";
+            return copies.Any(plugin => plugin.Manifest.Status == PluginStatus.Active) ? "active" : "turned_off";
         }
     }
 
@@ -68,10 +69,11 @@ public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths
             : null;
 
     /// <summary>
-    /// On a start with no TheIntroDB key of JellyfinMod's own and nothing borrowed before, takes the stock plugin's API key from
+    /// On any start with no TheIntroDB key of JellyfinMod's own and nothing borrowed before, takes the stock plugin's API key from
     /// its saved settings (<c>plugins/configurations/TheIntroDB.xml</c>, loaded or not) and stores it as a key typed in Settings
-    /// is stored. Once borrowed it never borrows again, so a key the administrator changes or clears stays that way. The key is
-    /// never logged. The borrow is announced once, to administrators, as a System row of the notifications bar.
+    /// is stored. After one borrow it never borrows again, so a key the administrator then changes or clears stays that way.
+    /// Until a borrow happens the check repeats at every start: an administrator who clears a key they typed themselves gets the
+    /// stock plugin's key at the next start. The key is never logged. The borrow is announced once, to administrators, as a System row of the notifications bar.
     /// </summary>
     public async Task BorrowKeyAsync(CancellationToken cancellationToken)
     {

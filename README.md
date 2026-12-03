@@ -279,8 +279,9 @@ own Media Segment Scan and when a movie or episode arrives, never on playback; w
 SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
 item's rows; every other non-answer keeps them. While the stock TheIntroDB plugin is loaded, JellyfinMod stands aside.
 Settings › TheIntroDB (`/JellyfinMod/Settings/IntroDb`, `/JellyfinMod/IntroDb/*`) holds the switch, the segment kinds, the
-optional write-only key and the refresh days. On its first start without a key of its own, JellyfinMod borrows the stock
-plugin's API key from `plugins/configurations/TheIntroDB.xml` once (IDB4); Settings says so while that key is in use. The suite is `tests/IntroDbIntegration`: unlike the others it drives a real
+optional write-only key and the refresh days. On a start without a key of its own and before any borrow, JellyfinMod
+borrows the stock plugin's API key from `plugins/configurations/TheIntroDB.xml` (IDB4), once: after that it never borrows
+again. The notifications bar announces the borrow, and Settings says so while that key is in use. The suite is `tests/IntroDbIntegration`: unlike the others it drives a real
 Jellyfin 12.4 in a local environment (`INTRODB_ENV=<name>`, under your lease, with no TheIntroDB plugin installed) and runs
 TheIntroDB as a Kestrel stand-in on the Mac; `dotnet run -- serve <port>` runs that stand-in alone, and `dotnet run -- first-install` starts JellyfinMod on a server that ran
 the real stock plugin (its folder copied from the environment's `removed-plugins/`, a fixture key, rows it wrote).

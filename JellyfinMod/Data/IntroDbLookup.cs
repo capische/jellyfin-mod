@@ -16,14 +16,11 @@ public sealed class IntroDbLookup
     /// <summary>Gets or sets <see cref="IntroDbOutcomes.Found"/>, <see cref="IntroDbOutcomes.NotFound"/> or <see cref="IntroDbOutcomes.Refused"/>.</summary>
     public string Outcome { get; set; } = IntroDbOutcomes.Found;
 
-    /// <summary>Gets or sets when the item may be asked again, in UTC; null for a refused one (asked again after an upgrade).</summary>
+    /// <summary>Gets or sets when the item may be asked again, in UTC.</summary>
     public DateTime? DueAt { get; set; }
 
     /// <summary>Gets or sets how many segments the last answer wrote (after the segment-type switches); fewer rows mean they went.</summary>
     public int Segments { get; set; }
-
-    /// <summary>Gets or sets the plugin version that recorded a refusal; a new version asks again.</summary>
-    public string? PluginVersion { get; set; }
 }
 
 /// <summary>The answers a lookup record holds.</summary>
