@@ -20,14 +20,14 @@ namespace JellyfinMod.Services;
 /// </summary>
 public static class NotificationConditions
 {
-    /// <summary>How long a reachability probe of the download client answers for, so the bell does not knock on every read.</summary>
+    /// <summary>How long a reachability probe of the download client answers for (a timeout too), so the bell does not knock on every read.</summary>
     private static readonly TimeSpan ProbeKept = TimeSpan.FromMinutes(1);
 
     /// <summary>How long a probe may take before it counts as no answer (the row stays as it was).</summary>
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly Lock ProbeGate = new();
-    private static (Guid Client, int Revision, DateTime At, bool Reachable)? _probe;
+    private static (Guid Client, int Revision, DateTime At, bool? Reachable)? _probe;
 
     /// <summary>Checks the conditions the reader may see and brings their rows up to date.</summary>
     public static async Task EvaluateAsync(IServiceProvider services, ModDbContext database, bool administrator, ILogger logger,
@@ -121,7 +121,7 @@ public static class NotificationConditions
         }
 
         if (services.GetService<DownloadClientDrivers>()?.Get(client.Kind) is not { } driver) return null;
-        bool reachable;
+        bool? reachable;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ProbeTimeout);
         try
@@ -135,7 +135,8 @@ public static class NotificationConditions
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return null;
+            // No answer in time decides nothing, and is kept the minute too: a host that drops packets costs one wait a minute, not one a read.
+            reachable = null;
         }
 
         lock (ProbeGate) _probe = (client.Id, client.Revision, now, reachable);
