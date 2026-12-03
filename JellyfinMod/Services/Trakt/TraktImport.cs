@@ -23,7 +23,8 @@ public sealed record TraktImportResult(int Brought, string? Error);
 /// Bringing a person's watches from Trakt (Phase 14, T3), the stock <c>SyncFromTraktTask</c> rules: skipped when Trakt's
 /// <c>/sync/last_activities</c>, the person's options and library are unchanged since the last import; marks watched here what
 /// Trakt has watched (the higher play count, Trakt's time only when more than 10 minutes newer, a show's rewatch reset
-/// honoured); marks unwatched here what Trakt has no play of only with the Careful switch; sets resume points from Trakt's
+/// honoured); marks unwatched here what Trakt has no play of only with the Careful switch, after the person's first Sync Now and
+/// never for a title waiting to be sent; sets resume points from Trakt's
 /// paused list when Trakt's pause is newer. Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
 /// retention reads it as "watched on another device (Trakt)", nothing it saves is sent back, and the Trakt indicator's
 /// listener (Q16) records it.
@@ -61,18 +62,23 @@ public sealed class TraktImport(
             Recursive = true,
             IsVirtualItem = false
         }).Where(item => TraktItems.CanSync(item, account, library)).ToList();
-        // The gate: Trakt's activity stamps, the person's options and the library as it is (count and newest addition).
+        // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is (count and
+        // newest addition).
         var stamp = JsonSerializer.Serialize(new
         {
-            trakt = activities.Body?.ToJsonString(),
-            options = $"{account.ImportWatched}{account.ImportProgress}{account.ImportUnwatched}{account.ExcludedLibraryIds}",
+            trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
+            options = $"{account.ImportWatched}{account.ImportProgress}{account.ImportUnwatched}{account.FirstSyncDone}{account.ExcludedLibraryIds}",
             library = $"{items.Count}/{(items.Count > 0 ? items.Max(item => item.DateCreated).Ticks : 0)}"
         });
         if (stamp == account.ImportStamps) return new(0, null);
 
         // Activity's time is when the title was brought here (Trakt's watch can be older than Activity's 30 days).
         var changed = new List<(BaseItem Item, string State, int? Detail, DateTime At)>();
-        if (account.ImportWatched || account.ImportUnwatched)
+        // "Mark unwatched here what Trakt has no play of" only after the person's first Sync Now (D188 holds the older watches
+        // back until then), and never for a title still waiting to be sent.
+        var unwatch = account.ImportUnwatched && account.FirstSyncDone;
+        var waiting = unwatch ? await activity.WaitingAsync(account.UserId).ConfigureAwait(false) : [];
+        if (account.ImportWatched || unwatch)
         {
             var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
             var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
@@ -94,7 +100,7 @@ public sealed class TraktImport(
                     Save(user, item, data, cancellationToken);
                     if (became) changed.Add((item, "imported", null, DateTime.UtcNow));
                 }
-                else if (watch is null && account.ImportUnwatched && data.Played)
+                else if (watch is null && unwatch && data.Played && !waiting.Contains(item.Id))
                 {
                     data.Played = false;
                     data.PlayCount = 0;
