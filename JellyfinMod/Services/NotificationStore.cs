@@ -62,7 +62,7 @@ public static class NotificationStore
         database.Notifications.Add(new Notification
         {
             Type = NotificationTypes.Available, Key = key, EntryId = entry.Id, ItemId = episode?.Id,
-            Title = Clip(entry.Title, 300), Detail = Clip(episode is null ? reason : $"{EpisodeCode(episode)} · {reason}", 500), CreatedAt = now
+            Title = Clip(entry.Title, 300), Detail = Clip(episode is null ? reason : $"{EpisodeCode(episode)} · {reason}", 500), CreatedAt = DateTime.UtcNow
         });
     }
 
