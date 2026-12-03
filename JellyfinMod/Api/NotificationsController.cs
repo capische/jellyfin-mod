@@ -12,6 +12,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -101,22 +102,43 @@ public sealed class NotificationsController(
         }
 
         var list = rows.OrderByDescending(row => row.CreatedAt).Take(NotificationStore.MaxRows).ToList();
-        return new NotificationsResult(list.Count(row => row.IsNew), list);
+        return new NotificationsResult(list.Count(row => row.IsNew), list, now);
     }
 
-    /// <summary>The user opened the list: every row so far is no longer new.</summary>
+    /// <summary>
+    /// The user opened the list: every row of the list they were shown is no longer new. <paramref name="asOf"/> is that list's own
+    /// <c>asOf</c>, so a row written after it stays new (Codex review of nb, P2 2); without it (an older client) every row so far.
+    /// The seen time never moves back, and two devices opening the list at once both succeed (P3 4).
+    /// </summary>
     [HttpPost("Seen")]
-    public async Task<ActionResult> Seen(CancellationToken cancellationToken)
+    public async Task<ActionResult> Seen([FromQuery] DateTimeOffset? asOf, CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
-        var seen = await database.NotificationsSeen.FirstOrDefaultAsync(row => row.UserId == user.Id, cancellationToken).ConfigureAwait(false);
-        if (seen is null) database.NotificationsSeen.Add(seen = new NotificationSeen { UserId = user.Id });
-        seen.SeenAt = DateTime.UtcNow;
-        await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        var now = DateTime.UtcNow;
+        var at = asOf is { } shown && shown.UtcDateTime < now ? shown.UtcDateTime : now;
+        // One statement each, so concurrent calls keep the later time: move an existing row forward only; else insert, and when
+        // another call inserted first, move that one forward.
+        if (await ForwardAsync(user.Id, at, cancellationToken).ConfigureAwait(false) > 0) return NoContent();
+        try
+        {
+            database.NotificationsSeen.Add(new NotificationSeen { UserId = user.Id, SeenAt = at });
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateException error) when (error.InnerException is SqliteException { SqliteErrorCode: 19 })
+        {
+            database.ChangeTracker.Clear();
+            await ForwardAsync(user.Id, at, cancellationToken).ConfigureAwait(false);
+        }
+
         return NoContent();
     }
+
+    /// <summary>Moves the user's seen time to <paramref name="at"/> when it is later; the rows matched (0 when there is none).</summary>
+    private Task<int> ForwardAsync(Guid userId, DateTime at, CancellationToken cancellationToken) =>
+        database.NotificationsSeen.Where(row => row.UserId == userId)
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.SeenAt, row => row.SeenAt < at ? at : row.SeenAt), cancellationToken);
 
     /// <summary>The user's New Releases as Home reads them (the same cached answer), or none when they cannot be read now.</summary>
     private async Task<IReadOnlyList<NewReleaseCard>> ReleasesAsync(User user, CancellationToken cancellationToken)

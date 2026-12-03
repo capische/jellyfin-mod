@@ -10,7 +10,7 @@ namespace JellyfinMod.Services;
 /// <summary>
 /// Writes the notifications bar's stored rows (nb.1, design approved by the user 2026-12-01; workspace
 /// <c>reviews/notifications/PLAN.md</c>). Each kind has one dedup key, so a row is replaced, never repeated. Rows older than
-/// 30 days are deleted with every write and when the database starts; the list reads the last 30 days only. New Release rows are
+/// 30 days are deleted before every write and when the database starts; the list reads the last 30 days only. New Release rows are
 /// never stored (<see cref="Api.NotificationsController"/> reads them from New Releases).
 /// </summary>
 public static class NotificationStore
@@ -34,12 +34,15 @@ public static class NotificationStore
         if (href is not null && (!href.StartsWith("#/", StringComparison.Ordinal) || href.StartsWith("#//", StringComparison.Ordinal) ||
                 href.Length > 200))
             throw new ArgumentException("A notification opens only an in-app route that starts with #/.", nameof(href));
+        // Pruned first: a row of this key older than 30 days is gone before the key is read, so the refreshed row is written new
+        // rather than deleted by the prune (Codex review of nb, P2 3).
+        var now = DateTime.UtcNow;
+        await PruneAsync(database, now, cancellationToken).ConfigureAwait(false);
         var row = await RowAsync(database, "system:" + key + (userId is { } person ? ":" + person.ToString("N") : ""),
             NotificationTypes.System, cancellationToken).ConfigureAwait(false);
         (row.UserId, row.Href) = (userId, href);
         (row.Title, row.Detail, row.Section, row.ItemId, row.EntryId) = (Clip(title, 300), Clip(detail, 500), section, null, null);
-        row.CreatedAt = DateTime.UtcNow;
-        await PruneAsync(database, row.CreatedAt, cancellationToken).ConfigureAwait(false);
+        row.CreatedAt = now;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -52,6 +55,7 @@ public static class NotificationStore
     public static async Task AvailableAsync(ModDbContext database, Entry entry, Episode? episode, string reason, DateTime now,
         CancellationToken cancellationToken)
     {
+        await PruneAsync(database, now, cancellationToken).ConfigureAwait(false);
         var key = AvailableKey(entry.Id);
         if (database.Notifications.Local.Any(row => row.Key == key) ||
             await database.Notifications.AnyAsync(row => row.Key == key, cancellationToken).ConfigureAwait(false)) return;
@@ -60,15 +64,19 @@ public static class NotificationStore
             Type = NotificationTypes.Available, Key = key, EntryId = entry.Id, ItemId = episode?.Id,
             Title = Clip(entry.Title, 300), Detail = Clip(episode is null ? reason : $"{EpisodeCode(episode)} · {reason}", 500), CreatedAt = now
         });
-        await PruneAsync(database, now, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>A grab was admitted for the title: its Available row goes (not saved here; the grab's own save removes it).</summary>
-    public static void DropAvailable(ModDbContext database, Guid entryId)
+    /// <summary>
+    /// A grab was admitted or an import finished for the title: its Available row goes, deleted at once by its key and not as part
+    /// of the caller's save, so a row another writer (the prune) deleted first is no error and never rolls back the grab (Codex
+    /// review of nb, P2 1). A row of the key this context tracks is let go, an unsaved one with it.
+    /// </summary>
+    public static async Task DropAvailableAsync(ModDbContext database, Guid entryId, CancellationToken cancellationToken)
     {
         var key = AvailableKey(entryId);
-        foreach (var row in database.Notifications.Local.Where(row => row.Key == key).ToList()) database.Notifications.Remove(row);
-        foreach (var row in database.Notifications.Where(row => row.Key == key).ToList()) database.Notifications.Remove(row);
+        foreach (var tracked in database.ChangeTracker.Entries<Notification>().Where(row => row.Entity.Key == key).ToList())
+            tracked.State = EntityState.Detached;
+        await database.Notifications.Where(row => row.Key == key).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -86,6 +94,9 @@ public static class NotificationStore
                 database.ChangeTracker.Clear();
                 var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(value => value.Id == entryId).ConfigureAwait(false);
                 if (entry is null) return;
+                var now = DateTime.UtcNow;
+                await PruneAsync(database, now, default).ConfigureAwait(false);
+                await DropAvailableAsync(database, entryId, default).ConfigureAwait(false);
                 var grab = await database.GrabOperations.AsNoTracking().SingleOrDefaultAsync(value => value.Id == operation.GrabId).ConfigureAwait(false);
                 var row = await RowAsync(database, "ready:" + operation.GrabId.ToString("N"), NotificationTypes.Ready, default).ConfigureAwait(false);
                 var quality = Quality(operation.VersionLabel, operation.SourceLogicalBytes);
@@ -118,9 +129,7 @@ public static class NotificationStore
                 }
 
                 (row.Title, row.Detail, row.ItemId, row.EntryId, row.Section) = (Clip(entry.Title, 300), Clip(detail, 500), itemId, entryId, null);
-                row.CreatedAt = DateTime.UtcNow;
-                DropAvailable(database, entryId);
-                await PruneAsync(database, row.CreatedAt, default).ConfigureAwait(false);
+                row.CreatedAt = now;
                 await database.SaveChangesAsync().ConfigureAwait(false);
                 return;
             }
@@ -140,12 +149,14 @@ public static class NotificationStore
         }
     }
 
-    /// <summary>Deletes the rows older than 30 days (not saved here; the caller's save deletes them).</summary>
+    /// <summary>
+    /// Deletes the rows older than 30 days at once, by their time and not as part of the caller's save, so a row another writer
+    /// deleted or wrote again meanwhile is no error. Writers call it before they read a row.
+    /// </summary>
     public static async Task PruneAsync(ModDbContext database, DateTime now, CancellationToken cancellationToken)
     {
         var cutoff = now - Kept;
-        database.Notifications.RemoveRange(await database.Notifications.Where(row => row.CreatedAt < cutoff)
-            .ToListAsync(cancellationToken).ConfigureAwait(false));
+        await database.Notifications.Where(row => row.CreatedAt < cutoff).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The Available row's key for a title.</summary>

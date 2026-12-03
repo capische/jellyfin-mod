@@ -2,10 +2,14 @@ using System.Text.Json.Serialization;
 
 namespace JellyfinMod.Api.Contracts;
 
-/// <summary>The notifications bar's list (nb.1): the newest rows, at most 50, and how many are new.</summary>
+/// <summary>
+/// The notifications bar's list (nb.1): the newest rows, at most 50, and how many are new. <c>asOf</c> is the server's time the list
+/// was read at (UTC); the client sends it back with <c>Seen</c>, so a row written after this list is still new (Codex review of nb, P2 2).
+/// </summary>
 public sealed record NotificationsResult(
     [property: JsonPropertyName("newCount")] int NewCount,
-    [property: JsonPropertyName("items")] IReadOnlyList<NotificationRow> Items);
+    [property: JsonPropertyName("items")] IReadOnlyList<NotificationRow> Items,
+    [property: JsonPropertyName("asOf")] DateTime AsOf);
 
 /// <summary>
 /// One row. <c>type</c> is <c>release</c>, <c>available</c>, <c>ready</c> or <c>system</c>; <c>isNew</c> while it is newer than the

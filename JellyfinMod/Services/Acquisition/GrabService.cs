@@ -303,8 +303,6 @@ public sealed class GrabService(
                         GrabId = operation.Id, EpisodeId = claimedEpisode.Id, Held = held, CreatedAt = now,
                         ActiveKey = ClaimKey(claimedEpisode.Id, ClaimsVersion(pack, addVersion, held, mode))
                     });
-                // A title with a grab on its way is no longer Available in the notifications bar.
-                NotificationStore.DropAvailable(database, entry.Id);
                 try
                 {
                     await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -333,6 +331,18 @@ public sealed class GrabService(
 
         vault.Put(operation.Id, locator);
         logger.LogInformation("Held grab {Operation} for {Entry} until {HoldUntil}", operation.Id, entry.Id, operation.HoldUntil);
+        // A title with a grab on its way is no longer Available in the notifications bar: deleted by its key once the grab is
+        // saved, never in the grab's own save, so the row already gone (pruned meanwhile) or any failure here cannot undo the
+        // admitted grab (Codex review of nb, P2 1).
+        try
+        {
+            await NotificationStore.DropAvailableAsync(database, entry.Id, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning("JellyfinMod could not drop the Available notification of {Entry}: {Error}", entry.Id, error.Message);
+        }
+
         return (operation, true);
     }
 

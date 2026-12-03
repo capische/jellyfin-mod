@@ -403,7 +403,22 @@ internal static partial class Phase5
         async Task Tick() => await monitor.TickOnceAsync(CancellationToken.None);
 
         // ================= Movie A: grab → download → import → bind → seed (I3–I5).
+        // The title's Available row in the notifications bar goes when the grab is admitted, deleted by its key after the grab's
+        // own save, so it can never roll the grab back (Codex review of nb, P2 1).
+        await using (var database = new ModDbContext(dbPath))
+        {
+            database.Notifications.Add(new Notification
+            {
+                Type = NotificationTypes.Available, Key = NotificationStore.AvailableKey(ids["movieA"]), EntryId = ids["movieA"],
+                Title = "JellyfinMod P5 Available", Detail = "", CreatedAt = DateTime.UtcNow
+            });
+            await database.SaveChangesAsync();
+        }
+
         var (grabA, hashA) = await GrabAsync(admin, ids["movieA"], null, fixtures["movieA"]);
+        await using (var database = new ModDbContext(dbPath))
+            Assert(!await database.Notifications.AnyAsync(row => row.Key == NotificationStore.AvailableKey(ids["movieA"])),
+                "An admitted grab drops its title's Available notification");
         var importA = await WaitAsync(async () => await ImportFor(dbPath, grabA), "An accepted grab gets an import operation");
         // The background monitor may already have read the torrent (0 % done): the progress is what the client reports, or none.
         Assert(importA.State == ImportStates.Waiting && importA.Progress is null or 0, $"The import waits with no invented progress: {importA.State}, {importA.Progress}");

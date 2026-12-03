@@ -22,7 +22,7 @@ internal static class NotificationsScenarios
     {
         await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen (through the list's own asOf: a row written after it stays new, to the tick, never back, a time to come counts as now; concurrent first calls all 204 with one row), one row per key (System replaced and new again, one older than 30 days written again kept, Available not repeated, dropped by a grab by its key even when already gone), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
 
     private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, Guid movieLibrary, Guid privateLibrary, User viewer, User blocked,
@@ -52,11 +52,17 @@ internal static class NotificationsScenarios
             return JsonDocument.Parse(body).RootElement.Clone();
         }
 
-        async Task Seen(User user)
+        async Task Seen(User user, string? asOf = null)
         {
             using var client = Client(user, false);
-            using var response = await client.PostAsync("/JellyfinMod/Notifications/Seen", null);
+            using var response = await client.PostAsync("/JellyfinMod/Notifications/Seen" + (asOf is null ? "" : "?asOf=" + Uri.EscapeDataString(asOf)), null);
             Assert(response.StatusCode == HttpStatusCode.NoContent, $"Seen answers 204: {(int)response.StatusCode}");
+        }
+
+        async Task<DateTime?> SeenAt(User user)
+        {
+            await using var database = new ModDbContext(dbPath);
+            return await database.NotificationsSeen.AsNoTracking().Where(row => row.UserId == user.Id).Select(row => (DateTime?)row.SeenAt).SingleOrDefaultAsync();
         }
 
         static string[] Types(JsonElement list) => list.GetProperty("items").EnumerateArray().Select(row => row.GetProperty("type").GetString()!).ToArray();
@@ -232,11 +238,82 @@ internal static class NotificationsScenarios
         Assert(Text(routed, "href") == "#/catalog/trakt" && Text(routed, "section") == "trakt" && Text(sectioned, "section") == "trakt" &&
             Text(sectioned, "href") is null, $"The list returns a row's route and keeps the section of a row without one: {routed} {sectioned}");
 
-        // A grab admitted for the title drops its Available row.
+        // Seen through the list the user was shown (Codex review of nb, P2 2): the list's asOf goes back with Seen, so a row written
+        // after that list stays new; the seen time is that list's, to the tick, and never moves back; a time to come counts as now.
+        var shownList = await List(viewer, admin: true);
+        var asOf = shownList.GetProperty("asOf").GetString()!;
+        await using (var database = new ModDbContext(dbPath))
+            await NotificationStore.SystemAsync(database, "nb-later", "JellyfinMod NB Later", "Written after the list", "trakt");
+        await Seen(viewer, asOf);
+        var shownAt = DateTime.Parse(asOf, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        Assert(shownAt.Kind == DateTimeKind.Utc && (await SeenAt(viewer))?.Ticks == shownAt.Ticks, $"Seen keeps the list's own time to the tick: {asOf} {await SeenAt(viewer):O}");
+        var later = await List(viewer, admin: true);
+        var laterRows = later.GetProperty("items").EnumerateArray().ToArray();
+        Assert(later.GetProperty("newCount").GetInt32() == 1 && laterRows.Single(row => row.GetProperty("isNew").GetBoolean()).GetProperty("title").GetString() == "JellyfinMod NB Later" &&
+            shownList.GetProperty("items").EnumerateArray().All(row => laterRows.Any(now => now.GetProperty("id").GetString() == row.GetProperty("id").GetString() && !now.GetProperty("isNew").GetBoolean())),
+            $"A row written after the list the user was shown is still new after Seen, and every row of that list is not: {later}");
+        await Seen(viewer, shownAt.AddMinutes(-10).ToString("O", CultureInfo.InvariantCulture));
+        Assert((await SeenAt(viewer))?.Ticks == shownAt.Ticks && (await List(viewer, admin: true)).GetProperty("newCount").GetInt32() == 1,
+            "An older list's Seen never moves the seen time back");
+        await Seen(viewer, DateTime.UtcNow.AddDays(1).ToString("O", CultureInfo.InvariantCulture));
+        Assert((await SeenAt(viewer)) is { } clamped && clamped <= DateTime.UtcNow && (await List(viewer, admin: true)).GetProperty("newCount").GetInt32() == 0,
+            "A Seen time still to come counts as now");
+
+        // Two devices opening the list at once for the first time (P3 4): every call answers 204 and the user keeps one seen row.
+        for (var round = 0; round < 5; round++)
+        {
+            await using (var database = new ModDbContext(dbPath))
+                await database.NotificationsSeen.Where(row => row.UserId == other.Id).ExecuteDeleteAsync();
+            var clients = Enumerable.Range(0, 8).Select(_ => Client(other, false)).ToArray();
+            var answers = await Task.WhenAll(clients.Select(client => client.PostAsync("/JellyfinMod/Notifications/Seen", null)));
+            Assert(answers.All(answer => answer.StatusCode == HttpStatusCode.NoContent),
+                $"Concurrent first Seen calls all answer 204: {string.Join(", ", answers.Select(answer => (int)answer.StatusCode))}");
+            foreach (var answer in answers) answer.Dispose();
+            foreach (var client in clients) client.Dispose();
+            await using (var database = new ModDbContext(dbPath))
+                Assert(await database.NotificationsSeen.CountAsync(row => row.UserId == other.Id) == 1, "Concurrent first Seen calls keep one seen row");
+        }
+
+        // A System row whose key is older than 30 days, written again, is kept as a new row (P2 3), not deleted by the prune.
         await using (var database = new ModDbContext(dbPath))
         {
-            NotificationStore.DropAvailable(database, entryId);
+            database.Notifications.Add(new Notification
+            {
+                Type = NotificationTypes.System, Key = "system:nb-stale", Title = "JellyfinMod NB Stale", Detail = "", Section = "trakt", CreatedAt = DateTime.UtcNow.AddDays(-31)
+            });
             await database.SaveChangesAsync();
+        }
+
+        await using (var database = new ModDbContext(dbPath))
+            await NotificationStore.SystemAsync(database, "nb-stale", "JellyfinMod NB Stale Again", "Refreshed", "trakt");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var refreshed = await database.Notifications.AsNoTracking().Where(row => row.Key == "system:nb-stale").ToListAsync();
+            Assert(refreshed.Count == 1 && refreshed[0].Title == "JellyfinMod NB Stale Again" && refreshed[0].CreatedAt > DateTime.UtcNow.AddMinutes(-5),
+                $"A System row older than 30 days written again is kept, written now: {string.Join(", ", refreshed.Select(row => $"{row.Title} {row.CreatedAt:O}"))}");
+        }
+
+        Assert((await List(viewer, admin: true)).GetProperty("items").EnumerateArray().Any(row => row.GetProperty("title").GetString() == "JellyfinMod NB Stale Again" &&
+            row.GetProperty("isNew").GetBoolean()), "The refreshed System row is listed as new");
+
+        // A grab admitted for the title drops its Available row (P2 1): by its key, outside the grab's own save, so a row another
+        // writer deleted first (here after the grab's context read it) is no error and the grab's own rows are still saved.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            _ = await database.Notifications.SingleAsync(row => row.Key == NotificationStore.AvailableKey(entryId));
+            await using (var pruner = new ModDbContext(dbPath))
+                await pruner.Notifications.Where(row => row.Key == NotificationStore.AvailableKey(entryId)).ExecuteDeleteAsync();
+            database.Notifications.Add(new Notification
+            {
+                Type = NotificationTypes.System, Key = "system:nb-grab", Title = "JellyfinMod NB Grab", Detail = "", CreatedAt = DateTime.UtcNow
+            });
+            await database.SaveChangesAsync();
+            await NotificationStore.DropAvailableAsync(database, entryId, default);
+            await NotificationStore.DropAvailableAsync(database, entryId, default);
+            await database.SaveChangesAsync();
+            Assert(await database.Notifications.AsNoTracking().AnyAsync(row => row.Key == "system:nb-grab") &&
+                !await database.Notifications.AsNoTracking().AnyAsync(row => row.Key == NotificationStore.AvailableKey(entryId)),
+                "Dropping an Available row already gone is no error and leaves the grab's own save in place");
         }
 
         Assert(!Types(await List(viewer, admin: true)).Contains("available"), "A grab's admission drops the title's Available row");
@@ -289,9 +366,8 @@ internal static class NotificationsScenarios
         Assert(!Types(blockedList).Contains("available"), $"An administrator without the libraries sees neither row: {blockedList}");
         await using (var database = new ModDbContext(dbPath))
         {
-            NotificationStore.DropAvailable(database, seriesEntry);
-            NotificationStore.DropAvailable(database, movieEntry);
-            await database.SaveChangesAsync();
+            await NotificationStore.DropAvailableAsync(database, seriesEntry, default);
+            await NotificationStore.DropAvailableAsync(database, movieEntry, default);
         }
 
         // At most 50 rows, newest first.
