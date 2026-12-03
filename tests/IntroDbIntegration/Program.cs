@@ -2,6 +2,7 @@
 //   dotnet run -- serve <port>   the stand-in TheIntroDB alone, for a first look: Peep Show S01E01 has times, nothing else does
 //   dotnet run                   the suite, against the local environment named by INTRODB_ENV (see Suite.cs)
 //   dotnet run -- first-install  the first start on a server that ran the real stock plugin (IDB4, see FirstInstall.cs)
+//   dotnet run -- other-provider another skip-time provider is turned off once and said so (IDB5, see OtherProvider.cs)
 if (args is ["serve", var portText, ..] && int.TryParse(portText, out var port))
 {
     await using var fake = await FakeIntroDb.StartAsync(port);
@@ -15,6 +16,7 @@ if (args is ["serve", var portText, ..] && int.TryParse(portText, out var port))
 }
 
 if (args is ["first-install", ..]) return await Suite.FirstInstallAsync();
+if (args is ["other-provider", ..]) return await Suite.OtherProviderAsync();
 
 return await Suite.RunAsync();
 

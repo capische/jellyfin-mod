@@ -145,6 +145,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public string? IntroDbKeyBorrowedRef { get; set; }
 
+    /// <summary>
+    /// Gets or sets the other media segment providers JellyfinMod already turned off for Movies and Shows (IDB5). A name here is
+    /// never turned off again, so one the administrator turns back on stays on.
+    /// </summary>
+    public string[] IntroDbOtherProvidersHandled { get; set; } = [];
+
     /// <summary>Gets or sets the TheIntroDB settings' revision; a save against an older one is refused.</summary>
     public int IntroDbRevision { get; set; } = 1;
 

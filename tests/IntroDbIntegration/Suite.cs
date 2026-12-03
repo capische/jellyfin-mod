@@ -351,27 +351,32 @@ internal static partial class Suite
 
     private static void InstallStandIn(string workspace, string folder)
     {
-        var project = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "StandIn", "TheIntroDbStandIn.csproj");
-        project = Path.GetFullPath(project);
-        var output = Path.Combine(Path.GetTempPath(), "jfmod-introdb-standin-" + Guid.NewGuid().ToString("N"));
+        InstallFixturePlugin(Path.Combine("StandIn", "TheIntroDbStandIn.csproj"), "TheIntroDbStandIn.dll", folder, """
+            {"category":"General","changelog":"","description":"IntroDbIntegration stand-in","guid":"c9e41b95-63e4-45e2-9db6-b83df21ae5e7",
+             "name":"TheIntroDB","overview":"IntroDbIntegration stand-in","owner":"JellyfinMod tests","targetAbi":"12.0.0.0",
+             "timestamp":"2026-12-01T00:00:00.0000000Z","version":"99.0.0.0","status":"Active","autoUpdate":false,"assemblies":[]}
+            """);
+        _ = workspace;
+    }
+
+    /// <summary>Builds a fixture plugin project of the suite and installs it in the folder with the given manifest.</summary>
+    private static void InstallFixturePlugin(string projectPath, string assembly, string folder, string meta)
+    {
+        var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", projectPath));
+        var output = Path.Combine(Path.GetTempPath(), "jfmod-introdb-fixture-" + Guid.NewGuid().ToString("N"));
         var dotnet = Environment.GetEnvironmentVariable("DOTNET") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".dotnet", "dotnet");
         using (var build = Process.Start(new ProcessStartInfo(dotnet, ["build", project, "-c", "Release", "-o", output, "--nologo", "-v", "q"])
             { RedirectStandardOutput = true, RedirectStandardError = true })!)
         {
             build.StandardOutput.ReadToEnd();
             build.WaitForExit();
-            Assert(build.ExitCode == 0, "The stock-plugin stand-in builds");
+            Assert(build.ExitCode == 0, $"The fixture plugin {Path.GetFileNameWithoutExtension(assembly)} builds");
         }
 
         Directory.CreateDirectory(folder);
-        File.Copy(Path.Combine(output, "TheIntroDbStandIn.dll"), Path.Combine(folder, "TheIntroDbStandIn.dll"));
-        File.WriteAllText(Path.Combine(folder, "meta.json"), """
-            {"category":"General","changelog":"","description":"IntroDbIntegration stand-in","guid":"c9e41b95-63e4-45e2-9db6-b83df21ae5e7",
-             "name":"TheIntroDB","overview":"IntroDbIntegration stand-in","owner":"JellyfinMod tests","targetAbi":"12.0.0.0",
-             "timestamp":"2026-12-01T00:00:00.0000000Z","version":"99.0.0.0","status":"Active","autoUpdate":false,"assemblies":[]}
-            """);
+        File.Copy(Path.Combine(output, assembly), Path.Combine(folder, assembly));
+        File.WriteAllText(Path.Combine(folder, "meta.json"), meta);
         Directory.Delete(output, true);
-        _ = workspace;
     }
 
     private static async Task WaitUntilAsync(Func<Task<bool>> condition, TimeSpan limit, string what)

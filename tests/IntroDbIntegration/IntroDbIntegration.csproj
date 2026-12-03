@@ -10,5 +10,9 @@
     <Compile Remove="StandIn/**" />
     <Content Remove="StandIn/**" />
     <None Remove="StandIn/**" />
+    <!-- So is the other-provider fixture (IDB5). -->
+    <Compile Remove="OtherSegments/**" />
+    <Content Remove="OtherSegments/**" />
+    <None Remove="OtherSegments/**" />
   </ItemGroup>
 </Project>

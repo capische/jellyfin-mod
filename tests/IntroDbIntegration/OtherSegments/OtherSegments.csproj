@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- A throwaway plugin with a media segment provider of another name, for IntroDbIntegration's other-provider run only (IDB5):
+       what a second skip-time plugin beside TheIntroDB looks like to Jellyfin and to JellyfinMod. Never shipped. -->
+  <PropertyGroup>
+    <AssemblyName>JellyfinModTestSegments</AssemblyName>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Jellyfin.Controller" Version="12.4.0">
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>
