@@ -165,6 +165,8 @@ public sealed class TraktAccounts(
                 await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
                 logger.LogWarning("Trakt refused to renew the sign-in of user {UserId}; he/she has to connect again", userId);
+                await NotifyAsync(userId, "Connect Trakt again",
+                    "Trakt did not renew your sign-in, so nothing is sent or brought for you until you connect again.", cancellationToken).ConfigureAwait(false);
                 return null;
             }
 
@@ -345,6 +347,8 @@ public sealed class TraktAccounts(
 
         await LinkAsync(old.UserId, tokens, cancellationToken).ConfigureAwait(false);
         logger.LogInformation("JellyfinMod borrowed the Trakt sign-in user {UserId} had in the Trakt plugin", old.UserId);
+        await NotifyAsync(old.UserId, "Trakt sign-in borrowed",
+            "JellyfinMod now uses your sign-in from the Trakt plugin, so there was no code to enter.", cancellationToken).ConfigureAwait(false);
         return "linked";
     }
 
@@ -366,6 +370,25 @@ public sealed class TraktAccounts(
         return saved;
     }
 
+    /// <summary>
+    /// The person's own System row in the notifications bar (D298; one per person, user 2026-12-02), opening the person's own
+    /// Trakt page: written once when a borrow ends or Trakt refuses a renewal (the Home banner is gone), each replacing the last.
+    /// A failure to write it never undoes what happened.
+    /// </summary>
+    private async Task NotifyAsync(Guid userId, string title, string detail, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            await NotificationStore.SystemAsync(database, "trakt", title, detail, userId: userId, href: "#/catalog/trakt", cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is DbUpdateException or InvalidOperationException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not write the Trakt notification for user {UserId}", userId);
+        }
+    }
+
     /// <summary>A borrowed sign-in Trakt no longer accepts: the person gets an account in <c>reconnect</c> (connect again).</summary>
     private async Task<string> LostAsync(Guid userId, CancellationToken cancellationToken)
     {
@@ -374,6 +397,8 @@ public sealed class TraktAccounts(
         database.TraktAccounts.Add(new TraktAccount { UserId = userId, ConnectedAt = Now, State = "reconnect", StateSince = Now, RefreshAt = Now });
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         logger.LogWarning("Trakt no longer accepts the sign-in user {UserId} had in the Trakt plugin; he/she has to connect again", userId);
+        await NotifyAsync(userId, "Connect Trakt again",
+            "Trakt no longer accepts your sign-in from the Trakt plugin, so JellyfinMod could not borrow it.", cancellationToken).ConfigureAwait(false);
         return "expired";
     }
 
