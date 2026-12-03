@@ -18,7 +18,8 @@ namespace JellyfinMod.Services.Trakt;
 /// updates whose file details changed and removals of real movies and episodes, debounced 10 s, go to <c>sync/collection</c>
 /// (a removal only when "Keep titles in my collection" is off), with the file details when "Send file details" is on; the
 /// sync adds whatever the collection lacks and never removes. Placeholders, switched-off libraries and titles Trakt cannot
-/// match are never sent.
+/// match are never sent, and nothing goes for a person without access to the title's library (a removal by the libraries the
+/// title was in when it was removed).
 /// </summary>
 public sealed class TraktCollection(
     ILibraryManager library,
@@ -30,7 +31,7 @@ public sealed class TraktCollection(
     ILogger<TraktCollection> logger) : IHostedService
 {
     private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(10);
-    private readonly ConcurrentDictionary<Guid, (BaseItem Item, bool Removed)> _pending = new();
+    private readonly ConcurrentDictionary<Guid, (BaseItem Item, bool Removed, Guid[] Libraries)> _pending = new();
     private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), string> _sentDetails = new();
     private readonly object _timerGate = new();
     private Timer? _timer;
@@ -83,17 +84,33 @@ public sealed class TraktCollection(
     private void OnRemoved(object? sender, ItemChangeEventArgs args)
     {
         foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
-        Queue(args.Item, true);
+        Queue(args.Item, true, args.Parent);
     }
 
-    private void Queue(BaseItem? item, bool removed)
+    private void Queue(BaseItem? item, bool removed, BaseItem? parent = null)
     {
         if (item is not (Movie or Episode) || item.IsVirtualItem || stock.IsLoaded) return;
-        _pending[item.Id] = (item, removed);
+        // A removed title's libraries are read now, from the title or else the parent it was removed from: once it is gone (a
+        // deleted series above it), they no longer resolve.
+        _pending[item.Id] = (item, removed, !removed ? [] : Libraries(item) is { Length: > 0 } own ? own : parent is null ? [] : Libraries(parent));
         lock (_timerGate)
         {
             _timer ??= new Timer(_ => _ = FlushAsync(), null, Timeout.Infinite, Timeout.Infinite);
             _timer.Change(Debounce, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    /// <summary>The ids of the libraries a title is in; none when they cannot be read (then no removal goes for anyone).</summary>
+    private Guid[] Libraries(BaseItem item)
+    {
+        try
+        {
+            return (library.GetCollectionFolders(item) ?? []).Select(folder => folder.Id).ToArray();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogDebug(error, "JellyfinMod could not read the libraries of a removed title");
+            return [];
         }
     }
 
@@ -109,8 +126,12 @@ public sealed class TraktCollection(
                 if (account is not { State: "linked", SendWatches: true, Collection: true }) continue;
                 var user = users.GetUserById(account.UserId);
                 if (user is null) continue;
-                // Only the person's own libraries, and only what Trakt can match; an update is sent only when its file details changed.
-                var visible = batch.Where(entry => entry.Removed || entry.Item.IsVisible(user)).Where(entry => TraktItems.CanSync(entry.Item, account, library)).ToList();
+                // Only the person's own libraries (Jellyfin's per-user access, as IsVisibleStandalone reads it; a removal by the
+                // libraries it was in, and none when they are unknown), and only what Trakt can match; an update is sent only when
+                // its file details changed.
+                var readable = library.GetUserRootFolder().GetChildren(user, true).Select(folder => folder.Id).ToHashSet();
+                var visible = batch.Where(entry => entry.Removed ? entry.Libraries.Any(readable.Contains) && entry.Item.IsVisible(user) : entry.Item.IsVisibleStandalone(user))
+                    .Where(entry => TraktItems.CanSync(entry.Item, account, library)).ToList();
                 var adds = visible.Where(entry => !entry.Removed).Select(entry => entry.Item)
                     .Where(item => !_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != (Details(item)?.ToJsonString() ?? string.Empty)).ToList();
                 var removes = account.CollectionKeep ? [] : visible.Where(entry => entry.Removed).Select(entry => entry.Item).ToList();
