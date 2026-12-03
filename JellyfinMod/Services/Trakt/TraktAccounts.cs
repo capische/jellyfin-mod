@@ -329,6 +329,17 @@ public sealed class TraktAccounts(
         ? File.ReadAllLines(BorrowedFile).Select(line => Guid.TryParse(line, out var id) ? id : Guid.Empty).Where(id => id != Guid.Empty).ToHashSet()
         : [];
 
+    /// <summary>
+    /// Whether the person is still to be borrowed, read again right before the account is written: a Disconnect or a Connect
+    /// during the pass (after its first look) wins. Throws when the file cannot be read now (the person is tried again later).
+    /// </summary>
+    private async Task<bool> StillToBorrowAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        bool noted;
+        lock (_borrowedGate) noted = ReadBorrowed().Contains(userId);
+        return !noted && await GetAsync(userId, cancellationToken).ConfigureAwait(false) is null;
+    }
+
     /// <summary>Notes the person as handled by the borrow (borrowed, skipped for an account of his/her own, or disconnected).</summary>
     private void RememberBorrowed(Guid userId)
     {
@@ -342,7 +353,7 @@ public sealed class TraktAccounts(
         }
     }
 
-    /// <returns><c>linked</c>, <c>expired</c> (Trakt refused the grant: left in reconnect) or <c>unreachable</c> (anything else:
+    /// <returns><c>linked</c>, <c>skipped</c> (disconnected or connected meanwhile), <c>expired</c> (Trakt refused the grant: left in reconnect) or <c>unreachable</c> (anything else:
     /// tried again later).</returns>
     private async Task<string> BorrowAsync((Guid UserId, string Access, string Refresh, DateTime RefreshAt) old, CancellationToken cancellationToken)
     {
@@ -374,7 +385,11 @@ public sealed class TraktAccounts(
             }, null, cancellationToken).ConfigureAwait(false);
             // Only Trakt refusing the grant itself means the sign-in is gone; anything else (Trakt down, a refused app) is tried
             // again later, so the one borrow per person is never spent on it.
-            if (answer.Body?["error"]?.GetValue<string>() == "invalid_grant") return await LostAsync(old.UserId, cancellationToken).ConfigureAwait(false);
+            if (answer.Body?["error"]?.GetValue<string>() == "invalid_grant")
+            {
+                return await StillToBorrowAsync(old.UserId, cancellationToken).ConfigureAwait(false) ? await LostAsync(old.UserId, cancellationToken).ConfigureAwait(false) : "skipped";
+            }
+
             if (!answer.Ok || ParseTokens(answer.Body, TraktApp.Stock, borrowed: true) is not { } fresh)
             {
                 logger.LogWarning("Trakt did not renew the Trakt plugin's sign-in of user {UserId} (status {Status}); tried again later", old.UserId, answer.Status);
@@ -389,6 +404,13 @@ public sealed class TraktAccounts(
             TraktApp.Forget(old.Access);
             logger.LogWarning("Trakt did not read the profile of user {UserId} with the Trakt plugin's sign-in (status {Status}); tried again later", old.UserId, profile.Status);
             return "unreachable";
+        }
+
+        if (!await StillToBorrowAsync(old.UserId, cancellationToken).ConfigureAwait(false))
+        {
+            TraktApp.Forget(tokens.Access);
+            logger.LogInformation("JellyfinMod did not borrow the Trakt plugin's sign-in of user {UserId}: he/she disconnected or connected meanwhile", old.UserId);
+            return "skipped";
         }
 
         await LinkAsync(old.UserId, tokens, cancellationToken).ConfigureAwait(false);
