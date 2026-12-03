@@ -205,7 +205,12 @@ public sealed class EntriesController(
             foreach (var episode in episodes) episode.EntryId = entry.Id;
             access.BindEpisodes(user, owned, episodes);
             database.Episodes.AddRange(episodes);
-            database.History.Add(new HistoryRecord { EntryId = entry.Id, EventType = "added", Summary = "Added to library" });
+            // Who added it (nm): the person a stopped download of the title is shown to, beside administrators.
+            database.History.Add(new HistoryRecord
+            {
+                EntryId = entry.Id, EventType = "added", Summary = "Added to library",
+                Data = JsonSerializer.Serialize(new { userId = user.Id })
+            });
             try
             {
                 // EF commits entries, episodes and history in the same transaction.

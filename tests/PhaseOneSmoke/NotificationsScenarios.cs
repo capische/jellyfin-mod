@@ -23,7 +23,7 @@ internal static class NotificationsScenarios
     {
         await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
         await MessagesAsync(address, dbPath, libraryId, viewer, blocked, other, missing);
-        Console.WriteLine("PASS: notification messages (nm) over authenticated HTTP: Needs Attention read from the queue (a blocked import dated by its import_blocked record, a failed one by when it failed, a stalled one by when it stalled; not import turned off, not a retried failure; one row per grab) seen by the person who asked for the download and by administrators, not by another user or an administrator without the library; a condition's System row (restart pending) written when first found and new, held with the same date and not new again after Seen, new once more after 30 days, and deleted when it clears; a person's Trakt row (Phase 14's) draws the link glyph");
+        Console.WriteLine("PASS: notification messages (nm) over authenticated HTTP: Needs Attention read from the queue (a blocked import dated by its import_blocked record, a failed one by when it failed, a stalled one by when it stalled; not import turned off, not a retried failure; one row per grab) seen by the person who asked for the download, by the person who added the title (automation's grab) and by administrators, not by another user or an administrator without the library; a condition's System row (restart pending) written when first found and new, held with the same date and not new again after Seen, new once more after 30 days, and deleted when it clears; a person's Trakt row (Phase 14's) draws the link glyph");
 
         Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen (through the list's own asOf: a row written after it stays new, to the tick, never back, a time to come counts as now; concurrent first calls all 204 with one row), one row per key (System replaced and new again, one older than 30 days written again kept, Available not repeated, dropped by a grab by its key even when already gone), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
@@ -424,6 +424,7 @@ internal static class NotificationsScenarios
         // A series the viewer and the other user may read, five downloads of it in the queue's stopped states.
         var now = DateTime.UtcNow;
         Guid entryId = Guid.NewGuid(), e5 = Guid.NewGuid(), e6 = Guid.NewGuid(), e7 = Guid.NewGuid();
+        Guid addedEntry = Guid.NewGuid(), addedOp = Guid.NewGuid();
         Guid blockedOp = Guid.NewGuid(), failedOp = Guid.NewGuid(), stalledOp = Guid.NewGuid(), offOp = Guid.NewGuid(), retriedOp = Guid.NewGuid();
         var blockedAt = now.AddHours(-2);
         var failedAt = now.AddHours(-1);
@@ -457,6 +458,23 @@ internal static class NotificationsScenarios
             Download(stalledOp, other.Id, e7, ImportStates.Waiting, null, operation => (operation.StalledSince, operation.Progress) = (stalledSince, 0.613));
             Download(offOp, viewer.Id, e7, ImportStates.Blocked, ImportReasons.ImportDisabled);
             Download(retriedOp, viewer.Id, e7, ImportStates.Failed, ImportReasons.TorrentMissing, operation => operation.CompletedAt = now);
+            // A second title the other user added (as the add writes it), its download stopped and asked for by someone else (automation).
+            database.Entries.Add(new Entry
+            {
+                Id = addedEntry, MediaType = "series", TmdbId = 9812, Title = "JellyfinMod NM Added", TargetLibraryId = libraryId, Monitored = true,
+                JellyfinItemId = missing.SeriesId,
+                MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", 9812, "JellyfinMod NM Added", null, null, null, null, null, null, false, null, null,
+                    [], [], [], EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: "Returning Series"))
+            });
+            database.History.Add(new HistoryRecord { EntryId = addedEntry, EventType = "added", Summary = "Added to library", Data = JsonSerializer.Serialize(new { userId = other.Id }) });
+            var automation = new GrabOperation { RequestedBy = GrabService.AutomationUserId, IdempotencyKey = "nm-added", EntryId = addedEntry, State = "accepted" };
+            database.GrabOperations.Add(automation);
+            database.ImportOperations.Add(new ImportOperation
+            {
+                Id = addedOp, GrabId = automation.Id, EntryId = addedEntry, TargetLibraryId = libraryId, InfoHash = addedOp.ToString("N"),
+                ReleaseTitle = "JellyfinMod NM Release", State = ImportStates.Failed, Reason = ImportReasons.TorrentMissing, CreatedAt = now.AddDays(-2),
+                UpdatedAt = now, CompletedAt = failedAt
+            });
             Download(Guid.NewGuid(), viewer.Id, e7, ImportStates.Completed, null, retryOf: retriedOp);
             // The blocked download's records: the newest reason change dates it; another operation's record does not.
             foreach (var (at, operation) in new[] { (now.AddHours(-5), blockedOp), (blockedAt, blockedOp), (now, offOp) })
@@ -483,12 +501,17 @@ internal static class NotificationsScenarios
             Math.Abs((failed.GetProperty("createdAt").GetDateTime().ToUniversalTime() - failedAt).TotalSeconds) < 1,
             $"A failed download is dated by when it failed: {failed}");
         var theirs = await List(other);
-        var stalled = Of(theirs, "attention");
+        var added = Of(theirs, "attention").Where(row => Text(row, "id") == "attention:" + addedOp.ToString("N")).ToArray();
+        Assert(added.Length == 1 && added[0].GetProperty("title").GetString() == "JellyfinMod NM Added" && Text(added[0], "alert") == "Failed:",
+            $"The person who added a title sees its stopped download though automation asked for it: {Attention(theirs)}");
+        var stalled = Of(theirs, "attention").Where(row => Text(row, "id") != "attention:" + addedOp.ToString("N")).ToArray();
         Assert(stalled.Length == 1 && stalled[0].GetProperty("detail").GetString() == "S3:E7 · Stalled at 61 %: no progress for a day" &&
             Text(stalled[0], "mark") == "stalled" && Text(stalled[0], "alert") is null &&
             Math.Abs((stalled[0].GetProperty("createdAt").GetDateTime().ToUniversalTime() - stalledSince).TotalSeconds) < 1,
-            $"Another user sees only their own stalled download, not the viewer's, dated since it stalled: {Attention(theirs)}");
-        Assert(Of(await List(viewer, admin: true), "attention").Length == 3, "An administrator sees every stopped download");
+            $"Another user sees their own stalled download, not the viewer's, dated since it stalled: {Attention(theirs)}");
+        Assert(Of(await List(viewer), "attention").All(row => Text(row, "id") != "attention:" + addedOp.ToString("N")),
+            "A user who neither added the title nor asked for its download does not see it");
+        Assert(Of(await List(viewer, admin: true), "attention").Length == 4, "An administrator sees every stopped download");
         Assert(Of(await List(blocked, admin: true), "attention").Length == 0, "An administrator without the library sees none");
         Assert(Of(await List(blocked), "attention").Length == 0, "A user who asked for none sees none");
 
@@ -539,14 +562,14 @@ internal static class NotificationsScenarios
         await using (var database = new ModDbContext(dbPath))
         {
             Assert(!await database.Notifications.AnyAsync(row => row.Key == "system:condition.restart"), "A cleared condition's row is deleted");
-            database.History.RemoveRange(database.History.Where(row => row.EntryId == entryId));
-            database.ImportOperations.RemoveRange(database.ImportOperations.Where(row => row.EntryId == entryId));
+            database.History.RemoveRange(database.History.Where(row => row.EntryId == entryId || row.EntryId == addedEntry));
+            database.ImportOperations.RemoveRange(database.ImportOperations.Where(row => row.EntryId == entryId || row.EntryId == addedEntry));
             await database.SaveChangesAsync();
-            database.GrabOperations.RemoveRange(database.GrabOperations.Where(row => row.EntryId == entryId));
+            database.GrabOperations.RemoveRange(database.GrabOperations.Where(row => row.EntryId == entryId || row.EntryId == addedEntry));
             database.Notifications.RemoveRange(database.Notifications);
             database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
             database.Episodes.RemoveRange(database.Episodes.Where(row => row.EntryId == entryId));
-            database.Entries.RemoveRange(database.Entries.Where(row => row.Id == entryId));
+            database.Entries.RemoveRange(database.Entries.Where(row => row.Id == entryId || row.Id == addedEntry));
             await database.SaveChangesAsync();
         }
     }

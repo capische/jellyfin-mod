@@ -116,7 +116,7 @@ public sealed class NotificationsController(
     /// <summary>
     /// Needs Attention (nm, the user 2026-12-02): the downloads the Queue shows as stopped, read when the list is read: blocked (not
     /// because importing is turned off, the administrator's own choice), failed and not retried, or stalled. Shown to administrators
-    /// and to the person who asked for the download, for a title they may read; one row per grab, so a pack is one row. Dated by when
+    /// and to the person who asked for the download or added its title, for a title they may read; one row per grab, so a pack is one row. Dated by when
     /// it stopped: blocked by its newest <c>import_blocked</c> History record (one per reason change; <c>UpdatedAt</c> moves on every
     /// pass), failed when it failed, stalled since it stalled. Not cut at 30 days: it is listed while the download is stopped.
     /// </summary>
@@ -129,11 +129,21 @@ public sealed class NotificationsController(
                 operation.State == ImportStates.Waiting && operation.StalledSince != null && operation.Progress > 0)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         if (operations.Count == 0) return [];
-        var grabIds = operations.Select(operation => operation.GrabId).Distinct().ToList();
-        var requesters = await database.GrabOperations.AsNoTracking().Where(grab => grabIds.Contains(grab.Id))
-            .ToDictionaryAsync(grab => grab.Id, grab => grab.RequestedBy, cancellationToken).ConfigureAwait(false);
-        operations = operations.Where(operation => operation.EntryId is not null &&
-            (administrator || requesters.TryGetValue(operation.GrabId, out var requester) && requester == user.Id)).ToList();
+        operations = operations.Where(operation => operation.EntryId is not null).ToList();
+        if (!administrator)
+        {
+            // Someone else sees a stopped download when they asked for it or added its title (the user, 2026-12-03: "yes").
+            var grabIds = operations.Select(operation => operation.GrabId).Distinct().ToList();
+            var requested = (await database.GrabOperations.AsNoTracking().Where(grab => grabIds.Contains(grab.Id) && grab.RequestedBy == user.Id)
+                .Select(grab => grab.Id).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
+            var candidates = operations.Select(operation => operation.EntryId!.Value).Distinct().ToList();
+            var added = (await database.History.AsNoTracking()
+                    .Where(history => history.EventType == "added" && history.Data != null && candidates.Contains(history.EntryId))
+                    .Select(history => new { history.EntryId, history.Data }).ToListAsync(cancellationToken).ConfigureAwait(false))
+                .Where(record => DataGuid(record.Data, "userId") == user.Id).Select(record => record.EntryId).ToHashSet();
+            operations = operations.Where(operation => requested.Contains(operation.GrabId) || added.Contains(operation.EntryId!.Value)).ToList();
+        }
+
         if (operations.Count == 0) return [];
         var entryIds = operations.Select(operation => operation.EntryId!.Value).Distinct().ToList();
         var entries = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
@@ -151,7 +161,7 @@ public sealed class NotificationsController(
                          .Where(history => history.EventType == "import_blocked" && entryIds.Contains(history.EntryId))
                          .Select(history => new { history.CreatedAt, history.Data }).ToListAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (BlockedOperation(record.Data) is { } id && (!blockedAt.TryGetValue(id, out var at) || record.CreatedAt > at)) blockedAt[id] = record.CreatedAt;
+                if (DataGuid(record.Data, "operationId") is { } id && (!blockedAt.TryGetValue(id, out var at) || record.CreatedAt > at)) blockedAt[id] = record.CreatedAt;
             }
         }
 
@@ -202,14 +212,15 @@ public sealed class NotificationsController(
         return rows;
     }
 
-    /// <summary>The import operation an <c>import_blocked</c> record names.</summary>
-    private static Guid? BlockedOperation(string? data)
+    /// <summary>A History record's id field: the operation an <c>import_blocked</c> record names, the person an <c>added</c> one does.</summary>
+    private static Guid? DataGuid(string? data, string field)
     {
         if (string.IsNullOrEmpty(data)) return null;
         try
         {
             using var document = System.Text.Json.JsonDocument.Parse(data);
-            return document.RootElement.TryGetProperty("operationId", out var id) && id.TryGetGuid(out var value) ? value : null;
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                document.RootElement.TryGetProperty(field, out var id) && id.TryGetGuid(out var value) ? value : null;
         }
         catch (System.Text.Json.JsonException)
         {

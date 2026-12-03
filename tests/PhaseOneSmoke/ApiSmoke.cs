@@ -202,7 +202,14 @@ internal static class ApiSmoke
         using var duplicateJson = JsonDocument.Parse(await duplicate.Content.ReadAsStringAsync());
         Assert(!duplicateJson.RootElement.GetProperty("created").GetBoolean(), "Duplicate add is idempotent");
         await using (var database = new ModDbContext(dbPath))
+        {
             Assert(await database.Entries.CountAsync() == 1 && await database.History.CountAsync() == 1, "Exactly one entry and added event");
+            // nm: the added event names who added the title, the person its stopped downloads are shown to.
+            var added = await database.History.SingleAsync();
+            using var data = JsonDocument.Parse(added.Data ?? "{}");
+            Assert(added.EventType == "added" && data.RootElement.TryGetProperty("userId", out var adder) && adder.GetGuid() == user.Id,
+                "The added event names the ordinary user who added the title: " + added.Data);
+        }
 
         var raceNative = new MediaBrowser.Controller.Entities.Movies.Movie { Id = Guid.NewGuid(), Name = "Race winner" };
         raceNative.ProviderIds["Tmdb"] = "124";
