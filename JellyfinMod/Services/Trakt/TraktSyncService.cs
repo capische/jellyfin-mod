@@ -123,11 +123,12 @@ public sealed class TraktSyncService(
             {
                 await Task.Delay(TestMinutes > 0 ? TimeSpan.FromSeconds(3) : TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
                 var now = DateTime.UtcNow;
-                // Once per start, the stock plugin's sign-ins are borrowed (D298); again in 10 minutes while Trakt does not answer.
+                // Once per start, the stock plugin's sign-ins are borrowed (D298); again in 10 minutes while the pass does not complete
+                // (Trakt not answering, or a failure).
                 if (now >= borrowAt)
                 {
-                    borrowAt = DateTime.MaxValue;
-                    if (!await accounts.BorrowStockSignInsAsync(cancellationToken).ConfigureAwait(false)) borrowAt = now.AddMinutes(10);
+                    borrowAt = now.AddMinutes(10);
+                    if (await accounts.BorrowStockSignInsAsync(id => users.GetUserById(id) is not null, cancellationToken).ConfigureAwait(false)) borrowAt = DateTime.MaxValue;
                 }
 
                 foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
