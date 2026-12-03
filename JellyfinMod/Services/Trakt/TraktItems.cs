@@ -61,12 +61,21 @@ public static class TraktItems
         return body;
     }
 
+    /// <summary>The episode numbers a file holds: every number of a multi-episode file's range (<c>IndexNumberEnd</c>), else its one.</summary>
+    public static IEnumerable<int> Numbers(Episode episode)
+    {
+        if (episode.IndexNumber is not { } first) yield break;
+        var last = episode.IndexNumberEnd is { } end && end > first ? end : first;
+        for (var number = first; number <= last; number++) yield return number;
+    }
+
     /// <summary>
     /// A history (or collection) body for several titles: <c>{ movies: [...], shows: [{ ids, seasons: [{ number, episodes }] }] }</c>,
-    /// each with its time under <paramref name="timeKey"/> (<c>watched_at</c> or <c>collected_at</c>), or none when null.
+    /// each with its time under <paramref name="timeKey"/> (<c>watched_at</c> or <c>collected_at</c>), or none when null. A
+    /// multi-episode file goes as each episode of its range, or only those <paramref name="include"/> takes.
     /// </summary>
     public static JsonObject Batch(IEnumerable<(BaseItem Item, DateTime? At)> titles, ILibraryManager library, string timeKey = "watched_at",
-        Func<BaseItem, JsonObject?>? details = null)
+        Func<BaseItem, JsonObject?>? details = null, Func<BaseItem, int, bool>? include = null)
     {
         var movies = new JsonArray();
         var shows = new Dictionary<Guid, (Series Series, SortedDictionary<int, JsonArray> Seasons)>();
@@ -80,14 +89,17 @@ public static class TraktItems
                 Merge(movie, extra);
                 movies.Add(movie);
             }
-            else if (item is Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode && library.GetItemById(episode.SeriesId) is Series series)
+            else if (item is Episode { ParentIndexNumber: { } season } episode && library.GetItemById(episode.SeriesId) is Series series)
             {
-                if (!shows.TryGetValue(series.Id, out var show)) shows[series.Id] = show = (series, new SortedDictionary<int, JsonArray>());
-                if (!show.Seasons.TryGetValue(season, out var episodes)) show.Seasons[season] = episodes = new JsonArray();
-                var entry = new JsonObject { ["number"] = number };
-                if (at is { } time) entry[timeKey] = Iso(time);
-                Merge(entry, extra);
-                episodes.Add(entry);
+                foreach (var number in Numbers(episode).Where(number => include?.Invoke(item, number) ?? true))
+                {
+                    if (!shows.TryGetValue(series.Id, out var show)) shows[series.Id] = show = (series, new SortedDictionary<int, JsonArray>());
+                    if (!show.Seasons.TryGetValue(season, out var episodes)) show.Seasons[season] = episodes = new JsonArray();
+                    var entry = new JsonObject { ["number"] = number };
+                    if (at is { } time) entry[timeKey] = Iso(time);
+                    Merge(entry, extra);
+                    episodes.Add(entry);
+                }
             }
         }
 

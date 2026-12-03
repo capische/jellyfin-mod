@@ -19,6 +19,9 @@ namespace JellyfinMod.Services.Trakt;
 /// Sync Now, once a day (<see cref="TraktSyncTask"/>), and 10 minutes after a watch Trakt missed, retrying 15 minutes doubling
 /// up to 6 hours while Trakt fails (Phase 13's pacing). One run at a time per person; Sync Now joins a running one. Before the
 /// person's first Sync Now only watches made since connecting go (D188: older watches only on the first Sync Now).
+/// Every history write of a person goes through one gate (<see cref="History"/>): the export's read, diff and write, the 5 s
+/// mark batch and the scrobble stop. A title an instant send holds (<see cref="Hold"/>: from its playback start, or its mark,
+/// until that send is done) is left out of the export, so no title is added by both.
 /// </summary>
 public sealed class TraktSyncService(
     TraktAccounts accounts,
@@ -33,6 +36,8 @@ public sealed class TraktSyncService(
     ILogger<TraktSyncService> logger) : IHostedService, IDisposable
 {
     private readonly ConcurrentDictionary<Guid, Task> _runs = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _history = new();
+    private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), byte> _held = new();
     private readonly CancellationTokenSource _stopping = new();
     private Task? _loop;
 
@@ -41,6 +46,15 @@ public sealed class TraktSyncService(
 
     /// <summary>Gets the wait after a watch Trakt missed before the sync sends it: 10 minutes, or the test pace.</summary>
     public static TimeSpan Quiet => TestMinutes > 0 ? TimeSpan.FromMinutes(TestMinutes) : TimeSpan.FromMinutes(10);
+
+    /// <summary>The person's history gate: held across the export's read, diff and write, the mark batch and the scrobble stop.</summary>
+    public SemaphoreSlim History(Guid userId) => _history.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+
+    /// <summary>An instant send is on its way for this title: the export leaves it out until <see cref="Free"/>.</summary>
+    public void Hold(Guid userId, Guid itemId) => _held[(userId, itemId)] = 0;
+
+    /// <summary>The title's instant send is done (called inside <see cref="History"/>).</summary>
+    public void Free(Guid userId, Guid itemId) => _held.TryRemove((userId, itemId), out _);
 
     /// <summary>Gets a value indicating whether a sync runs for this person now.</summary>
     public bool IsRunning(Guid userId) => _runs.TryGetValue(userId, out var run) && !run.IsCompleted;
@@ -162,7 +176,7 @@ public sealed class TraktSyncService(
                 error = result.Error;
             }
 
-            if (account.SendWatches && account.SendMissing && error is null)
+            if (account.SendWatches && (account.SendMissing || account.RemoveUnwatched) && error is null)
             {
                 var result = await ExportAsync(account, user, token, manual || account.FirstSyncDone, started, log, cancellationToken).ConfigureAwait(false);
                 sent = result.Sent;
@@ -224,48 +238,73 @@ public sealed class TraktSyncService(
     private async Task<(int Sent, string? Error)> ExportAsync(TraktAccount account, Jellyfin.Database.Implementations.Entities.User user, string token, bool all,
         DateTime started, bool log, CancellationToken cancellationToken)
     {
-        var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
-        var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
-        if (movies is null || shows is null) return (0, "Trakt could not be reached");
-
-        var send = new List<(BaseItem Item, DateTime? At)>();
-        foreach (var item in Items(user, account, played: true))
+        // The read, the diff and the write under the person's history gate: a mark batch or a scrobble stop goes before or after.
+        var gate = History(account.UserId);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var data = userData.GetUserData(user, item);
-            var at = data?.LastPlayedDate is { } last ? DateTime.SpecifyKind(last, DateTimeKind.Utc) : started;
-            // Before the first Sync Now, only watches since connecting (D188).
-            if (!all && at < DateTime.SpecifyKind(account.ConnectedAt, DateTimeKind.Utc)) continue;
-            if (!OnTrakt(item, movies, shows)) send.Add((item, at));
-        }
+            var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
+            var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
+            if (movies is null || shows is null) return (0, "Trakt could not be reached");
 
-        var failed = new HashSet<Guid>();
-        if (send.Count > 0)
-        {
-            var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history", TraktItems.Batch(send, library), token, cancellationToken, log).ConfigureAwait(false);
-            if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
-            NotFound(answer.Body, send.Select(pair => pair.Item).ToList(), failed);
-        }
-
-        if (account.RemoveUnwatched)
-        {
-            var remove = Items(user, account, played: false).Where(item => OnTrakt(item, movies, shows)).Select(item => (item, (DateTime?)null)).ToList();
-            if (remove.Count > 0)
+            var send = new List<(BaseItem Item, DateTime? At)>();
+            var failed = new HashSet<Guid>();
+            if (account.SendMissing)
             {
-                var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(remove, library), token, cancellationToken, log).ConfigureAwait(false);
-                if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
-                await activity.SyncedAsync(account.UserId, started, failed, remove.Select(pair => (pair.item, started)).ToList(), "to", "removed").ConfigureAwait(false);
-            }
-        }
+                foreach (var item in Items(user, account, played: true))
+                {
+                    if (_held.ContainsKey((account.UserId, item.Id))) continue;
+                    var data = userData.GetUserData(user, item);
+                    var at = data?.LastPlayedDate is { } last ? DateTime.SpecifyKind(last, DateTimeKind.Utc) : started;
+                    // Before the first Sync Now, only watches since connecting (D188).
+                    if (!all && at < DateTime.SpecifyKind(account.ConnectedAt, DateTimeKind.Utc)) continue;
+                    // Any play Trakt has counts here, whatever a rewatch reset says: an older play is never sent again.
+                    if (Numbers(item).Any(number => !HasPlay(item, number, movies, shows, honourReset: false))) send.Add((item, at));
+                }
 
-        await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList()).ConfigureAwait(false);
-        return (send.Count - failed.Count, null);
+                if (send.Count > 0)
+                {
+                    // A multi-episode file sends only the episodes of its range Trakt has no play of.
+                    var body = TraktItems.Batch(send, library, include: (item, number) => !HasPlay(item, number, movies, shows, honourReset: false));
+                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history", body, token, cancellationToken, log).ConfigureAwait(false);
+                    if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
+                    NotFound(answer.Body, send.Select(pair => pair.Item).ToList(), failed);
+                }
+            }
+
+            if (account.RemoveUnwatched)
+            {
+                var remove = Items(user, account, played: false).Where(item => !_held.ContainsKey((account.UserId, item.Id)) &&
+                    Numbers(item).Any(number => HasPlay(item, number, movies, shows, honourReset: true))).Select(item => (item, (DateTime?)null)).ToList();
+                if (remove.Count > 0)
+                {
+                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(remove, library), token, cancellationToken, log).ConfigureAwait(false);
+                    if (!answer.Ok) return (0, $"Trakt answered {answer.Status}");
+                    await activity.SyncedAsync(account.UserId, started, failed, remove.Select(pair => (pair.item, started)).ToList(), "to", "removed").ConfigureAwait(false);
+                }
+            }
+
+            // Waiting rows read sent only when the additions ran.
+            if (account.SendMissing) await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList()).ConfigureAwait(false);
+            return (send.Count - failed.Count, null);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
-    /// <summary>Whether Trakt has a play of this movie or episode (the watched lists).</summary>
-    public bool OnTrakt(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows)
+    /// <summary>A movie as one number (0); an episode as each episode number of its file.</summary>
+    private static IEnumerable<int> Numbers(BaseItem item) => item is Episode episode ? TraktItems.Numbers(episode) : [0];
+
+    /// <summary>
+    /// Whether Trakt has a play of this movie, or of this episode number of the item's show (the watched lists). With
+    /// <paramref name="honourReset"/> (removals only) an episode last played before its show's rewatch reset counts as none.
+    /// </summary>
+    private bool HasPlay(BaseItem item, int number, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows, bool honourReset)
     {
         if (item is Movie) return movies.Any(entry => TraktItems.Same(entry["movie"]?["ids"], item) && (entry["plays"]?.GetValue<int>() ?? 1) > 0);
-        if (item is not Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode || library.GetItemById(episode.SeriesId) is not Series series) return false;
+        if (item is not Episode { ParentIndexNumber: { } season } episode || library.GetItemById(episode.SeriesId) is not Series series) return false;
         foreach (var show in shows.Where(entry => TraktItems.Same(entry["show"]?["ids"], series)))
         {
             var resetAt = show["reset_at"]?.GetValueKind() == System.Text.Json.JsonValueKind.String ? DateTime.Parse(show["reset_at"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture).ToUniversalTime() : (DateTime?)null;
@@ -275,8 +314,8 @@ public sealed class TraktSyncService(
                 foreach (var entry in seasonNode["episodes"]?.AsArray() ?? [])
                 {
                     if (entry?["number"]?.GetValue<int>() != number) continue;
-                    // A rewatch reset on Trakt: plays before it no longer count as watched.
-                    if (resetAt is { } reset && entry["last_watched_at"]?.GetValue<string>() is { } last &&
+                    // A rewatch reset on Trakt: plays before it no longer count as watched (for a removal).
+                    if (honourReset && resetAt is { } reset && entry["last_watched_at"]?.GetValue<string>() is { } last &&
                         DateTime.Parse(last, System.Globalization.CultureInfo.InvariantCulture).ToUniversalTime() < reset) return false;
                     return true;
                 }
@@ -305,7 +344,7 @@ public sealed class TraktSyncService(
         {
             var season = entry?["season"]?.GetValue<int>();
             var number = entry?["number"]?.GetValue<int>();
-            var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && item.IndexNumber == number).ToList();
+            var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && number is { } value && TraktItems.Numbers(item).Contains(value)).ToList();
             if (matches.Count == 1) failed.Add(matches[0].Id);
         }
     }

@@ -19,7 +19,9 @@ namespace JellyfinMod.Services.Trakt;
 /// <c>sync/history</c> with the last-played time or to <c>sync/history/remove</c> (the stock bug — a watched mark sending a
 /// removal — fixed). Placeholders, quiet re-saves, switched-off libraries and titles Trakt cannot match send nothing. Every
 /// result is written to Activity from Trakt's own answer; a send that fails leaves the title waiting for the sync 10 minutes
-/// later.
+/// later. A title is held from its playback start or its mark until its send is done, and the stop and the batch write under
+/// the person's history gate, so the sync never adds it too (<see cref="TraktSyncService.History"/>). A multi-episode file
+/// scrobbles its first episode; on a stop at 100 the rest of its range goes to <c>sync/history</c>.
 /// </summary>
 public sealed class TraktSendService(
     ISessionManager sessions,
@@ -78,6 +80,7 @@ public sealed class TraktSendService(
         foreach (var user in args.Users ?? [])
         {
             _plays[Key(args, user.Id)] = (args.IsPaused, args.PlaybackPositionTicks ?? 0, DateTime.UtcNow);
+            if (item is Movie or Episode) sync.Hold(user.Id, item.Id);
             _ = Run(async () =>
             {
                 if (await ReadyAsync(user.Id, item).ConfigureAwait(false) is not { Scrobble: true } account) return;
@@ -126,41 +129,72 @@ public sealed class TraktSendService(
         foreach (var user in args.Users ?? [])
         {
             _plays.TryRemove(Key(args, user.Id), out _);
+            if (item is not (Movie or Episode)) continue;
+            sync.Hold(user.Id, item.Id);
             var completed = args.PlayedToCompletion;
             var percent = Percent(item, args.PlaybackPositionTicks);
             _ = Run(async () =>
             {
-                if (await ReadyAsync(user.Id, item).ConfigureAwait(false) is not { } account) return;
-                if (!completed)
+                var gate = sync.History(user.Id);
+                await gate.WaitAsync().ConfigureAwait(false);
+                try
                 {
-                    if (!account.Scrobble) return;
-                    var paused = await ScrobbleAsync(account, item, "pause", percent).ConfigureAwait(false);
-                    if (paused.Ok) await activity.SetAsync(user.Id, item, "to", "stopped", (int)percent, DateTime.UtcNow).ConfigureAwait(false);
-                    return;
+                    await StoppedAsync(user.Id, item, completed, percent).ConfigureAwait(false);
                 }
-
-                if (account.Scrobble)
+                finally
                 {
-                    var answer = await ScrobbleAsync(account, item, "stop", 100).ConfigureAwait(false);
-                    // 409: Trakt already has this scrobble (the same play sent twice within its window).
-                    if (answer.Ok || answer.Status == 409)
-                    {
-                        await activity.SetAsync(user.Id, item, "to", "scrobbled", null, DateTime.UtcNow).ConfigureAwait(false);
-                        return;
-                    }
-
-                    if (answer.Status == 404)
-                    {
-                        await activity.SetAsync(user.Id, item, "to", "failed", null, DateTime.UtcNow).ConfigureAwait(false);
-                        return;
-                    }
+                    sync.Free(user.Id, item.Id);
+                    gate.Release();
                 }
-
-                // Not scrobbled (Trakt down, or scrobbling off): the watch waits for the sync, which sends it with its time.
-                await activity.SetAsync(user.Id, item, "to", "waiting", null, DateTime.UtcNow).ConfigureAwait(false);
-                await sync.ScheduleAsync(user.Id).ConfigureAwait(false);
             });
         }
+    }
+
+    /// <summary>A playback stop, under the person's history gate.</summary>
+    private async Task StoppedAsync(Guid userId, BaseItem item, bool completed, double percent)
+    {
+        if (await ReadyAsync(userId, item).ConfigureAwait(false) is not { } account) return;
+        if (!completed)
+        {
+            if (!account.Scrobble) return;
+            var paused = await ScrobbleAsync(account, item, "pause", percent).ConfigureAwait(false);
+            if (paused.Ok) await activity.SetAsync(userId, item, "to", "stopped", (int)percent, DateTime.UtcNow).ConfigureAwait(false);
+            return;
+        }
+
+        if (account.Scrobble)
+        {
+            var answer = await ScrobbleAsync(account, item, "stop", 100).ConfigureAwait(false);
+            // A multi-episode file: Trakt's scrobble took its first episode; the rest of its range goes to the history now.
+            var rest = answer.Ok && item is Episode { IndexNumber: { } first } episode && TraktItems.Numbers(episode).Any(number => number != first)
+                ? await RestOfRangeAsync(account, episode, first).ConfigureAwait(false) : true;
+            // 409: Trakt already has this scrobble (the same play sent twice within its window).
+            if ((answer.Ok && rest) || answer.Status == 409)
+            {
+                await activity.SetAsync(userId, item, "to", "scrobbled", null, DateTime.UtcNow).ConfigureAwait(false);
+                return;
+            }
+
+            if (answer.Status == 404)
+            {
+                await activity.SetAsync(userId, item, "to", "failed", null, DateTime.UtcNow).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // Not scrobbled (Trakt down, or scrobbling off), or the rest of a range not taken: the watch waits for the sync, which
+        // sends what Trakt lacks with its time.
+        await activity.SetAsync(userId, item, "to", "waiting", null, DateTime.UtcNow).ConfigureAwait(false);
+        await sync.ScheduleAsync(userId).ConfigureAwait(false);
+    }
+
+    /// <summary>The episodes of a multi-episode file after the one its scrobble took, as history now. False when Trakt did not take them.</summary>
+    private async Task<bool> RestOfRangeAsync(TraktAccount account, Episode episode, int first)
+    {
+        var token = await accounts.AccessTokenAsync(account.UserId, CancellationToken.None).ConfigureAwait(false);
+        if (token is null) return false;
+        var body = TraktItems.Batch([(episode, DateTime.UtcNow)], library, include: (_, number) => number != first);
+        return (await trakt.SendAsync(HttpMethod.Post, "/sync/history", body, token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false)).Ok;
     }
 
     private void OnUserDataSaved(object? sender, UserDataSaveEventArgs args)
@@ -169,13 +203,36 @@ public sealed class TraktSendService(
         var watched = data.Played;
         var at = data.LastPlayedDate is { } last ? DateTime.SpecifyKind(last, DateTimeKind.Utc) : DateTime.UtcNow;
         var userId = args.UserId;
+        // Held from the mark itself (the save is already done), so a sync starting now leaves it to the batch.
+        if (item is Movie or Episode) sync.Hold(userId, item.Id);
         _ = Run(async () =>
         {
-            if (await ReadyAsync(userId, item).ConfigureAwait(false) is not { } account) return;
-            if (watched ? !account.MarkWatched : !account.MarkUnwatched) return;
+            TraktAccount? account;
+            try
+            {
+                account = await ReadyAsync(userId, item).ConfigureAwait(false);
+            }
+            catch
+            {
+                // A failure before the mark is queued never leaves the title held (the export would skip it until restart).
+                lock (_marks)
+                {
+                    if (!(_marks.TryGetValue(userId, out var queued) && queued.Any(mark => mark.Item.Id == item.Id))) sync.Free(userId, item.Id);
+                }
+
+                throw;
+            }
+
             var first = false;
             lock (_marks)
             {
+                if (account is null || (watched ? !account.MarkWatched : !account.MarkUnwatched))
+                {
+                    // Not sent: free the title, unless an earlier mark of it still waits in the batch.
+                    if (!(_marks.TryGetValue(userId, out var waiting) && waiting.Any(mark => mark.Item.Id == item.Id))) sync.Free(userId, item.Id);
+                    return;
+                }
+
                 if (!_marks.TryGetValue(userId, out var list))
                 {
                     _marks[userId] = list = [];
@@ -184,6 +241,7 @@ public sealed class TraktSendService(
 
                 list.RemoveAll(mark => mark.Item.Id == item.Id);
                 if (list.Count < 100) list.Add((item, watched, at));
+                else sync.Free(userId, item.Id);
             }
 
             if (!first) return;
@@ -201,11 +259,35 @@ public sealed class TraktSendService(
             marks = list;
         }
 
+        var gate = sync.History(userId);
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await SendMarksAsync(userId, marks).ConfigureAwait(false);
+        }
+        finally
+        {
+            // A title marked again meanwhile waits in the next batch and stays held.
+            lock (_marks)
+            {
+                var next = _marks.TryGetValue(userId, out var list) ? list : [];
+                foreach (var mark in marks.Where(mark => !next.Any(queued => queued.Item.Id == mark.Item.Id))) sync.Free(userId, mark.Item.Id);
+            }
+
+            gate.Release();
+        }
+    }
+
+    /// <summary>A batch of marks, under the person's history gate, with the person's options as they are now.</summary>
+    private async Task SendMarksAsync(Guid userId, List<(BaseItem Item, bool Watched, DateTime At)> marks)
+    {
         var account = await accounts.GetAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        if (account is null || stock.IsLoaded) return;
+        if (account is not { State: "linked", SendWatches: true } || stock.IsLoaded) return;
         var token = await accounts.AccessTokenAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        var adds = marks.Where(mark => mark.Watched).Select(mark => (mark.Item, (DateTime?)mark.At)).ToList();
-        var removes = marks.Where(mark => !mark.Watched).Select(mark => (mark.Item, (DateTime?)null)).ToList();
+        var adds = marks.Where(mark => mark.Watched && account.MarkWatched && TraktItems.CanSync(mark.Item, account, library))
+            .Select(mark => (mark.Item, (DateTime?)mark.At)).ToList();
+        var removes = marks.Where(mark => !mark.Watched && account.MarkUnwatched && TraktItems.CanSync(mark.Item, account, library))
+            .Select(mark => (mark.Item, (DateTime?)null)).ToList();
         if (adds.Count > 0)
         {
             var answer = token is null ? new TraktAnswer(0, null) :

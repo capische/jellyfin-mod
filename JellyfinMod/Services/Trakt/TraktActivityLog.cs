@@ -28,14 +28,15 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
         UpsertAsync(userId, item, direction, state, detail, at);
 
     /// <summary>
-    /// The end of a sync (Phase 14): every title of this person still waiting from before it started reads sent, except those
-    /// Trakt answered not found (failed); a burst of more than 50 titles at once is one count row.
+    /// The end of a sync (Phase 14): with the export's additions (<c>to</c>, <c>sent</c>), every title of this person still waiting
+    /// from before it started reads sent, except those Trakt answered not found (failed); a burst of more than 50 titles at once
+    /// is one count row.
     /// </summary>
     public Task SyncedAsync(Guid userId, DateTime started, IReadOnlySet<Guid> failed, IReadOnlyList<(BaseItem Item, DateTime At)> sent,
         string direction = "to", string state = "sent") =>
         WriteAsync(async database =>
         {
-            if (direction == "to")
+            if (direction == "to" && state == "sent")
             {
                 var waiting = await database.TraktActivity
                     .Where(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting" && entry.At <= started)
