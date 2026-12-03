@@ -169,9 +169,15 @@ public sealed class TraktAccountController(
     [HttpPost("StockPlugin")]
     [Authorize(Policy = Policies.RequiresElevation)]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public ActionResult TurnOffStockPlugin()
+    public async Task<ActionResult> TurnOffStockPlugin()
     {
-        stock.TurnOff();
+        if (stock.TurnOff())
+        {
+            await accounts.NotifyAdminsAsync("trakt-stock-restart", "Restart Jellyfin to finish",
+                "The Trakt plugin is turned off and stops at the next restart; JellyfinMod then sends everyone's watches to Trakt.", once: false,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
         return Ok(new { state = stock.State });
     }
 

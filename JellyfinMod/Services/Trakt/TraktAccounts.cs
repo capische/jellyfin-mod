@@ -93,6 +93,7 @@ public sealed class TraktAccounts(
         if (answer.Status == 0) return "unreachable";
         var deviceCode = answer.Body?["device_code"]?.GetValue<string>();
         var userCode = answer.Body?["user_code"]?.GetValue<string>();
+        if (IsAppRefused(answer)) await AppRefusedAsync().ConfigureAwait(false);
         if (!answer.Ok || deviceCode is null || userCode is null) return "refused";
         var url = answer.Body?["verification_url"]?.GetValue<string>() ?? "https://trakt.tv/activate";
         var expiresIn = answer.Body?["expires_in"]?.GetValue<int>() ?? 600;
@@ -173,6 +174,7 @@ public sealed class TraktAccounts(
                 return null;
             }
 
+            if (IsAppRefused(answer)) await AppRefusedAsync().ConfigureAwait(false);
             // Trakt could not be reached or failed: both tokens are kept and the refresh is tried again at the next use.
             logger.LogInformation("The Trakt sign-in of user {UserId} could not be renewed now (status {Status}); kept, tried again later", userId, answer.Status);
             return tokens.Value.Access;
@@ -390,6 +392,7 @@ public sealed class TraktAccounts(
                 return await StillToBorrowAsync(old.UserId, cancellationToken).ConfigureAwait(false) ? await LostAsync(old.UserId, cancellationToken).ConfigureAwait(false) : "skipped";
             }
 
+            if (IsAppRefused(answer)) await AppRefusedAsync().ConfigureAwait(false);
             if (!answer.Ok || ParseTokens(answer.Body, TraktApp.Stock, borrowed: true) is not { } fresh)
             {
                 logger.LogWarning("Trakt did not renew the Trakt plugin's sign-in of user {UserId} (status {Status}); tried again later", old.UserId, answer.Status);
@@ -456,6 +459,36 @@ public sealed class TraktAccounts(
             logger.LogWarning(error, "JellyfinMod could not write the Trakt notification for user {UserId}", userId);
         }
     }
+
+    /// <summary>
+    /// A global System row for administrators only (user, 2026-12-03: "Add restart to finish. Other rows okay."), opening
+    /// Settings › Trakt. With <paramref name="once"/>, written only when no such row is kept yet (rows are kept 30 days).
+    /// </summary>
+    internal async Task NotifyAdminsAsync(string key, string title, string detail, bool once, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            if (once && await database.Notifications.AnyAsync(row => row.Key == "system:" + key && row.UserId == null, cancellationToken).ConfigureAwait(false)) return;
+            await NotificationStore.SystemAsync(database, key, title, detail, section: "trakt", cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is DbUpdateException or InvalidOperationException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not write the Trakt notification {Key}", key);
+        }
+    }
+
+    private int _appRefused;
+
+    /// <summary>Trakt answered <c>invalid_client</c>: the app this build uses is refused; administrators are told once per start.</summary>
+    private Task AppRefusedAsync() => Interlocked.Exchange(ref _appRefused, 1) == 1 ? Task.CompletedTask :
+        NotifyAdminsAsync("trakt-app-refused", "Trakt refuses JellyfinMod's app",
+            "Nobody can connect or sync with Trakt until a JellyfinMod build with a working Trakt app is installed.", once: false, CancellationToken.None);
+
+    // A sign-in call Trakt answers 403 (an unknown or unapproved app's key) or invalid_client (a refused app's id or secret).
+    private static bool IsAppRefused(TraktAnswer answer) => answer.Status == 403 ||
+        (answer.Status is 400 or 401 && answer.Body?["error"]?.GetValue<string>() == "invalid_client");
 
     /// <summary>A borrowed sign-in Trakt no longer accepts: the person gets an account in <c>reconnect</c> (connect again).</summary>
     private async Task<string> LostAsync(Guid userId, CancellationToken cancellationToken)

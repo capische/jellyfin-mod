@@ -136,6 +136,7 @@ public sealed class TraktSyncService(
     private async Task LoopAsync(CancellationToken cancellationToken)
     {
         var borrowAt = DateTime.MinValue;
+        var stockNoted = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -144,6 +145,15 @@ public sealed class TraktSyncService(
                 var now = DateTime.UtcNow;
                 // Once per start, the stock plugin's sign-ins are borrowed (D298); again in 10 minutes while the pass does not complete
                 // (Trakt not answering, or a failure).
+                // Administrators are told once that Trakt is paused while the stock plugin runs (user, 2026-12-03).
+                if (!stockNoted && stock.IsLoaded)
+                {
+                    stockNoted = true;
+                    await accounts.NotifyAdminsAsync("trakt-stock-on", "Trakt is paused: the Trakt plugin is on",
+                        "Every watch would count twice, so JellyfinMod sends nothing to Trakt until the Trakt plugin is turned off.", once: true,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
                 if (now >= borrowAt)
                 {
                     borrowAt = now.AddMinutes(10);
