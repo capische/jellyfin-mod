@@ -37,6 +37,7 @@ public sealed class TraktSendService(
     private static readonly TimeSpan Batch = TimeSpan.FromSeconds(5);
     private readonly ConcurrentDictionary<string, (bool Paused, long Position, DateTime At)> _plays = new();
     private readonly ConcurrentDictionary<Guid, List<(BaseItem Item, bool Watched, DateTime At)>> _marks = new();
+    private readonly ConcurrentDictionary<string, byte> _playHolds = new();
 
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
@@ -80,7 +81,8 @@ public sealed class TraktSendService(
         foreach (var user in args.Users ?? [])
         {
             _plays[Key(args, user.Id)] = (args.IsPaused, args.PlaybackPositionTicks ?? 0, DateTime.UtcNow);
-            if (item is Movie or Episode) sync.Hold(user.Id, item.Id);
+            // One hold per playback, freed by its own stop.
+            if (item is Movie or Episode && _playHolds.TryAdd(Key(args, user.Id), 0)) sync.Hold(user.Id, item.Id);
             _ = Run(async () =>
             {
                 if (await ReadyAsync(user.Id, item).ConfigureAwait(false) is not { Scrobble: true } account) return;
@@ -130,7 +132,8 @@ public sealed class TraktSendService(
         {
             _plays.TryRemove(Key(args, user.Id), out _);
             if (item is not (Movie or Episode)) continue;
-            sync.Hold(user.Id, item.Id);
+            // The stop frees only its own playback's hold (a play started before JellyfinMod saw it takes one now).
+            if (!_playHolds.TryRemove(Key(args, user.Id), out _)) sync.Hold(user.Id, item.Id);
             var completed = args.PlayedToCompletion;
             var percent = Percent(item, args.PlaybackPositionTicks);
             _ = Run(async () =>
@@ -214,12 +217,8 @@ public sealed class TraktSendService(
             }
             catch
             {
-                // A failure before the mark is queued never leaves the title held (the export would skip it until restart).
-                lock (_marks)
-                {
-                    if (!(_marks.TryGetValue(userId, out var queued) && queued.Any(mark => mark.Item.Id == item.Id))) sync.Free(userId, item.Id);
-                }
-
+                // A failure before the mark is queued frees its hold (the export would skip the title until restart).
+                sync.Free(userId, item.Id);
                 throw;
             }
 
@@ -228,8 +227,8 @@ public sealed class TraktSendService(
             {
                 if (account is null || (watched ? !account.MarkWatched : !account.MarkUnwatched))
                 {
-                    // Not sent: free the title, unless an earlier mark of it still waits in the batch.
-                    if (!(_marks.TryGetValue(userId, out var waiting) && waiting.Any(mark => mark.Item.Id == item.Id))) sync.Free(userId, item.Id);
+                    // Not sent: this mark's hold is freed (an earlier mark of it in the batch keeps its own).
+                    sync.Free(userId, item.Id);
                     return;
                 }
 
@@ -239,7 +238,8 @@ public sealed class TraktSendService(
                     first = true;
                 }
 
-                list.RemoveAll(mark => mark.Item.Id == item.Id);
+                // An earlier mark of the title this one replaces frees its hold; this one keeps its own.
+                for (var replaced = list.RemoveAll(mark => mark.Item.Id == item.Id); replaced > 0; replaced--) sync.Free(userId, item.Id);
                 if (list.Count < 100) list.Add((item, watched, at));
                 else sync.Free(userId, item.Id);
             }
@@ -267,13 +267,8 @@ public sealed class TraktSendService(
         }
         finally
         {
-            // A title marked again meanwhile waits in the next batch and stays held.
-            lock (_marks)
-            {
-                var next = _marks.TryGetValue(userId, out var list) ? list : [];
-                foreach (var mark in marks.Where(mark => !next.Any(queued => queued.Item.Id == mark.Item.Id))) sync.Free(userId, mark.Item.Id);
-            }
-
+            // Each mark of the batch frees its own hold; a title marked again meanwhile is held by that newer mark.
+            foreach (var mark in marks) sync.Free(userId, mark.Item.Id);
             gate.Release();
         }
     }

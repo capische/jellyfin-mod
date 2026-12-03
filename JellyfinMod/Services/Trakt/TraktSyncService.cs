@@ -37,7 +37,7 @@ public sealed class TraktSyncService(
 {
     private readonly ConcurrentDictionary<Guid, Task> _runs = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _history = new();
-    private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), byte> _held = new();
+    private readonly Dictionary<(Guid UserId, Guid ItemId), int> _held = new();
     private readonly CancellationTokenSource _stopping = new();
     private Task? _loop;
 
@@ -50,11 +50,30 @@ public sealed class TraktSyncService(
     /// <summary>The person's history gate: held across the export's read, diff and write, the mark batch and the scrobble stop.</summary>
     public SemaphoreSlim History(Guid userId) => _history.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
 
-    /// <summary>An instant send is on its way for this title: the export leaves it out until <see cref="Free"/>.</summary>
-    public void Hold(Guid userId, Guid itemId) => _held[(userId, itemId)] = 0;
+    /// <summary>
+    /// An instant send is on its way for this title (a playback, a mark): the export leaves it out until every hold is freed.
+    /// Each hold is matched by exactly one <see cref="Free"/>.
+    /// </summary>
+    public void Hold(Guid userId, Guid itemId)
+    {
+        lock (_held) _held[(userId, itemId)] = _held.GetValueOrDefault((userId, itemId)) + 1;
+    }
 
-    /// <summary>The title's instant send is done (called inside <see cref="History"/>).</summary>
-    public void Free(Guid userId, Guid itemId) => _held.TryRemove((userId, itemId), out _);
+    /// <summary>One instant send of the title is done (called inside <see cref="History"/>).</summary>
+    public void Free(Guid userId, Guid itemId)
+    {
+        lock (_held)
+        {
+            if (!_held.TryGetValue((userId, itemId), out var count)) return;
+            if (count <= 1) _held.Remove((userId, itemId));
+            else _held[(userId, itemId)] = count - 1;
+        }
+    }
+
+    private bool IsHeld(Guid userId, Guid itemId)
+    {
+        lock (_held) return _held.ContainsKey((userId, itemId));
+    }
 
     /// <summary>Gets a value indicating whether a sync runs for this person now.</summary>
     public bool IsRunning(Guid userId) => _runs.TryGetValue(userId, out var run) && !run.IsCompleted;
@@ -254,7 +273,7 @@ public sealed class TraktSyncService(
             {
                 foreach (var item in Items(user, account, played: true))
                 {
-                    if (_held.ContainsKey((account.UserId, item.Id))) continue;
+                    if (IsHeld(account.UserId, item.Id)) continue;
                     var data = userData.GetUserData(user, item);
                     var at = data?.LastPlayedDate is { } last ? DateTime.SpecifyKind(last, DateTimeKind.Utc) : started;
                     // Before the first Sync Now, only watches since connecting (D188).
@@ -275,7 +294,7 @@ public sealed class TraktSyncService(
 
             if (account.RemoveUnwatched)
             {
-                var remove = Items(user, account, played: false).Where(item => !_held.ContainsKey((account.UserId, item.Id)) &&
+                var remove = Items(user, account, played: false).Where(item => !IsHeld(account.UserId, item.Id) &&
                     Numbers(item).Any(number => HasPlay(item, number, movies, shows, honourReset: true))).Select(item => (item, (DateTime?)null)).ToList();
                 if (remove.Count > 0)
                 {
