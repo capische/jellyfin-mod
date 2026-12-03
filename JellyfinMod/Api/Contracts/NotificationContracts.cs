@@ -40,6 +40,10 @@ public sealed record NotificationRow(
     [JsonPropertyName("section"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Section { get; init; }
 
+    /// <summary>The in-app route (<c>#/…</c>) a System row opens instead of its Settings section.</summary>
+    [JsonPropertyName("href"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Href { get; init; }
+
     /// <summary>The item whose image the thumb shows.</summary>
     [JsonPropertyName("imageItemId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ImageItemId { get; init; }

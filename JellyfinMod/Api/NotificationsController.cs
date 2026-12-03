@@ -86,7 +86,7 @@ public sealed class NotificationsController(
                 row.CreatedAt > seenAt)
             {
                 ItemId = item?.Id, ItemType = item?.GetBaseItemKind().ToString(), SeriesId = (item as TvEpisode)?.SeriesId,
-                EntryId = row.EntryId, Section = row.Section, ImageItemId = imageId, ImageType = imageType
+                EntryId = row.EntryId, Section = row.Section, Href = row.Href, ImageItemId = imageId, ImageType = imageType
             });
         }
 

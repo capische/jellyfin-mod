@@ -22,7 +22,7 @@ internal static class NotificationsScenarios
     {
         await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen, one row per key (System replaced and new again, Available not repeated, dropped by a grab), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
 
     private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, Guid movieLibrary, Guid privateLibrary, User viewer, User blocked,
@@ -202,6 +202,35 @@ internal static class NotificationsScenarios
             mine.GetProperty("items")[0].GetProperty("title").GetString() == "JellyfinMod NB Person Viewer Again" &&
             (await List(blocked)).GetProperty("newCount").GetInt32() == 0 && (await List(other, admin: true)).GetProperty("newCount").GetInt32() == 0,
             $"One person's System row written again replaces it and is new again for that person only: {mine}");
+
+        // A System row opens its Settings section, or an in-app route given instead; nothing else is accepted as a route.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Viewer Route", "", "trakt", viewer.Id, "#/catalog/trakt");
+            foreach (var bad in new[] { "javascript:alert(1)", "https://example.invalid/", "//example.invalid/", "#//example.invalid", "/catalog/trakt", "" })
+            {
+                var refused = false;
+                try
+                {
+                    await NotificationStore.SystemAsync(database, "nb-bad", "JellyfinMod NB Bad", "", null, viewer.Id, bad);
+                }
+                catch (ArgumentException)
+                {
+                    refused = true;
+                }
+
+                Assert(refused, $"A route that is not in the app is refused: {bad}");
+            }
+
+            Assert(!await database.Notifications.AnyAsync(row => row.Key.StartsWith("system:nb-bad")), "A refused route writes no row");
+        }
+
+        string? Text(JsonElement row, string name) => row.TryGetProperty(name, out var value) ? value.GetString() : null;
+        var routed = (await List(viewer)).GetProperty("items").EnumerateArray().Single(row => row.GetProperty("type").GetString() == "system");
+        var sectioned = (await List(other, admin: true)).GetProperty("items").EnumerateArray()
+            .First(row => row.GetProperty("title").GetString() == "JellyfinMod NB Person Shared");
+        Assert(Text(routed, "href") == "#/catalog/trakt" && Text(routed, "section") == "trakt" && Text(sectioned, "section") == "trakt" &&
+            Text(sectioned, "href") is null, $"The list returns a row's route and keeps the section of a row without one: {routed} {sectioned}");
 
         // A grab admitted for the title drops its Available row.
         await using (var database = new ModDbContext(dbPath))

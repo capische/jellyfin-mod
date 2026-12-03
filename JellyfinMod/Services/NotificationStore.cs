@@ -25,14 +25,18 @@ public static class NotificationStore
     /// A note for administrators, or for the one person <paramref name="userId"/> names (an administrator or not; nobody else sees
     /// it). It is replaced by the next one with the same <paramref name="key"/> for the same person, which also makes it new again;
     /// each person's and the shared one are separate rows. <paramref name="section"/> is the Settings section the row opens
-    /// (<c>#/catalog/settings?section=…</c>). Saved at once.
+    /// (<c>#/catalog/settings?section=…</c>); <paramref name="href"/>, when given, is the app page it opens instead (an in-app
+    /// route such as <c>#/catalog/trakt</c>; anything else is refused). Saved at once.
     /// </summary>
     public static async Task SystemAsync(ModDbContext database, string key, string title, string detail, string? section = null,
-        Guid? userId = null, CancellationToken cancellationToken = default)
+        Guid? userId = null, string? href = null, CancellationToken cancellationToken = default)
     {
+        if (href is not null && (!href.StartsWith("#/", StringComparison.Ordinal) || href.StartsWith("#//", StringComparison.Ordinal) ||
+                href.Length > 200))
+            throw new ArgumentException("A notification opens only an in-app route that starts with #/.", nameof(href));
         var row = await RowAsync(database, "system:" + key + (userId is { } person ? ":" + person.ToString("N") : ""),
             NotificationTypes.System, cancellationToken).ConfigureAwait(false);
-        row.UserId = userId;
+        (row.UserId, row.Href) = (userId, href);
         (row.Title, row.Detail, row.Section, row.ItemId, row.EntryId) = (Clip(title, 300), Clip(detail, 500), section, null, null);
         row.CreatedAt = DateTime.UtcNow;
         await PruneAsync(database, row.CreatedAt, cancellationToken).ConfigureAwait(false);

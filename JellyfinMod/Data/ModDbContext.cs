@@ -456,6 +456,7 @@ public class ModDbContext : DbContext
             e.Property(x => x.Title).HasMaxLength(300);
             e.Property(x => x.Detail).HasMaxLength(500);
             e.Property(x => x.Section).HasMaxLength(64);
+            e.Property(x => x.Href).HasMaxLength(200);
             e.HasIndex(x => x.Key).IsUnique();
             e.HasIndex(x => x.CreatedAt);
         });

@@ -37,6 +37,9 @@ public sealed class Notification
     /// <summary>Gets or sets the Settings section a System row opens (<c>trakt</c>, <c>download</c>…), if any.</summary>
     public string? Section { get; set; }
 
+    /// <summary>Gets or sets the in-app route (<c>#/…</c>) a System row opens instead of a Settings section, if any.</summary>
+    public string? Href { get; set; }
+
     /// <summary>Gets or sets when it happened, in UTC. A row is new while this is after the user's seen time.</summary>
     public DateTime CreatedAt { get; set; }
 }
