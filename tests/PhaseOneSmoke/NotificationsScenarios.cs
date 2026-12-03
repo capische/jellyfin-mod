@@ -4,6 +4,7 @@ using System.Text.Json;
 using Jellyfin.Database.Implementations.Entities;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Acquisition;
 using MediaBrowser.Controller.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -21,6 +22,8 @@ internal static class NotificationsScenarios
         Dictionary<Guid, Guid> libraryOf)
     {
         await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
+        await MessagesAsync(address, dbPath, libraryId, viewer, blocked, other, missing);
+        Console.WriteLine("PASS: notification messages (nm) over authenticated HTTP: Needs Attention read from the queue (a blocked import dated by its import_blocked record, a failed one by when it failed, a stalled one by when it stalled; not import turned off, not a retried failure; one row per grab) seen by the person who asked for the download and by administrators, not by another user or an administrator without the library; a condition's System row (restart pending) written when first found and new, held with the same date and not new again after Seen, new once more after 30 days, and deleted when it clears; a person's Trakt row (Phase 14's) draws the link glyph");
 
         Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen (through the list's own asOf: a row written after it stays new, to the tick, never back, a time to come counts as now; concurrent first calls all 204 with one row), one row per key (System replaced and new again, one older than 30 days written again kept, Available not repeated, dropped by a grab by its key even when already gone), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
@@ -393,6 +396,157 @@ internal static class NotificationsScenarios
                 episode.EntryId == seriesEntry));
             database.Entries.RemoveRange(database.Entries.Where(entry => entry.Id == entryId || entry.Id == hiddenEntry || entry.Id == seriesEntry ||
                 entry.Id == movieEntry));
+            await database.SaveChangesAsync();
+        }
+    }
+
+    /// <summary>Whether the host reports a restart pending, for the condition rows (the host's stubbed IServerApplicationHost reads it).</summary>
+    public static bool PendingRestart { get; set; }
+
+    /// <summary>Needs Attention and the condition rows (nm, the user 2026-12-02).</summary>
+    private static async Task MessagesAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other, TvEpisode missing)
+    {
+        async Task<JsonElement> List(User user, bool admin = false)
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(address) };
+            client.DefaultRequestHeaders.Add("X-Smoke-User", user.Id.ToString());
+            if (admin) client.DefaultRequestHeaders.Add("X-Smoke-Role", "admin");
+            using var response = await client.GetAsync("/JellyfinMod/Notifications");
+            var body = await response.Content.ReadAsStringAsync();
+            Assert(response.StatusCode == HttpStatusCode.OK, $"The list answers: {(int)response.StatusCode} {body}");
+            return JsonDocument.Parse(body).RootElement.Clone();
+        }
+
+        static JsonElement[] Of(JsonElement list, string type) =>
+            list.GetProperty("items").EnumerateArray().Where(row => row.GetProperty("type").GetString() == type).ToArray();
+        static string? Text(JsonElement row, string name) => row.TryGetProperty(name, out var value) ? value.GetString() : null;
+
+        // A series the viewer and the other user may read, five downloads of it in the queue's stopped states.
+        var now = DateTime.UtcNow;
+        Guid entryId = Guid.NewGuid(), e5 = Guid.NewGuid(), e6 = Guid.NewGuid(), e7 = Guid.NewGuid();
+        Guid blockedOp = Guid.NewGuid(), failedOp = Guid.NewGuid(), stalledOp = Guid.NewGuid(), offOp = Guid.NewGuid(), retriedOp = Guid.NewGuid();
+        var blockedAt = now.AddHours(-2);
+        var failedAt = now.AddHours(-1);
+        var stalledSince = now.AddHours(-3);
+        await using (var database = new ModDbContext(dbPath))
+        {
+            database.Entries.Add(new Entry
+            {
+                Id = entryId, MediaType = "series", TmdbId = 9811, Title = "JellyfinMod NM Stopped", TargetLibraryId = libraryId, Monitored = true,
+                JellyfinItemId = missing.SeriesId,
+                MetadataJson = JsonSerializer.Serialize(new TmdbMetadata("series", 9811, "JellyfinMod NM Stopped", null, null, null, null, null, null, false, null, null,
+                    [], [], [], EpisodeRatings: new Dictionary<int, double>(), Cast: [], Status: "Returning Series"))
+            });
+            foreach (var (id, number) in new[] { (e5, 5), (e6, 6), (e7, 7) })
+                database.Episodes.Add(new JellyfinMod.Data.Episode { Id = id, EntryId = entryId, TmdbId = 981100 + number, SeasonNumber = 3, EpisodeNumber = number, Title = "E" + number });
+            void Download(Guid operation, Guid requester, Guid episode, string state, string? reason, Action<ImportOperation>? more = null, Guid? retryOf = null)
+            {
+                var grab = new GrabOperation { RequestedBy = requester, IdempotencyKey = "nm-" + operation.ToString("N"), EntryId = entryId, EpisodeId = episode, State = "accepted" };
+                database.GrabOperations.Add(grab);
+                var import = new ImportOperation
+                {
+                    Id = operation, GrabId = grab.Id, EntryId = entryId, EpisodeId = episode, TargetLibraryId = libraryId, InfoHash = operation.ToString("N"),
+                    ReleaseTitle = "JellyfinMod NM Release", State = state, Reason = reason, CreatedAt = now.AddDays(-2), UpdatedAt = now, RetryOfId = retryOf
+                };
+                more?.Invoke(import);
+                database.ImportOperations.Add(import);
+            }
+
+            Download(blockedOp, viewer.Id, e5, ImportStates.Blocked, ImportReasons.DestinationNotWritable);
+            Download(failedOp, viewer.Id, e6, ImportStates.Failed, ImportReasons.TorrentMissing, operation => operation.CompletedAt = failedAt);
+            Download(stalledOp, other.Id, e7, ImportStates.Waiting, null, operation => (operation.StalledSince, operation.Progress) = (stalledSince, 0.613));
+            Download(offOp, viewer.Id, e7, ImportStates.Blocked, ImportReasons.ImportDisabled);
+            Download(retriedOp, viewer.Id, e7, ImportStates.Failed, ImportReasons.TorrentMissing, operation => operation.CompletedAt = now);
+            Download(Guid.NewGuid(), viewer.Id, e7, ImportStates.Completed, null, retryOf: retriedOp);
+            // The blocked download's records: the newest reason change dates it; another operation's record does not.
+            foreach (var (at, operation) in new[] { (now.AddHours(-5), blockedOp), (blockedAt, blockedOp), (now, offOp) })
+                database.History.Add(new HistoryRecord
+                {
+                    EntryId = entryId, EventType = "import_blocked", CreatedAt = at, Summary = "Import stopped",
+                    Data = JsonSerializer.Serialize(new { operationId = operation, EpisodeId = e5, reason = "x" })
+                });
+            await database.SaveChangesAsync();
+        }
+
+        static string Attention(JsonElement list) => string.Join(" | ", Of(list, "attention").Select(row => row.GetProperty("detail").GetString()));
+        var mine = await List(viewer);
+        var rows = Of(mine, "attention");
+        Assert(rows.Length == 2, $"The person who asked sees their stopped downloads: blocked and failed, not import turned off or a retried failure: {Attention(mine)}");
+        var stopped = rows.Single(row => row.GetProperty("id").GetString() == "attention:" + blockedOp.ToString("N"));
+        var failed = rows.Single(row => row.GetProperty("id").GetString() == "attention:" + failedOp.ToString("N"));
+        Assert(stopped.GetProperty("detail").GetString() == "S3:E5 · Stopped: The library folder cannot be written." && Text(stopped, "alert") == "Stopped:" &&
+            Text(stopped, "mark") == "failed" && stopped.GetProperty("title").GetString() == "JellyfinMod NM Stopped" &&
+            Math.Abs((stopped.GetProperty("createdAt").GetDateTime().ToUniversalTime() - blockedAt).TotalSeconds) < 1 && stopped.GetProperty("isNew").GetBoolean() &&
+            Text(stopped, "entryId") is not null && Text(stopped, "itemId") is not null,
+            $"A blocked download says why in the queue's words, marked failed, dated by its newest import_blocked record: {stopped}");
+        Assert(failed.GetProperty("detail").GetString() == "S3:E6 · Failed: The download client no longer has this torrent." && Text(failed, "alert") == "Failed:" &&
+            Math.Abs((failed.GetProperty("createdAt").GetDateTime().ToUniversalTime() - failedAt).TotalSeconds) < 1,
+            $"A failed download is dated by when it failed: {failed}");
+        var theirs = await List(other);
+        var stalled = Of(theirs, "attention");
+        Assert(stalled.Length == 1 && stalled[0].GetProperty("detail").GetString() == "S3:E7 · Stalled at 61 %: no progress for a day" &&
+            Text(stalled[0], "mark") == "stalled" && Text(stalled[0], "alert") is null &&
+            Math.Abs((stalled[0].GetProperty("createdAt").GetDateTime().ToUniversalTime() - stalledSince).TotalSeconds) < 1,
+            $"Another user sees only their own stalled download, not the viewer's, dated since it stalled: {Attention(theirs)}");
+        Assert(Of(await List(viewer, admin: true), "attention").Length == 3, "An administrator sees every stopped download");
+        Assert(Of(await List(blocked, admin: true), "attention").Length == 0, "An administrator without the library sees none");
+        Assert(Of(await List(blocked), "attention").Length == 0, "A user who asked for none sees none");
+
+        // A condition: restart pending, as the host reports it.
+        static JsonElement? Restart(JsonElement list) =>
+            Of(list, "system").Where(row => row.GetProperty("title").GetString() == "Restart Jellyfin to finish").Cast<JsonElement?>().FirstOrDefault();
+        Assert(Restart(await List(viewer, admin: true)) is null, "No restart row while none is pending");
+        PendingRestart = true;
+        var first = Restart(await List(viewer, admin: true));
+        Assert(first is { } found && found.GetProperty("isNew").GetBoolean() && Text(found, "href") == "#/dashboard" && Text(found, "icon") == "refresh",
+            $"A pending restart writes its row, new, opening the Dashboard: {first}");
+        Assert(Restart(await List(viewer)) is null, "A user who is not an administrator does not see it");
+        using (var client = new HttpClient { BaseAddress = new Uri(address) })
+        {
+            client.DefaultRequestHeaders.Add("X-Smoke-User", viewer.Id.ToString());
+            (await client.PostAsync("/JellyfinMod/Notifications/Seen", null)).Dispose();
+        }
+
+        var held = Restart(await List(viewer, admin: true));
+        Assert(held is { } kept && Text(kept, "id") == Text(first!.Value, "id") && kept.GetProperty("createdAt").GetDateTime() == first.Value.GetProperty("createdAt").GetDateTime() &&
+            !kept.GetProperty("isNew").GetBoolean(), $"While it holds the row stays, dated when it was first found, and is not new again: {held}");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var row = await database.Notifications.SingleAsync(value => value.Key == "system:condition.restart");
+            row.CreatedAt = DateTime.UtcNow.AddDays(-31);
+            await database.SaveChangesAsync();
+        }
+
+        var again = Restart(await List(viewer, admin: true));
+        Assert(again is { } renewed && renewed.GetProperty("isNew").GetBoolean() &&
+            DateTime.UtcNow - renewed.GetProperty("createdAt").GetDateTime().ToUniversalTime() < TimeSpan.FromMinutes(1),
+            $"A condition still there after the 30 days kept is dated again and new once more: {again}");
+        PendingRestart = false;
+        Assert(Restart(await List(viewer, admin: true)) is null, "The row goes when the condition clears");
+
+        // Phase 14's Trakt rows, written the way TraktAccounts writes them: a person's sign-in row draws the link glyph, the
+        // administrators' Trakt rows the gear.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await NotificationStore.SystemAsync(database, "trakt", "JellyfinMod NM Trakt Person", "", userId: viewer.Id, href: "#/catalog/trakt");
+            await NotificationStore.SystemAsync(database, "trakt-stock-on", "JellyfinMod NM Trakt Admins", "", section: "trakt");
+        }
+
+        JsonElement TraktRow(JsonElement list, string title) => Of(list, "system").Single(row => row.GetProperty("title").GetString() == title);
+        var traktList = await List(viewer, admin: true);
+        Assert(Text(TraktRow(traktList, "JellyfinMod NM Trakt Person"), "icon") == "link" && Text(TraktRow(traktList, "JellyfinMod NM Trakt Admins"), "icon") is null,
+            $"A person's Trakt row draws the link glyph and the administrators' Trakt rows the gear: {traktList}");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            Assert(!await database.Notifications.AnyAsync(row => row.Key == "system:condition.restart"), "A cleared condition's row is deleted");
+            database.History.RemoveRange(database.History.Where(row => row.EntryId == entryId));
+            database.ImportOperations.RemoveRange(database.ImportOperations.Where(row => row.EntryId == entryId));
+            await database.SaveChangesAsync();
+            database.GrabOperations.RemoveRange(database.GrabOperations.Where(row => row.EntryId == entryId));
+            database.Notifications.RemoveRange(database.Notifications);
+            database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
+            database.Episodes.RemoveRange(database.Episodes.Where(row => row.EntryId == entryId));
+            database.Entries.RemoveRange(database.Entries.Where(row => row.Id == entryId));
             await database.SaveChangesAsync();
         }
     }

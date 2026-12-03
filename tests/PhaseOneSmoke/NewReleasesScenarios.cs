@@ -158,6 +158,9 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton<HomeRowsCache>();
         builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
+        // The notifications bar's restart condition (nm) reads the host's pending-restart flag.
+        builder.Services.AddSingleton(Stub<MediaBrowser.Controller.IServerApplicationHost>.Create((method, _) =>
+            method.Name == "get_HasPendingRestart" ? NotificationsScenarios.PendingRestart : null));
         builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name switch
         {
             "GetBaseItemDto" => new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },

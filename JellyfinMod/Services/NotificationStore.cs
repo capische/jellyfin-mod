@@ -31,19 +31,61 @@ public static class NotificationStore
     public static async Task SystemAsync(ModDbContext database, string key, string title, string detail, string? section = null,
         Guid? userId = null, string? href = null, CancellationToken cancellationToken = default)
     {
-        if (href is not null && (!href.StartsWith("#/", StringComparison.Ordinal) || href.StartsWith("#//", StringComparison.Ordinal) ||
-                href.Length > 200))
-            throw new ArgumentException("A notification opens only an in-app route that starts with #/.", nameof(href));
+        CheckRoute(href);
         // Pruned first: a row of this key older than 30 days is gone before the key is read, so the refreshed row is written new
         // rather than deleted by the prune (Codex review of nb, P2 3).
         var now = DateTime.UtcNow;
         await PruneAsync(database, now, cancellationToken).ConfigureAwait(false);
-        var row = await RowAsync(database, "system:" + key + (userId is { } person ? ":" + person.ToString("N") : ""),
-            NotificationTypes.System, cancellationToken).ConfigureAwait(false);
+        var row = await RowAsync(database, SystemKey(key, userId), NotificationTypes.System, cancellationToken).ConfigureAwait(false);
         (row.UserId, row.Href) = (userId, href);
         (row.Title, row.Detail, row.Section, row.ItemId, row.EntryId) = (Clip(title, 300), Clip(detail, 500), section, null, null);
         row.CreatedAt = now;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A System row that stands for a condition rather than an event (nm, the user 2026-12-02: messages into the bar): while
+    /// <paramref name="present"/> holds the row is there, and it goes as soon as it does not. Found for the first time, it is
+    /// written dated now, so it is new and lights the bell once; while it holds only its words follow (a count that changes), its
+    /// date and so its "new" stay; a row older than the 30 days kept is dated now again and is new once more. Keys and routes as
+    /// <see cref="SystemAsync"/>. Saved at once, and only when something changed. Returns whether a row is there now.
+    /// </summary>
+    public static async Task<bool> ConditionAsync(ModDbContext database, string key, bool present, string title, string detail,
+        string? section = null, Guid? userId = null, string? href = null, CancellationToken cancellationToken = default)
+    {
+        CheckRoute(href);
+        var dedup = SystemKey(key, userId);
+        var row = await database.Notifications.FirstOrDefaultAsync(value => value.Key == dedup, cancellationToken).ConfigureAwait(false);
+        var now = DateTime.UtcNow;
+        if (!present)
+        {
+            if (row is null) return false;
+            database.Notifications.Remove(row);
+        }
+        else
+        {
+            if (row is null) database.Notifications.Add(row = new Notification { Type = NotificationTypes.System, Key = dedup, CreatedAt = now });
+            else if (row.CreatedAt < now - Kept) row.CreatedAt = now;
+            (row.UserId, row.Href, row.Section) = (userId, href, section);
+            (row.Title, row.Detail, row.ItemId, row.EntryId) = (Clip(title, 300), Clip(detail, 500), null, null);
+            if (!database.ChangeTracker.HasChanges()) return true;
+        }
+
+        try
+        {
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateException error) when (error is DbUpdateConcurrencyException ||
+            error.InnerException is SqliteException { SqliteErrorCode: 19 })
+        {
+            // Another reader wrote or deleted the same row at the same moment: theirs stands.
+        }
+        finally
+        {
+            database.ChangeTracker.Clear();
+        }
+
+        return present;
     }
 
     /// <summary>
@@ -188,4 +230,13 @@ public static class NotificationStore
     }
 
     private static string Clip(string value, int length) => value.Length > length ? value[..length] : value;
+
+    private static string SystemKey(string key, Guid? userId) => "system:" + key + (userId is { } person ? ":" + person.ToString("N") : "");
+
+    private static void CheckRoute(string? href)
+    {
+        if (href is not null && (!href.StartsWith("#/", StringComparison.Ordinal) || href.StartsWith("#//", StringComparison.Ordinal) ||
+                href.Length > 200))
+            throw new ArgumentException("A notification opens only an in-app route that starts with #/.", nameof(href));
+    }
 }

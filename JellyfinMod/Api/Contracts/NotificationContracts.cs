@@ -12,7 +12,7 @@ public sealed record NotificationsResult(
     [property: JsonPropertyName("asOf")] DateTime AsOf);
 
 /// <summary>
-/// One row. <c>type</c> is <c>release</c>, <c>available</c>, <c>ready</c> or <c>system</c>; <c>isNew</c> while it is newer than the
+/// One row. <c>type</c> is <c>release</c>, <c>available</c>, <c>ready</c>, <c>system</c> or <c>attention</c>; <c>isNew</c> while it is newer than the
 /// user's last opening of the list. A <c>release</c> row carries its New Releases card (<c>release</c>), from which the client draws
 /// its line and its link as the New Releases page does. <c>imageItemId</c> and <c>imageType</c> name the row's 16:9 picture.
 /// </summary>
@@ -55,6 +55,18 @@ public sealed record NotificationRow(
     /// <summary><c>Primary</c> (an episode's still) or <c>Backdrop</c>.</summary>
     [JsonPropertyName("imageType"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ImageType { get; init; }
+
+    /// <summary>An <c>attention</c> row's mark on its picture: <c>failed</c> (blocked or failed) or <c>stalled</c>.</summary>
+    [JsonPropertyName("mark"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Mark { get; init; }
+
+    /// <summary>The words of <c>detail</c> drawn in the error colour (<c>Stopped:</c>, <c>Failed:</c>), if any.</summary>
+    [JsonPropertyName("alert"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Alert { get; init; }
+
+    /// <summary>A System row's glyph (<c>storage</c>, <c>client</c>, <c>list</c>, <c>link</c>, <c>gear</c>, <c>refresh</c>); the gear without one.</summary>
+    [JsonPropertyName("icon"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Icon { get; init; }
 
     /// <summary>A <c>release</c> row's New Releases card.</summary>
     [JsonPropertyName("release"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

@@ -68,4 +68,10 @@ public static class NotificationTypes
 
     /// <summary>An aired episode or season the user has not got yet (read from New Releases, never stored).</summary>
     public const string Release = "release";
+
+    /// <summary>
+    /// Needs Attention (nm, the user 2026-12-02): a download that stopped (blocked, failed or stalled), read from the queue when the
+    /// list is read, never stored.
+    /// </summary>
+    public const string Attention = "attention";
 }

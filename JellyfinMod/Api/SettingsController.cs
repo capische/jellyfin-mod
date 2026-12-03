@@ -283,7 +283,7 @@ public sealed class SettingsController(
                 retainedBundleIds = bundles.RetainedBundleIds, takeover = takeover?.Status, takeoverBlocker = takeover?.Blocker
             } : null,
             areas,
-            setup = await SetupAsync(settings, state, discovery, cancellationToken)
+            setup = await SetupAsync(database, settings, state, discovery, cancellationToken)
         });
     }
 
@@ -293,7 +293,7 @@ public sealed class SettingsController(
     {
         if (!readiness.IsReady) return StatusCode(503);
         var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken);
-        var result = await SetupAsync(settings, await acquisition.GetStateAsync(database, cancellationToken),
+        var result = await SetupAsync(database, settings, await acquisition.GetStateAsync(database, cancellationToken),
             await DiscoveryDtoAsync(settings, cancellationToken), cancellationToken);
         await database.SaveChangesAsync(cancellationToken);
         return result;
@@ -308,12 +308,27 @@ public sealed class SettingsController(
         settings.SetupDismissedAt ??= DateTime.UtcNow;
         Record("setup", 0);
         await database.SaveChangesAsync(cancellationToken);
-        return await SetupAsync(settings, await acquisition.GetStateAsync(database, cancellationToken),
+        return await SetupAsync(database, settings, await acquisition.GetStateAsync(database, cancellationToken),
             await DiscoveryDtoAsync(settings, cancellationToken), cancellationToken);
     }
 
-    private async Task<SetupStateDto> SetupAsync(AcquisitionSettings settings, AcquisitionState state, DiscoverySettingsDto discovery,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The setup state as <c>GET Setup/State</c> answers it, for the notifications bar's "Finish setting up" row (nm, the user
+    /// 2026-12-02: the Home banner became that row). Saves the first completion, as the endpoint does.
+    /// </summary>
+    internal static async Task<SetupStateDto> ReadSetupAsync(IServiceProvider services, ModDbContext database, CancellationToken cancellationToken)
+    {
+        var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken);
+        var state = await services.GetRequiredService<AcquisitionConfiguration>().GetStateAsync(database, cancellationToken);
+        var discovery = await ReadDiscoveryAsync(services.GetRequiredService<RetentionConfigurationSource>(),
+            services.GetRequiredService<AcquisitionSecretStore>(), services, settings, cancellationToken);
+        var result = await SetupAsync(database, settings, state, discovery, cancellationToken);
+        await database.SaveChangesAsync(cancellationToken);
+        return result;
+    }
+
+    private static async Task<SetupStateDto> SetupAsync(ModDbContext database, AcquisitionSettings settings, AcquisitionState state,
+        DiscoverySettingsDto discovery, CancellationToken cancellationToken)
     {
         var steps = new List<SetupStepDto>();
         var blocked = false;
@@ -356,7 +371,11 @@ public sealed class SettingsController(
         return new SetupStateDto(complete, settings.SetupCompletedAt, settings.SetupDismissedAt, steps);
     }
 
-    private async Task<DiscoverySettingsDto> DiscoveryDtoAsync(AcquisitionSettings settings, CancellationToken cancellationToken)
+    private Task<DiscoverySettingsDto> DiscoveryDtoAsync(AcquisitionSettings settings, CancellationToken cancellationToken) =>
+        ReadDiscoveryAsync(xml, secrets, services, settings, cancellationToken);
+
+    private static async Task<DiscoverySettingsDto> ReadDiscoveryAsync(RetentionConfigurationSource xml, AcquisitionSecretStore secrets,
+        IServiceProvider services, AcquisitionSettings settings, CancellationToken cancellationToken)
     {
         var configuration = xml.Current;
         var tokenRef = configuration.TmdbReadAccessTokenRef ?? settings.TmdbReadAccessTokenRef;

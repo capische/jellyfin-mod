@@ -2,6 +2,8 @@ using System.Globalization;
 using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Acquisition;
+using JellyfinMod.Services.Import;
 using JellyfinMod.Services.Placeholders;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Entities;
@@ -46,6 +48,9 @@ public sealed class NotificationsController(
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         var administrator = (await authorization.AuthorizeAsync(User, Policies.RequiresElevation).ConfigureAwait(false)).Succeeded;
+        // The problems that last (nm): their System rows are brought up to date before the list is read.
+        await NotificationConditions.EvaluateAsync(HttpContext.RequestServices, database, administrator, logger, cancellationToken)
+            .ConfigureAwait(false);
         var now = DateTime.UtcNow;
         var cutoff = now - NotificationStore.Kept;
         var seenAt = await database.NotificationsSeen.AsNoTracking().Where(seen => seen.UserId == user.Id)
@@ -87,9 +92,12 @@ public sealed class NotificationsController(
                 row.CreatedAt > seenAt)
             {
                 ItemId = item?.Id, ItemType = item?.GetBaseItemKind().ToString(), SeriesId = (item as TvEpisode)?.SeriesId,
-                EntryId = row.EntryId, Section = row.Section, Href = row.Href, ImageItemId = imageId, ImageType = imageType
+                EntryId = row.EntryId, Section = row.Section, Href = row.Href, ImageItemId = imageId, ImageType = imageType,
+                Icon = row.Type == NotificationTypes.System ? IconOf(row.Key) : null
             });
         }
+
+        rows.AddRange(await AttentionAsync(user, administrator, seenAt, now, cancellationToken).ConfigureAwait(false));
 
         foreach (var card in await ReleasesAsync(user, cancellationToken).ConfigureAwait(false))
         {
@@ -104,6 +112,126 @@ public sealed class NotificationsController(
         var list = rows.OrderByDescending(row => row.CreatedAt).Take(NotificationStore.MaxRows).ToList();
         return new NotificationsResult(list.Count(row => row.IsNew), list, now);
     }
+
+    /// <summary>
+    /// Needs Attention (nm, the user 2026-12-02): the downloads the Queue shows as stopped, read when the list is read: blocked (not
+    /// because importing is turned off, the administrator's own choice), failed and not retried, or stalled. Shown to administrators
+    /// and to the person who asked for the download, for a title they may read; one row per grab, so a pack is one row. Dated by when
+    /// it stopped: blocked by its newest <c>import_blocked</c> History record (one per reason change; <c>UpdatedAt</c> moves on every
+    /// pass), failed when it failed, stalled since it stalled. Not cut at 30 days: it is listed while the download is stopped.
+    /// </summary>
+    private async Task<List<NotificationRow>> AttentionAsync(User user, bool administrator, DateTime seenAt, DateTime now,
+        CancellationToken cancellationToken)
+    {
+        var operations = await database.ImportOperations.AsNoTracking()
+            .Where(operation => operation.State == ImportStates.Blocked && operation.Reason != ImportReasons.ImportDisabled ||
+                operation.State == ImportStates.Failed && !database.ImportOperations.Any(retry => retry.RetryOfId == operation.Id) ||
+                operation.State == ImportStates.Waiting && operation.StalledSince != null && operation.Progress > 0)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        if (operations.Count == 0) return [];
+        var grabIds = operations.Select(operation => operation.GrabId).Distinct().ToList();
+        var requesters = await database.GrabOperations.AsNoTracking().Where(grab => grabIds.Contains(grab.Id))
+            .ToDictionaryAsync(grab => grab.Id, grab => grab.RequestedBy, cancellationToken).ConfigureAwait(false);
+        operations = operations.Where(operation => operation.EntryId is not null &&
+            (administrator || requesters.TryGetValue(operation.GrabId, out var requester) && requester == user.Id)).ToList();
+        if (operations.Count == 0) return [];
+        var entryIds = operations.Select(operation => operation.EntryId!.Value).Distinct().ToList();
+        var entries = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
+            .ToDictionaryAsync(entry => entry.Id, cancellationToken).ConfigureAwait(false);
+        var episodeIds = operations.Where(operation => operation.EpisodeId is not null).Select(operation => operation.EpisodeId!.Value).ToList();
+        var episodes = await database.Episodes.AsNoTracking().Where(episode => episodeIds.Contains(episode.Id))
+            .ToDictionaryAsync(episode => episode.Id, cancellationToken).ConfigureAwait(false);
+        var bound = (await database.EntryBindings.AsNoTracking().Where(binding => entryIds.Contains(binding.EntryId))
+            .Select(binding => new { binding.EntryId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(binding => binding.EntryId, binding => binding.JellyfinItemId);
+        var blockedAt = new Dictionary<Guid, DateTime>();
+        if (operations.Any(operation => operation.State == ImportStates.Blocked))
+        {
+            foreach (var record in await database.History.AsNoTracking()
+                         .Where(history => history.EventType == "import_blocked" && entryIds.Contains(history.EntryId))
+                         .Select(history => new { history.CreatedAt, history.Data }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (BlockedOperation(record.Data) is { } id && (!blockedAt.TryGetValue(id, out var at) || record.CreatedAt > at)) blockedAt[id] = record.CreatedAt;
+            }
+        }
+
+        var stalledAfter = (await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken).ConfigureAwait(false)).StalledAfterHours;
+        var rows = new List<NotificationRow>();
+        foreach (var grab in operations.Select(operation =>
+                     {
+                         // A blocked download stays blocked from its first record; one without a record (an old one) counts from when it began.
+                         var when = operation.State switch
+                         {
+                             ImportStates.Blocked => blockedAt.TryGetValue(operation.Id, out var at) ? at : operation.CreatedAt,
+                             ImportStates.Failed => operation.CompletedAt ?? operation.CreatedAt,
+                             _ => operation.StalledSince!.Value
+                         };
+                         return (Operation: operation, When: when);
+                     }).GroupBy(value => value.Operation.GrabId))
+        {
+            var (operation, when) = grab.OrderByDescending(value => value.When).First();
+            if (!entries.TryGetValue(operation.EntryId!.Value, out var entry) || !access.CanRead(user, entry)) continue;
+            var episode = operation.EpisodeId is { } episodeId ? episodes.GetValueOrDefault(episodeId) : null;
+            var item = ItemsOf(entry, episode, bound[entry.Id]).FirstOrDefault(found => Visible(user, found));
+            var code = episode is null ? "" : $"S{episode.SeasonNumber}:E{episode.EpisodeNumber} · ";
+            string detail, mark;
+            string? alert = null;
+            if (operation.State == ImportStates.Waiting)
+            {
+                var percent = Math.Floor(Math.Clamp(operation.Progress ?? 0, 0, 1) * 100).ToString(CultureInfo.InvariantCulture);
+                detail = $"{code}Stalled at {percent} %: no progress for {Span(now - when + TimeSpan.FromHours(Math.Max(1, stalledAfter)))}";
+                mark = "stalled";
+            }
+            else
+            {
+                alert = operation.State == ImportStates.Blocked ? "Stopped:" : "Failed:";
+                var sentence = ImportMessages.For(operation.Reason);
+                detail = $"{code}{alert} {char.ToUpperInvariant(sentence[0])}{sentence[1..]}";
+                mark = "failed";
+            }
+
+            var at = DateTime.SpecifyKind(when, DateTimeKind.Utc);
+            var (imageId, imageType) = Image(item);
+            rows.Add(new NotificationRow("attention:" + operation.Id.ToString("N"), NotificationTypes.Attention, entry.Title, detail, at, at > seenAt)
+            {
+                ItemId = item?.Id, ItemType = item?.GetBaseItemKind().ToString(), SeriesId = (item as TvEpisode)?.SeriesId, EntryId = entry.Id,
+                ImageItemId = imageId, ImageType = imageType, Mark = mark, Alert = alert
+            });
+        }
+
+        return rows;
+    }
+
+    /// <summary>The import operation an <c>import_blocked</c> record names.</summary>
+    private static Guid? BlockedOperation(string? data)
+    {
+        if (string.IsNullOrEmpty(data)) return null;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(data);
+            return document.RootElement.TryGetProperty("operationId", out var id) && id.TryGetGuid(out var value) ? value : null;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary><c>an hour</c>, <c>5 hours</c>, <c>a day</c>, <c>3 days</c>.</summary>
+    private static string Span(TimeSpan span) => span.TotalHours < 24
+        ? Math.Max(1, (int)span.TotalHours) is var hours && hours == 1 ? "an hour" : $"{hours} hours"
+        : (int)span.TotalDays is var days && days == 1 ? "a day" : $"{days} days";
+
+    /// <summary>A System row's glyph, from its key (no column): a condition's own, the link on a person's Trakt sign-in row, else the gear.</summary>
+    private static string? IconOf(string key) => key switch
+    {
+        _ when key.StartsWith("system:condition.disk", StringComparison.Ordinal) => "storage",
+        _ when key.StartsWith("system:condition.client", StringComparison.Ordinal) => "client",
+        _ when key.StartsWith("system:condition.indexers", StringComparison.Ordinal) => "list",
+        _ when key.StartsWith("system:trakt:", StringComparison.Ordinal) => "link",
+        _ when key.StartsWith("system:condition.restart", StringComparison.Ordinal) => "refresh",
+        _ => null
+    };
 
     /// <summary>
     /// The user opened the list: every row of the list they were shown is no longer new. <paramref name="asOf"/> is that list's own
