@@ -168,11 +168,12 @@ public sealed class TraktSendService(
         if (account.Scrobble)
         {
             var answer = await ScrobbleAsync(account, item, "stop", 100).ConfigureAwait(false);
-            // A multi-episode file: Trakt's scrobble took its first episode; the rest of its range goes to the history now.
-            var rest = answer.Ok && item is Episode { IndexNumber: { } first } episode && TraktItems.Numbers(episode).Any(number => number != first)
-                ? await RestOfRangeAsync(account, episode, first).ConfigureAwait(false) : true;
             // 409: Trakt already has this scrobble (the same play sent twice within its window).
-            if ((answer.Ok && rest) || answer.Status == 409)
+            var taken = answer.Ok || answer.Status == 409;
+            // A multi-episode file: Trakt's scrobble took its first episode; the rest of its range goes to the history now.
+            var rest = taken && item is Episode { IndexNumber: { } first } episode && TraktItems.Numbers(episode).Any(number => number != first)
+                ? await RestOfRangeAsync(account, episode, first).ConfigureAwait(false) : true;
+            if (taken && rest)
             {
                 await activity.SetAsync(userId, item, "to", "scrobbled", null, DateTime.UtcNow).ConfigureAwait(false);
                 return;
