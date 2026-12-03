@@ -64,9 +64,11 @@ public sealed class IntroDbTriggers(ILibraryManager library, IMediaSegmentManage
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // First start: borrow the stock plugin's API key when JellyfinMod has none (IDB4).
+        // First start: borrow the stock plugin's API key when JellyfinMod has none, and say so in the notifications bar (IDB4),
+        // once JellyfinMod's database is ready for that row.
         try
         {
+            for (var wait = 0; !readiness.IsReady && wait < 600; wait++) await Task.Delay(100, stoppingToken).ConfigureAwait(false);
             await stock.BorrowKeyAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)

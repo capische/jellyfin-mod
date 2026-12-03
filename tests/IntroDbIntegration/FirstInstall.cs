@@ -105,6 +105,12 @@ internal static partial class Suite
                 "On its first start JellyfinMod borrowed the stock plugin's key: Settings says from where and when, never the key", Redact(settings, key));
             Assert(CountInLogs(logs, BorrowLine) - borrowsBefore == 1 && CountInLogs(logs, key) == 0,
                 "Jellyfin's log has one line saying the key was borrowed, and the key itself nowhere");
+            var announced = await BorrowRowsAsync(jellyfin);
+            Assert(announced.Count == 1 && (string?)announced[0]["detail"] == "JellyfinMod is using the API key from the TheIntroDB plugin. Change it in Settings › TheIntroDB." &&
+                (string?)announced[0]["section"] == "introdb" &&
+                Math.Abs((DateTime.UtcNow - ((DateTime?)announced[0]["createdAt"])!.Value.ToUniversalTime()).TotalMinutes) < 10 && !announced[0].ToJsonString().Contains(key, StringComparison.Ordinal),
+                "The notifications bar shows the administrator one System row, TheIntroDB Key Borrowed, opening Settings › TheIntroDB", announced);
+            var announcedAt = (string?)announced[0]["createdAt"];
 
             // b. The stock plugin stays on and JellyfinMod stands aside; c. its rows are served unchanged.
             listed = await jellyfin.GetAsync("Plugins");
@@ -139,6 +145,9 @@ internal static partial class Suite
             settings = (await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!;
             Assert((DateTime?)settings["keyBorrowedAt"] == borrowedAt && CountInLogs(logs, BorrowLine) - borrowsBefore == 1,
                 "A second start borrows nothing: the same borrow time, no new log line", Redact(settings, key));
+            announced = await BorrowRowsAsync(jellyfin);
+            Assert(announced.Count == 1 && (string?)announced[0]["createdAt"] == announcedAt,
+                "and announces nothing again: still the one System row, from the first start", announced);
             settings = await PatchAsync(jellyfin, new JsonObject { ["apiKey"] = new JsonObject { ["action"] = "clear" } });
             Assert((bool?)settings["apiKeyConfigured"] == false && settings["keyBorrowedFrom"] is null && settings["keyBorrowedAt"] is null,
                 "Clearing the key removes it and the borrowed note", settings);
@@ -200,6 +209,11 @@ internal static partial class Suite
     /// Copies the stock plugin's folder with its automatic update off: Jellyfin's Update Plugins task runs at every start and
     /// would otherwise download the newest release from the plugin repository mid-run.
     /// </summary>
+    /// <summary>The notifications bar's System rows about the borrowed key, as the bar reads them for the signed-in user.</summary>
+    private static async Task<List<JsonNode>> BorrowRowsAsync(Jellyfin jellyfin) =>
+        (await jellyfin.GetAsync("JellyfinMod/Notifications"))!["items"]!.AsArray()
+            .Where(row => (string?)row!["type"] == "system" && (string?)row["title"] == "TheIntroDB Key Borrowed").Select(row => row!).ToList();
+
     private static void CopyFolder(string from, string to)
     {
         Directory.CreateDirectory(to);

@@ -1,9 +1,11 @@
 using System.Xml;
 using System.Xml.Linq;
 using JellyfinMod.Api;
+using JellyfinMod.Data;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace JellyfinMod.Services.IntroDb;
@@ -14,7 +16,8 @@ namespace JellyfinMod.Services.IntroDb;
 /// or disabled and not loaded. Of the plugin's files JellyfinMod reads one value, once: its API key, borrowed on the first start
 /// (IDB4, user 2026-12-01, which supersedes plan §3.2's "never its settings or files").
 /// </summary>
-public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths paths, AcquisitionSecretStore secrets, ILogger<IntroDbStockPlugin> logger)
+public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths paths, AcquisitionSecretStore secrets, IServiceScopeFactory scopes,
+    ILogger<IntroDbStockPlugin> logger)
 {
     /// <summary>Where a borrowed key came from, as Settings › TheIntroDB names it.</summary>
     public const string BorrowedFrom = "TheIntroDB plugin";
@@ -59,10 +62,6 @@ public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths
     /// The borrowed key while JellyfinMod still uses it: where it came from and when (UTC), or null once the key was changed or
     /// cleared, or when nothing was borrowed. Settings › TheIntroDB shows it under the key field.
     /// </summary>
-    /// <remarks>
-    /// Notifications hook (IDB4): the notifications bar is not on master yet. When it lands, its System row "Borrowed the
-    /// TheIntroDB plugin's API key" reads this, so it shows exactly while Settings does.
-    /// </remarks>
     public static (string From, DateTime At)? BorrowedKey(PluginConfiguration configuration) =>
         configuration.IntroDbKeyBorrowedAt is { } at && configuration.IntroDbKeyBorrowedRef is { } borrowed && borrowed == configuration.IntroDbApiKeyRef
             ? (BorrowedFrom, at.Kind == DateTimeKind.Local ? at.ToUniversalTime() : DateTime.SpecifyKind(at, DateTimeKind.Utc))
@@ -72,7 +71,7 @@ public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths
     /// On a start with no TheIntroDB key of JellyfinMod's own and nothing borrowed before, takes the stock plugin's API key from
     /// its saved settings (<c>plugins/configurations/TheIntroDB.xml</c>, loaded or not) and stores it as a key typed in Settings
     /// is stored. Once borrowed it never borrows again, so a key the administrator changes or clears stays that way. The key is
-    /// never logged.
+    /// never logged. The borrow is announced once, to administrators, as a System row of the notifications bar.
     /// </summary>
     public async Task BorrowKeyAsync(CancellationToken cancellationToken)
     {
@@ -101,6 +100,11 @@ public sealed class IntroDbStockPlugin(IPluginManager plugins, IApplicationPaths
         configuration.IntroDbRevision++;
         Plugin.Instance.UpdateConfiguration(configuration);
         logger.LogInformation("JellyfinMod borrowed an API key from the TheIntroDB plugin");
+        // Only here, when the borrow happens: a later start never writes the row again, so it is not made new again.
+        using var scope = scopes.CreateScope();
+        await NotificationStore.SystemAsync(scope.ServiceProvider.GetRequiredService<ModDbContext>(), "introdb.key-borrowed", "TheIntroDB Key Borrowed",
+            "JellyfinMod is using the API key from the TheIntroDB plugin. Change it in Settings › TheIntroDB.", "introdb",
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     private LocalPlugin[]? Copies()
