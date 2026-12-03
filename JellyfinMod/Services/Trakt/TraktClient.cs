@@ -21,6 +21,9 @@ public sealed record TraktAnswer(int Status, JsonNode? Body)
 
     /// <summary>Gets the list's page count (<c>X-Pagination-Page-Count</c>), or null.</summary>
     public int? PageCount { get; init; }
+
+    /// <summary>Gets a value indicating whether Trakt did not answer in time (status 0): the request may have been applied.</summary>
+    public bool TimedOut { get; init; }
 }
 
 /// <summary>
@@ -29,8 +32,10 @@ public sealed record TraktAnswer(int Status, JsonNode? Body)
 /// Trakt plugin's assembly is loaded only sign-in calls go out (<c>/oauth/*</c> and the profile read), D188. A sign-in call's
 /// body is never logged (it carries tokens); other bodies only with the person's detailed logs on (T4).
 /// Retries (the stock rules, T2): 429 after <c>Retry-After</c> (else 1 s doubling); 502, 503, 504 and a connection failure
-/// after 30 s doubling with jitter; 500 only on a read (a write may have applied); three retries at most. Sign-in calls are
-/// never retried here: their callers poll or try again at the next use.
+/// after 30 s doubling with jitter; 500 only on a read (a write may have applied); three retries at most. A history or
+/// collection write (<c>POST /sync/history*</c>, <c>/sync/collection*</c>) is not retried after a timeout or a 504 either: Trakt
+/// may have stored it, so the failure is reported and the next sync's diff decides. Sign-in calls are never retried here:
+/// their callers poll or try again at the next use.
 /// </summary>
 public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock, ILogger<TraktClient> logger)
 {
@@ -53,8 +58,11 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
         {
             var answer = await SendOnceAsync(method, path, body, accessToken, cancellationToken, logBody && !signIn).ConfigureAwait(false);
             if (signIn || attempt >= 3) return answer;
+            var write = method == HttpMethod.Post && (path.StartsWith("/sync/history", StringComparison.Ordinal) || path.StartsWith("/sync/collection", StringComparison.Ordinal));
             TimeSpan? wait = answer.Status switch
             {
+                0 when write && answer.TimedOut => null,
+                504 when write => null,
                 429 => answer.RetryAfter ?? Pace(TimeSpan.FromSeconds(Math.Pow(2, attempt))),
                 0 or 502 or 503 or 504 => Pace(TimeSpan.FromSeconds(30 * Math.Pow(2, attempt) + Random.Shared.Next(0, 5))),
                 500 when method == HttpMethod.Get => Pace(TimeSpan.FromSeconds(30 * Math.Pow(2, attempt))),
@@ -140,7 +148,7 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
         catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             logger.LogInformation("Trakt did not answer {Method} {Path} in time", method.Method, path);
-            return new TraktAnswer(0, null);
+            return new TraktAnswer(0, null) { TimedOut = true };
         }
         finally
         {
