@@ -115,9 +115,13 @@ public sealed class TraktSyncService(
         }
     }
 
-    /// <summary>A watch Trakt missed (or a send that failed): the person's sync runs after the quiet time, unless one is due sooner.</summary>
+    /// <summary>
+    /// A watch Trakt missed (or a send that failed): the person's sync runs after the quiet time, unless one is due sooner. Only
+    /// when the sync would send it ("Send watches Trakt is missing" on); otherwise the title waits and no sync is scheduled.
+    /// </summary>
     public Task ScheduleAsync(Guid userId) => accounts.UpdateAsync(userId, row =>
     {
+        if (!row.SendWatches || !row.SendMissing) return;
         var due = DateTime.UtcNow + Quiet;
         if (row.NextSyncAt is null || row.NextSyncAt > due) row.NextSyncAt = due;
     }, CancellationToken.None);
@@ -218,7 +222,8 @@ public sealed class TraktSyncService(
                 error = await collection.SyncAsync(account, user, token, cancellationToken).ConfigureAwait(false);
             }
 
-            var waiting = await activity.HasWaitingAsync(userId).ConfigureAwait(false);
+            // Titles still waiting bring the sync back after the quiet time only when it sends them.
+            var waiting = account.SendWatches && account.SendMissing && await activity.HasWaitingAsync(userId).ConfigureAwait(false);
             await accounts.UpdateAsync(userId, row =>
             {
                 row.LastSyncError = error;

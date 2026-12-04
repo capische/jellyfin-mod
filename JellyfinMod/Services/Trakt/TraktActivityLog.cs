@@ -20,6 +20,12 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
     /// <summary>More titles than this at once (a first export of older watches, a first import) read as one count row.</summary>
     public const int BurstLimit = 50;
 
+    /// <summary>
+    /// A waiting title the sync had nothing to send for (Trakt already has the play). Its key reads as it is shown: Settings ›
+    /// Trakt's Activity prints a state it does not name as it is.
+    /// </summary>
+    public const string OnTrakt = "already on Trakt";
+
     private static readonly TimeSpan Kept = TimeSpan.FromDays(30);
     private readonly SemaphoreSlim _write = new(1, 1);
 
@@ -29,8 +35,8 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
 
     /// <summary>
     /// The end of a sync (Phase 14): with the export's additions (<c>to</c>, <c>sent</c>), every title of this person still waiting
-    /// from before it started reads sent, except those Trakt answered not found (failed); a burst of more than 50 titles at once
-    /// is one count row.
+    /// from before it started reads sent when the diff sent it (failed when Trakt answered not found), else <see cref="OnTrakt"/>
+    /// (the diff had nothing to send for it: Trakt already has the play); a burst of more than 50 titles at once is one count row.
     /// </summary>
     public Task SyncedAsync(Guid userId, DateTime started, IReadOnlySet<Guid> failed, IReadOnlyList<(BaseItem Item, DateTime At)> sent,
         string direction = "to", string state = "sent") =>
@@ -41,7 +47,11 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
                 var waiting = await database.TraktActivity
                     .Where(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting" && entry.At <= started)
                     .ToListAsync().ConfigureAwait(false);
-                foreach (var row in waiting) row.State = row.ItemId is { } id && failed.Contains(id) ? "failed" : "sent";
+                var sentIds = sent.Select(pair => pair.Item.Id).ToHashSet();
+                foreach (var row in waiting)
+                {
+                    row.State = row.ItemId is not { } id || !sentIds.Contains(id) ? OnTrakt : failed.Contains(id) ? "failed" : "sent";
+                }
             }
 
             if (sent.Count > BurstLimit)

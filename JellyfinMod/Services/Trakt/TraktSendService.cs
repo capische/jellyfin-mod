@@ -21,7 +21,8 @@ namespace JellyfinMod.Services.Trakt;
 /// result is written to Activity from Trakt's own answer; a send that fails leaves the title waiting for the sync 10 minutes
 /// later. A title is held from its playback start or its mark until its send is done, and the stop and the batch write under
 /// the person's history gate, so the sync never adds it too (<see cref="TraktSyncService.History"/>). A multi-episode file
-/// scrobbles its first episode; on a stop at 100 the rest of its range goes to <c>sync/history</c>.
+/// scrobbles its first episode; on a stop at 100 the rest of its range goes to <c>sync/history</c>. A batch of more than 100 marks
+/// goes in requests of 100.
 /// </summary>
 public sealed class TraktSendService(
     ISessionManager sessions,
@@ -35,6 +36,7 @@ public sealed class TraktSendService(
     ILogger<TraktSendService> logger) : IHostedService
 {
     private static readonly TimeSpan Batch = TimeSpan.FromSeconds(5);
+    private const int PerRequest = 100;
     private readonly ConcurrentDictionary<string, (bool Paused, long Position, DateTime At)> _plays = new();
     private readonly ConcurrentDictionary<Guid, List<(BaseItem Item, bool Watched, DateTime At)>> _marks = new();
     private readonly ConcurrentDictionary<string, byte> _playHolds = new();
@@ -241,8 +243,7 @@ public sealed class TraktSendService(
 
                 // An earlier mark of the title this one replaces frees its hold; this one keeps its own.
                 for (var replaced = list.RemoveAll(mark => mark.Item.Id == item.Id); replaced > 0; replaced--) sync.Free(userId, item.Id);
-                if (list.Count < 100) list.Add((item, watched, at));
-                else sync.Free(userId, item.Id);
+                list.Add((item, watched, at));
             }
 
             if (!first) return;
@@ -284,27 +285,28 @@ public sealed class TraktSendService(
             .Select(mark => (mark.Item, (DateTime?)mark.At)).ToList();
         var removes = marks.Where(mark => !mark.Watched && account.MarkUnwatched && TraktItems.CanSync(mark.Item, account, library))
             .Select(mark => (mark.Item, (DateTime?)null)).ToList();
-        if (adds.Count > 0)
+        foreach (var chunk in adds.Chunk(PerRequest))
         {
             var answer = token is null ? new TraktAnswer(0, null) :
-                await trakt.SendAsync(HttpMethod.Post, "/sync/history", TraktItems.Batch(adds, library), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
+                await trakt.SendAsync(HttpMethod.Post, "/sync/history", TraktItems.Batch(chunk, library), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
             if (answer.Ok)
             {
                 var failed = new HashSet<Guid>();
-                sync.NotFound(answer.Body, adds.Select(pair => pair.Item).ToList(), failed);
-                foreach (var (item, at) in adds) await activity.SetAsync(userId, item, "to", failed.Contains(item.Id) ? "failed" : "sent", null, at ?? DateTime.UtcNow).ConfigureAwait(false);
+                sync.NotFound(answer.Body, chunk.Select(pair => pair.Item).ToList(), failed);
+                foreach (var (item, at) in chunk) await activity.SetAsync(userId, item, "to", failed.Contains(item.Id) ? "failed" : "sent", null, at ?? DateTime.UtcNow).ConfigureAwait(false);
             }
             else
             {
-                foreach (var (item, at) in adds) await activity.SetAsync(userId, item, "to", "waiting", null, at ?? DateTime.UtcNow).ConfigureAwait(false);
+                foreach (var (item, at) in chunk) await activity.SetAsync(userId, item, "to", "waiting", null, at ?? DateTime.UtcNow).ConfigureAwait(false);
                 await sync.ScheduleAsync(userId).ConfigureAwait(false);
             }
         }
 
-        if (removes.Count > 0 && token is not null)
+        foreach (var chunk in removes.Chunk(PerRequest))
         {
-            var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(removes, library), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
-            if (answer.Ok) foreach (var (item, _) in removes) await activity.SetAsync(userId, item, "to", "removed", null, DateTime.UtcNow).ConfigureAwait(false);
+            if (token is null) break;
+            var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(chunk, library), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
+            if (answer.Ok) foreach (var (item, _) in chunk) await activity.SetAsync(userId, item, "to", "removed", null, DateTime.UtcNow).ConfigureAwait(false);
             else logger.LogInformation("Trakt did not take the unwatched marks of user {UserId} (status {Status})", userId, answer.Status);
         }
     }

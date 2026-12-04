@@ -26,7 +26,7 @@ public sealed class TraktActivityEntry
     public string? Code { get; set; }
 
     /// <summary>
-    /// Gets or sets the state: <c>playing</c>, <c>stopped</c>, <c>waiting</c>, <c>sent</c>, <c>failed</c> (to Trakt);
+    /// Gets or sets the state: <c>playing</c>, <c>stopped</c>, <c>waiting</c>, <c>sent</c>, <c>already on Trakt</c>, <c>failed</c> (to Trakt);
     /// <c>imported</c>, <c>position</c> (from Trakt); <c>collection</c>, <c>summary</c> (count rows).
     /// </summary>
     public string State { get; set; } = "waiting";
