@@ -399,6 +399,8 @@ public sealed class ImportService(
             operation.State = ImportStates.Waiting;
             operation.Reason = null;
             operation.Error = null;
+            // Back in the client: a later stop for the same reason is a new event with its own History record and date (nm review P2).
+            operation.HistoryReason = null;
             operation.UpdatedAt = Now;
             changed = true;
         }

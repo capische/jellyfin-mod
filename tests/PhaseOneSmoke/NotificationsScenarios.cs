@@ -531,6 +531,8 @@ internal static class NotificationsScenarios
                 database.ImportOperations.Add(import);
             }
 
+            // The other user added this title, but the viewer asked for its downloads: those stay the viewer's (nm review P2).
+            database.History.Add(new HistoryRecord { EntryId = entryId, EventType = "added", Summary = "Added to library", Data = JsonSerializer.Serialize(new { userId = other.Id }) });
             Download(blockedOp, viewer.Id, e5, ImportStates.Blocked, ImportReasons.DestinationNotWritable);
             Download(failedOp, viewer.Id, e6, ImportStates.Failed, ImportReasons.TorrentMissing, operation => operation.CompletedAt = failedAt);
             Download(stalledOp, other.Id, e7, ImportStates.Waiting, null, operation => (operation.StalledSince, operation.Progress) = (stalledSince, 0.613));
@@ -586,7 +588,7 @@ internal static class NotificationsScenarios
         Assert(stalled.Length == 1 && stalled[0].GetProperty("detail").GetString() == "S3:E7 · Stalled at 61 %: no progress for a day" &&
             Text(stalled[0], "mark") == "stalled" && Text(stalled[0], "alert") is null &&
             Math.Abs((stalled[0].GetProperty("createdAt").GetDateTime().ToUniversalTime() - stalledSince).TotalSeconds) < 1,
-            $"Another user sees their own stalled download, not the viewer's, dated since it stalled: {Attention(theirs)}");
+            $"Another user sees their own stalled download, not the viewer's, though they added the title, dated since it stalled: {Attention(theirs)}");
         Assert(Of(await List(viewer), "attention").All(row => Text(row, "id") != "attention:" + addedOp.ToString("N")),
             "A user who neither added the title nor asked for its download does not see it");
         Assert(Of(await List(viewer, admin: true), "attention").Length == 4, "An administrator sees every stopped download");

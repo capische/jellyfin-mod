@@ -483,6 +483,15 @@ internal static partial class Phase5
         await Tick();
         Assert((await ImportFor(dbPath, grabA)).State == ImportStates.Waiting && (await ImportFor(dbPath, grabA)).Id == importA.Id,
             "Re-adding the torrent resumes the same operation");
+        // Missing again after it came back: a new stop with its own event, so its Needs Attention row is new again (nm review P2).
+        transmission.Torrents.TryRemove(hashA, out removedA);
+        await Tick();
+        await Tick();
+        Assert((await ImportFor(dbPath, grabA)).State == ImportStates.Blocked && await HistoryCount(dbPath, ids["movieA"], "import_blocked") == 2,
+            "A torrent missing again after it came back blocks with a second history event, still one per stop");
+        transmission.Torrents[hashA] = removedA!;
+        await Tick();
+        Assert((await ImportFor(dbPath, grabA)).State == ImportStates.Waiting, "Re-adding it again resumes the same operation");
 
         await ExpectAsync(admin.DeleteAsync($"/JellyfinMod/Entries/{ids["movieA"]}"), 409, "grab_active",
             "A title that is still downloading keeps its grab and cannot be removed");
