@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Jellyfin.Data.Enums;
 using JellyfinMod.Data;
@@ -34,6 +36,10 @@ public sealed class TraktCollection(
     private static readonly TimeSpan Debounce = TimeSpan.FromSeconds(10);
     private readonly ConcurrentDictionary<Guid, (BaseItem Item, bool Removed, Guid[] Libraries)> _pending = new();
     private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), string> _sentDetails = new();
+    // Each title's file details by its DateModified (reading the media streams is a database read per title).
+    private readonly ConcurrentDictionary<Guid, (DateTime Modified, JsonObject? Details)> _details = new();
+    // Titles Trakt answered not found to a collection add: not posted again in this process.
+    private readonly ConcurrentDictionary<(Guid UserId, Guid ItemId), byte> _notFound = new();
     private readonly object _timerGate = new();
     private Timer? _timer;
 
@@ -59,8 +65,9 @@ public sealed class TraktCollection(
     /// <summary>
     /// The sync's collection diff: adds every title of the person's libraries the collection lacks (each episode of a multi-episode
     /// file), and with "Send file details" on every title it holds with other file details (a file replaced while the collection
-    /// was off, or whose update failed); a title whose details JellyfinMod already sent is not sent again for them (Trakt may
-    /// keep a value it does not take). Null when done.
+    /// was off, or whose update failed), with Trakt's own <c>collected_at</c>. A title whose details JellyfinMod already sent in this
+    /// run is not sent again for them (Trakt may keep a value it does not take: it has no documented way to clear one), nor a title
+    /// Trakt answered not found. Null when done.
     /// </summary>
     public async Task<string?> SyncAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken)
     {
@@ -69,20 +76,48 @@ public sealed class TraktCollection(
         if (movies is null || shows is null) return "Trakt could not be reached";
         var items = library.GetItemList(new InternalItemsQuery(user) { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Recursive = true, IsVirtualItem = false })
             .Where(item => TraktItems.CanSync(item, account, library)).ToList();
-        var missing = items.Where(item => !Collected(item, movies, shows, account.CollectionDetails ? Details(item) : null, out var stale) ||
-            stale && (!_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != Sent(item, account))).ToList();
-        if (missing.Count == 0) return null;
-        var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(missing, account), token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        var send = new List<(BaseItem Item, DateTime? At)>();
+        foreach (var item in items)
+        {
+            if (_notFound.ContainsKey((account.UserId, item.Id))) continue;
+            if (!Collected(item, movies, shows, out var entries))
+            {
+                send.Add((item, Created(item)));
+                continue;
+            }
+
+            // Details are read only for a collected title, and only with "Send file details" on.
+            if (!account.CollectionDetails || !entries.Any(entry => Differs(entry["metadata"], DetailsOf(item)))) continue;
+            if (_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) && sent == Sent(item, account)) continue;
+            send.Add((item, entries.Select(CollectedAt).Min() ?? Created(item)));
+        }
+
+        if (send.Count == 0) return null;
+        var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(send, account), token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
         if (!answer.Ok) return $"Trakt answered {answer.Status}";
-        foreach (var item in missing) _sentDetails[(account.UserId, item.Id)] = Sent(item, account);
-        await activity.CountAsync(account.UserId, "to", "collection", missing.Count, DateTime.UtcNow).ConfigureAwait(false);
+        await TakenAsync(account, send.Select(pair => pair.Item).ToList(), answer.Body).ConfigureAwait(false);
         return null;
+    }
+
+    /// <summary>After an add Trakt took: what was sent is remembered, a title it answered not found is not posted again; Activity counts the rest.</summary>
+    private async Task TakenAsync(TraktAccount account, IReadOnlyList<BaseItem> items, JsonNode? body)
+    {
+        var failed = new HashSet<Guid>();
+        TraktItems.NotFound(body, items, failed, library);
+        foreach (var item in items)
+        {
+            if (failed.Contains(item.Id)) _notFound[(account.UserId, item.Id)] = 0;
+            else _sentDetails[(account.UserId, item.Id)] = Sent(item, account);
+        }
+
+        if (items.Count > failed.Count) await activity.CountAsync(account.UserId, "to", "collection", items.Count - failed.Count, DateTime.UtcNow).ConfigureAwait(false);
     }
 
     private void OnAdded(object? sender, ItemChangeEventArgs args)
     {
         // An add is always sent (the same path comes back with the same item id after a removal).
         foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
+        foreach (var key in _notFound.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _notFound.TryRemove(key, out _);
         Queue(args.Item, false);
     }
 
@@ -91,6 +126,7 @@ public sealed class TraktCollection(
     private void OnRemoved(object? sender, ItemChangeEventArgs args)
     {
         foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
+        if (args.Item is { } item) _details.TryRemove(item.Id, out _);
         Queue(args.Item, true, args.Parent);
     }
 
@@ -139,7 +175,7 @@ public sealed class TraktCollection(
                 var readable = library.GetUserRootFolder().GetChildren(user, true).Select(folder => folder.Id).ToHashSet();
                 var visible = batch.Where(entry => entry.Removed ? entry.Libraries.Any(readable.Contains) && entry.Item.IsVisible(user) : entry.Item.IsVisibleStandalone(user))
                     .Where(entry => TraktItems.CanSync(entry.Item, account, library, entry.Removed ? entry.Libraries : null)).ToList();
-                var adds = visible.Where(entry => !entry.Removed).Select(entry => entry.Item)
+                var adds = visible.Where(entry => !entry.Removed).Select(entry => entry.Item).Where(item => !_notFound.ContainsKey((account.UserId, item.Id)))
                     .Where(item => !_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != Sent(item, account)).ToList();
                 var removes = account.CollectionKeep ? [] : visible.Where(entry => entry.Removed).Select(entry => entry.Item).ToList();
                 if (adds.Count == 0 && removes.Count == 0) continue;
@@ -147,12 +183,9 @@ public sealed class TraktCollection(
                 if (token is null) continue;
                 if (adds.Count > 0)
                 {
-                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(adds, account), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
-                    if (answer.Ok)
-                    {
-                        foreach (var item in adds) _sentDetails[(account.UserId, item.Id)] = Sent(item, account);
-                        await activity.CountAsync(account.UserId, "to", "collection", adds.Count, DateTime.UtcNow).ConfigureAwait(false);
-                    }
+                    var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(adds.Select(item => (item, Created(item))), account), token, CancellationToken.None,
+                        account.DetailedLogs).ConfigureAwait(false);
+                    if (answer.Ok) await TakenAsync(account, adds, answer.Body).ConfigureAwait(false);
                 }
 
                 if (removes.Count > 0)
@@ -169,14 +202,30 @@ public sealed class TraktCollection(
         }
     }
 
-    private JsonObject Body(IReadOnlyList<BaseItem> items, TraktAccount account) =>
-        TraktItems.Batch(items.Select(item => (item, (DateTime?)DateTime.SpecifyKind(item.DateCreated, DateTimeKind.Utc))), library, "collected_at",
-            account.CollectionDetails ? Details : null);
+    private JsonObject Body(IEnumerable<(BaseItem Item, DateTime? At)> titles, TraktAccount account) =>
+        TraktItems.Batch(titles, library, "collected_at", account.CollectionDetails ? DetailsOf : null);
+
+    private static DateTime? Created(BaseItem item) => DateTime.SpecifyKind(item.DateCreated, DateTimeKind.Utc);
+
+    private static DateTime? CollectedAt(JsonNode entry) => entry["collected_at"]?.GetValueKind() == JsonValueKind.String &&
+        DateTime.TryParse(entry["collected_at"]!.GetValue<string>(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var at) ? at : null;
 
     /// <summary>What an add sent for the title: its file details with "Send file details" on, else none (then a change of them sends nothing).</summary>
-    private static string Sent(BaseItem item, TraktAccount account) => account.CollectionDetails ? Details(item)?.ToJsonString() ?? string.Empty : "-";
+    private string Sent(BaseItem item, TraktAccount account) => account.CollectionDetails ? DetailsOf(item)?.ToJsonString() ?? string.Empty : "-";
 
-    /// <summary>The file details Trakt's collection takes: resolution, HDR, audio codec and channels, 3D, and "digital".</summary>
+    /// <summary>The title's file details, read again only when its <c>DateModified</c> changed.</summary>
+    private JsonObject? DetailsOf(BaseItem item)
+    {
+        if (_details.TryGetValue(item.Id, out var cached) && cached.Modified == item.DateModified) return cached.Details;
+        var details = Details(item);
+        _details[item.Id] = (item.DateModified, details);
+        return details;
+    }
+
+    /// <summary>
+    /// The file details Trakt's collection takes, only values from Trakt's own lists (an unknown codec or channel count is left out, so
+    /// Trakt can hold all of it): "digital", resolution, HDR, audio codec and channels, and 3D (false too, which clears it on Trakt).
+    /// </summary>
     private static JsonObject? Details(BaseItem item)
     {
         var streams = item.GetMediaStreams();
@@ -206,28 +255,28 @@ public sealed class TraktCollection(
                 "flac" => "flac",
                 "opus" => "ogg_opus",
                 "mp3" => "mp3",
-                _ => codec.ToLowerInvariant()
+                _ => null
             };
         }
 
-        if (audio?.Channels is { } channels) details["audio_channels"] = channels switch { >= 8 => "7.1", >= 6 => "5.1", 2 => "2.0", 1 => "1.0", _ => $"{channels}.0" };
-        if (item is Movie { Video3DFormat: not null }) details["3d"] = true;
+        if (audio?.Channels is { } channels) details["audio_channels"] = channels switch { >= 8 => "7.1", >= 6 => "5.1", >= 1 => $"{channels}.0", _ => null };
+        foreach (var key in details.Where(pair => pair.Value is null).Select(pair => pair.Key).ToList()) details.Remove(key);
+        details["3d"] = item is Movie { Video3DFormat: not null };
         return details;
     }
 
     /// <summary>
     /// Whether the collection holds the title: a movie, or every episode of the file's range (a show Trakt lists without its seasons
-    /// counts whole). <paramref name="stale"/>: it holds the title with another value for one of <paramref name="details"/>' keys
-    /// (Trakt's <c>metadata</c>; only the values JellyfinMod sends are compared).
+    /// counts whole, with nothing to compare). <paramref name="entries"/>: Trakt's entries of it (the movie, or each episode).
     /// </summary>
-    private static bool Collected(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows, JsonObject? details, out bool stale)
+    private static bool Collected(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows, out List<JsonNode> entries)
     {
-        stale = false;
+        entries = [];
         if (item is Movie)
         {
             var movie = movies.FirstOrDefault(entry => TraktItems.Same(entry["movie"]?["ids"], item));
             if (movie is null) return false;
-            stale = Differs(movie["metadata"], details);
+            entries.Add(movie);
             return true;
         }
 
@@ -239,12 +288,31 @@ public sealed class TraktCollection(
             var entry = listed.SelectMany(show => show["seasons"]?.AsArray() ?? []).Where(season => season?["number"]?.GetValue<int>() == episode.ParentIndexNumber)
                 .SelectMany(season => season?["episodes"]?.AsArray() ?? []).FirstOrDefault(entry => entry?["number"]?.GetValue<int>() == number);
             if (entry is null) return false;
-            stale |= Differs(entry["metadata"], details);
+            entries.Add(entry);
         }
 
         return true;
     }
 
-    private static bool Differs(JsonNode? metadata, JsonObject? details) =>
-        details is not null && details.Any(pair => !JsonNode.DeepEquals(pair.Value, (metadata as JsonObject)?[pair.Key]));
+    private static readonly string[] Keys = ["media_type", "resolution", "hdr", "audio", "audio_channels", "3d"];
+
+    /// <summary>
+    /// Whether Trakt's <c>metadata</c> holds another value than the file's for one JellyfinMod sends, or an HDR or 3D the file no
+    /// longer has (3D false and unset are the same).
+    /// </summary>
+    private static bool Differs(JsonNode? metadata, JsonObject? details)
+    {
+        if (details is null) return false;
+        foreach (var key in Keys)
+        {
+            var mine = Value(details, key);
+            if (mine is null && key is not ("hdr" or "3d")) continue;
+            if (!JsonNode.DeepEquals(mine, Value(metadata as JsonObject, key))) return true;
+        }
+
+        return false;
+    }
+
+    private static JsonNode? Value(JsonObject? values, string key) =>
+        values?[key] is { } value && !(key == "3d" && value.GetValueKind() == JsonValueKind.False) ? value : null;
 }

@@ -362,27 +362,6 @@ public sealed class TraktSyncService(
         return false;
     }
 
-    /// <summary>The titles of a sync answer's <c>not_found</c>, by their ids, or by season and number within a show.</summary>
-    public void NotFound(JsonNode? body, IReadOnlyList<BaseItem> sent, HashSet<Guid> failed)
-    {
-        var notFound = body?["not_found"];
-        if (notFound is null) return;
-        foreach (var movie in notFound["movies"]?.AsArray() ?? [])
-        {
-            foreach (var item in sent.Where(item => item is Movie && TraktItems.Same(movie?["ids"], item))) failed.Add(item.Id);
-        }
-
-        foreach (var show in notFound["shows"]?.AsArray() ?? [])
-        {
-            foreach (var item in sent.OfType<Episode>().Where(item => library.GetItemById(item.SeriesId) is Series series && TraktItems.Same(show?["ids"], series))) failed.Add(item.Id);
-        }
-
-        foreach (var entry in notFound["episodes"]?.AsArray() ?? [])
-        {
-            var season = entry?["season"]?.GetValue<int>();
-            var number = entry?["number"]?.GetValue<int>();
-            var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && number is { } value && TraktItems.Numbers(item).Contains(value)).ToList();
-            if (matches.Count == 1) failed.Add(matches[0].Id);
-        }
-    }
+    /// <summary>The titles of a sync answer's <c>not_found</c> (<see cref="TraktItems.NotFound"/>).</summary>
+    public void NotFound(JsonNode? body, IReadOnlyList<BaseItem> sent, HashSet<Guid> failed) => TraktItems.NotFound(body, sent, failed, library);
 }

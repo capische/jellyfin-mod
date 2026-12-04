@@ -121,6 +121,30 @@ public static class TraktItems
         return new JsonObject { ["movies"] = movies, ["shows"] = showArray };
     }
 
+    /// <summary>The titles of a sync answer's <c>not_found</c>, by their ids, or by season and number within a show.</summary>
+    public static void NotFound(JsonNode? body, IReadOnlyList<BaseItem> sent, HashSet<Guid> failed, ILibraryManager library)
+    {
+        var notFound = body?["not_found"];
+        if (notFound is null) return;
+        foreach (var movie in notFound["movies"]?.AsArray() ?? [])
+        {
+            foreach (var item in sent.Where(item => item is Movie && Same(movie?["ids"], item))) failed.Add(item.Id);
+        }
+
+        foreach (var show in notFound["shows"]?.AsArray() ?? [])
+        {
+            foreach (var item in sent.OfType<Episode>().Where(item => library.GetItemById(item.SeriesId) is Series series && Same(show?["ids"], series))) failed.Add(item.Id);
+        }
+
+        foreach (var entry in notFound["episodes"]?.AsArray() ?? [])
+        {
+            var season = entry?["season"]?.GetValue<int>();
+            var number = entry?["number"]?.GetValue<int>();
+            var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && number is { } value && Numbers(item).Contains(value)).ToList();
+            if (matches.Count == 1) failed.Add(matches[0].Id);
+        }
+    }
+
     /// <summary>A time as Trakt takes it: UTC with milliseconds and a Z.</summary>
     public static string Iso(DateTime time) => DateTime.SpecifyKind(time, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
 
