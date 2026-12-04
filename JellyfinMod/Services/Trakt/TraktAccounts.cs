@@ -129,7 +129,16 @@ public sealed class TraktAccounts(
             var tokens = Current(userId, saved, row.RefreshAt, out var refreshAt);
             if (tokens is null) return null;
             if (tokens.Value.App == TraktApp.Stock) TraktApp.RememberStock(tokens.Value.Access);
-            await FollowAsync(database, row, saved, tokens, refreshAt).ConfigureAwait(false);
+            try
+            {
+                await FollowAsync(database, row, saved, tokens, refreshAt).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
+            {
+                // The copy follows at a later call; this one goes on with the file's pair.
+                logger.LogWarning(error, "JellyfinMod could not save the newer borrowed Trakt sign-in of user {UserId}", userId);
+            }
+
             // While the stock plugin runs, a borrowed sign-in is its to renew (D298): a renewal here would sign that plugin out.
             if (Now < refreshAt || (tokens.Value is { Borrowed: true, Own: false } && stock.IsLoaded)) return tokens.Value.Access;
 
@@ -204,7 +213,7 @@ public sealed class TraktAccounts(
             var saved = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
             await FollowAsync(database, row, saved, Current(userId, saved, row.RefreshAt, out var refreshAt), refreshAt).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is DbUpdateException or IOException or InvalidOperationException or JsonException)
+        catch (Exception error) when (error is not (OutOfMemoryException or OperationCanceledException))
         {
             // Tried again at the next pass; the other people go on.
             logger.LogWarning(error, "JellyfinMod could not save the newer borrowed Trakt sign-in of user {UserId}", userId);
@@ -217,16 +226,27 @@ public sealed class TraktAccounts(
 
     /// <summary>
     /// A borrowed pair the stock plugin renewed (<see cref="Current"/> read a newer one from its <c>Trakt.xml</c>): the copy is
-    /// saved, so it is never a spent refresh token once the file's entry is gone. The same order as a renewal, never cancelled.
+    /// saved, so it is never a spent refresh token once the file's entry is gone. The same order as a renewal, never cancelled; a
+    /// failed save removes the new copy again and leaves the row as it was.
     /// </summary>
     private async Task FollowAsync(ModDbContext database, TraktAccount row, (string Access, string Refresh, string? App, bool Own, bool Borrowed)? saved,
         (string Access, string Refresh, string? App, bool Own, bool Borrowed)? tokens, DateTime refreshAt)
     {
         if (saved is not { } copy || tokens is not { } file || (copy.Access == file.Access && copy.Refresh == file.Refresh)) return;
-        var copyRef = row.TokenRef;
-        row.TokenRef = await secrets.AddAsync(TokenJson(file.Access, file.Refresh, TraktApp.Stock, own: false, borrowed: true), CancellationToken.None).ConfigureAwait(false);
-        row.RefreshAt = refreshAt;
-        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+        var (copyRef, copyAt) = (row.TokenRef, row.RefreshAt);
+        var newRef = await secrets.AddAsync(TokenJson(file.Access, file.Refresh, TraktApp.Stock, own: false, borrowed: true), CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            (row.TokenRef, row.RefreshAt) = (newRef, refreshAt);
+            await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            (row.TokenRef, row.RefreshAt) = (copyRef, copyAt);
+            await secrets.RemoveAsync(newRef, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+
         await secrets.RemoveAsync(copyRef, CancellationToken.None).ConfigureAwait(false);
     }
 
@@ -633,8 +653,9 @@ public sealed class TraktAccounts(
 
     /// <summary>
     /// Saves the pair as the person's account. When that does not finish (a Cancel, a Disconnect, a failed save), the stored pair is
-    /// removed again and, unless it was borrowed from the stock plugin (D298: that plugin's, or the next borrow pass's), revoked
-    /// at Trakt (best effort).
+    /// removed again and revoked at Trakt (best effort), unless it is the stock plugin's own pair (borrowed and not renewed here, D298:
+    /// that plugin's, or the next borrow pass's). A borrowed pair JellyfinMod renewed itself is revoked: the one in <c>Trakt.xml</c>
+    /// is spent, so nothing else could use it. Once the gate is held a Cancel no longer stops the save.
     /// </summary>
     private async Task LinkAsync(Guid userId, (string Access, string Refresh, DateTime RefreshAt, string Json) tokens, CancellationToken cancellationToken)
     {
@@ -648,9 +669,10 @@ public sealed class TraktAccounts(
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 using var scope = scopes.CreateScope();
                 var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
-                var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+                var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, CancellationToken.None).ConfigureAwait(false);
                 var oldRef = row?.TokenRef;
                 if (row is null)
                 {
@@ -670,10 +692,10 @@ public sealed class TraktAccounts(
                     row.ProfileReadAt = Now;
                 }
 
-                await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
                 // From here the account holds the pair.
                 saved = true;
-                await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
+                await secrets.RemoveAsync(oldRef, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -689,13 +711,13 @@ public sealed class TraktAccounts(
         logger.LogInformation("JellyfinMod linked user {UserId} to Trakt", userId);
     }
 
-    /// <summary>A pair no account holds: removed from the secret store, and revoked at Trakt unless borrowed. Never throws.</summary>
+    /// <summary>A pair no account holds: removed from the secret store, and revoked at Trakt unless it is the stock plugin's own. Never throws.</summary>
     private async Task DropUnusedAsync(Guid userId, string? reference, string json)
     {
         try
         {
             await secrets.RemoveAsync(reference, CancellationToken.None).ConfigureAwait(false);
-            if (ReadTokens(json) is not { Borrowed: false } pair) return;
+            if (ReadTokens(json) is not { } pair || pair is { Borrowed: true, Own: false }) return;
             var app = TraktApp.Credentials(pair.App);
             var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/revoke", new { token = pair.Access, client_id = app.Id, client_secret = app.Secret }, null, CancellationToken.None).ConfigureAwait(false);
             if (!answer.Ok) logger.LogInformation("Trakt did not confirm revoking the unused sign-in of user {UserId} (status {Status})", userId, answer.Status);
