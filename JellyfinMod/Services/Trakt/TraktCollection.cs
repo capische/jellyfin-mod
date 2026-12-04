@@ -19,7 +19,8 @@ namespace JellyfinMod.Services.Trakt;
 /// (a removal only when "Keep titles in my collection" is off), with the file details when "Send file details" is on; the
 /// sync adds whatever the collection lacks and never removes. Placeholders, switched-off libraries and titles Trakt cannot
 /// match are never sent, and nothing goes for a person without access to the title's library (a removal by the libraries the
-/// title was in when it was removed).
+/// title was in when it was removed, which also decide whether it is in a library the person switched off). With "Send file
+/// details" on, the sync also sends the titles the collection holds with other file details than their files have.
 /// </summary>
 public sealed class TraktCollection(
     ILibraryManager library,
@@ -55,19 +56,25 @@ public sealed class TraktCollection(
         return Task.CompletedTask;
     }
 
-    /// <summary>The sync's collection diff: adds every title of the person's libraries the collection lacks. Null when done.</summary>
+    /// <summary>
+    /// The sync's collection diff: adds every title of the person's libraries the collection lacks (each episode of a multi-episode
+    /// file), and with "Send file details" on every title it holds with other file details (a file replaced while the collection
+    /// was off, or whose update failed); a title whose details JellyfinMod already sent is not sent again for them (Trakt may
+    /// keep a value it does not take). Null when done.
+    /// </summary>
     public async Task<string?> SyncAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken)
     {
-        var movies = await trakt.GetAllAsync("/sync/collection/movies", token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        var movies = await trakt.GetAllAsync("/sync/collection/movies?extended=metadata", token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
         var shows = movies is null ? null : await trakt.GetAllAsync("/sync/collection/shows?extended=metadata", token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
         if (movies is null || shows is null) return "Trakt could not be reached";
         var items = library.GetItemList(new InternalItemsQuery(user) { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Recursive = true, IsVirtualItem = false })
             .Where(item => TraktItems.CanSync(item, account, library)).ToList();
-        var missing = items.Where(item => !Collected(item, movies, shows)).ToList();
+        var missing = items.Where(item => !Collected(item, movies, shows, account.CollectionDetails ? Details(item) : null, out var stale) ||
+            stale && (!_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != Sent(item, account))).ToList();
         if (missing.Count == 0) return null;
         var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(missing, account), token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
         if (!answer.Ok) return $"Trakt answered {answer.Status}";
-        foreach (var item in missing) _sentDetails[(account.UserId, item.Id)] = Details(item)?.ToJsonString() ?? string.Empty;
+        foreach (var item in missing) _sentDetails[(account.UserId, item.Id)] = Sent(item, account);
         await activity.CountAsync(account.UserId, "to", "collection", missing.Count, DateTime.UtcNow).ConfigureAwait(false);
         return null;
     }
@@ -131,9 +138,9 @@ public sealed class TraktCollection(
                 // its file details changed.
                 var readable = library.GetUserRootFolder().GetChildren(user, true).Select(folder => folder.Id).ToHashSet();
                 var visible = batch.Where(entry => entry.Removed ? entry.Libraries.Any(readable.Contains) && entry.Item.IsVisible(user) : entry.Item.IsVisibleStandalone(user))
-                    .Where(entry => TraktItems.CanSync(entry.Item, account, library)).ToList();
+                    .Where(entry => TraktItems.CanSync(entry.Item, account, library, entry.Removed ? entry.Libraries : null)).ToList();
                 var adds = visible.Where(entry => !entry.Removed).Select(entry => entry.Item)
-                    .Where(item => !_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != (Details(item)?.ToJsonString() ?? string.Empty)).ToList();
+                    .Where(item => !_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) || sent != Sent(item, account)).ToList();
                 var removes = account.CollectionKeep ? [] : visible.Where(entry => entry.Removed).Select(entry => entry.Item).ToList();
                 if (adds.Count == 0 && removes.Count == 0) continue;
                 var token = await accounts.AccessTokenAsync(account.UserId, CancellationToken.None).ConfigureAwait(false);
@@ -143,7 +150,7 @@ public sealed class TraktCollection(
                     var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(adds, account), token, CancellationToken.None, account.DetailedLogs).ConfigureAwait(false);
                     if (answer.Ok)
                     {
-                        foreach (var item in adds) _sentDetails[(account.UserId, item.Id)] = Details(item)?.ToJsonString() ?? string.Empty;
+                        foreach (var item in adds) _sentDetails[(account.UserId, item.Id)] = Sent(item, account);
                         await activity.CountAsync(account.UserId, "to", "collection", adds.Count, DateTime.UtcNow).ConfigureAwait(false);
                     }
                 }
@@ -165,6 +172,9 @@ public sealed class TraktCollection(
     private JsonObject Body(IReadOnlyList<BaseItem> items, TraktAccount account) =>
         TraktItems.Batch(items.Select(item => (item, (DateTime?)DateTime.SpecifyKind(item.DateCreated, DateTimeKind.Utc))), library, "collected_at",
             account.CollectionDetails ? Details : null);
+
+    /// <summary>What an add sent for the title: its file details with "Send file details" on, else none (then a change of them sends nothing).</summary>
+    private static string Sent(BaseItem item, TraktAccount account) => account.CollectionDetails ? Details(item)?.ToJsonString() ?? string.Empty : "-";
 
     /// <summary>The file details Trakt's collection takes: resolution, HDR, audio codec and channels, 3D, and "digital".</summary>
     private static JsonObject? Details(BaseItem item)
@@ -205,19 +215,36 @@ public sealed class TraktCollection(
         return details;
     }
 
-    private static bool Collected(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows)
+    /// <summary>
+    /// Whether the collection holds the title: a movie, or every episode of the file's range (a show Trakt lists without its seasons
+    /// counts whole). <paramref name="stale"/>: it holds the title with another value for one of <paramref name="details"/>' keys
+    /// (Trakt's <c>metadata</c>; only the values JellyfinMod sends are compared).
+    /// </summary>
+    private static bool Collected(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows, JsonObject? details, out bool stale)
     {
-        if (item is Movie) return movies.Any(entry => TraktItems.Same(entry["movie"]?["ids"], item));
-        if (item is not Episode episode) return false;
-        // A show in the collection with this season and number (when Trakt lists them), else the show itself.
-        foreach (var show in shows.Where(entry => entry["show"]?["ids"] is { } ids && episode.Series is { } series && TraktItems.Same(ids, series)))
+        stale = false;
+        if (item is Movie)
         {
-            var seasons = show["seasons"]?.AsArray();
-            if (seasons is null) return true;
-            if (seasons.Any(season => season is not null && season["number"]?.GetValue<int>() == episode.ParentIndexNumber &&
-                (season["episodes"]?.AsArray() ?? []).Any(entry => entry?["number"]?.GetValue<int>() == episode.IndexNumber))) return true;
+            var movie = movies.FirstOrDefault(entry => TraktItems.Same(entry["movie"]?["ids"], item));
+            if (movie is null) return false;
+            stale = Differs(movie["metadata"], details);
+            return true;
         }
 
-        return false;
+        if (item is not Episode { Series: { } series } episode) return false;
+        var listed = shows.Where(entry => entry["show"]?["ids"] is { } ids && TraktItems.Same(ids, series)).ToList();
+        if (listed.Any(show => show["seasons"] is null)) return true;
+        foreach (var number in TraktItems.Numbers(episode))
+        {
+            var entry = listed.SelectMany(show => show["seasons"]?.AsArray() ?? []).Where(season => season?["number"]?.GetValue<int>() == episode.ParentIndexNumber)
+                .SelectMany(season => season?["episodes"]?.AsArray() ?? []).FirstOrDefault(entry => entry?["number"]?.GetValue<int>() == number);
+            if (entry is null) return false;
+            stale |= Differs(entry["metadata"], details);
+        }
+
+        return true;
     }
+
+    private static bool Differs(JsonNode? metadata, JsonObject? details) =>
+        details is not null && details.Any(pair => !JsonNode.DeepEquals(pair.Value, (metadata as JsonObject)?[pair.Key]));
 }

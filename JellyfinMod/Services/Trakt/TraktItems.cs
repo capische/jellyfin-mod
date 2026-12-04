@@ -16,22 +16,25 @@ namespace JellyfinMod.Services.Trakt;
 /// </summary>
 public static class TraktItems
 {
-    /// <summary>Whether this item is sent to (and changed from) Trakt for this person.</summary>
-    public static bool CanSync(BaseItem item, TraktAccount account, ILibraryManager library)
+    /// <summary>
+    /// Whether this item is sent to (and changed from) Trakt for this person. <paramref name="libraries"/>: the ids of the libraries a
+    /// removed title was in when it was removed (they no longer resolve from the title then); null reads them from the title.
+    /// </summary>
+    public static bool CanSync(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
     {
         if (item is not (Movie or Episode) || item.Path is null || item.IsVirtualItem || TraktPlaceholders.IsPlaceholder(item)) return false;
-        if (IsExcluded(item, account, library)) return false;
+        if (IsExcluded(item, account, library, libraries)) return false;
         if (item is Movie movie) return movie.HasProviderId(MetadataProvider.Imdb) || movie.HasProviderId(MetadataProvider.Tmdb);
         return item is Episode episode && library.GetItemById(episode.SeriesId) is Series series &&
             episode.IndexNumber.HasValue && episode.ParentIndexNumber.HasValue && HasTvIds(series);
     }
 
-    /// <summary>Whether the item is in a library the person switched off for Trakt.</summary>
-    public static bool IsExcluded(BaseItem item, TraktAccount account, ILibraryManager library)
+    /// <summary>Whether the item is in a library the person switched off for Trakt (by <paramref name="libraries"/> when given).</summary>
+    public static bool IsExcluded(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
     {
         if (string.IsNullOrEmpty(account.ExcludedLibraryIds)) return false;
         var excluded = account.ExcludedLibraryIds.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(id => Guid.TryParse(id, out var guid) ? guid : Guid.Empty).ToHashSet();
-        return library.GetCollectionFolders(item).Any(folder => excluded.Contains(folder.Id));
+        return (libraries ?? library.GetCollectionFolders(item).Select(folder => folder.Id).ToList()).Any(excluded.Contains);
     }
 
     /// <summary>The ids Trakt knows a title by: <c>{ imdb, tmdb, tvdb }</c> (only those set).</summary>
