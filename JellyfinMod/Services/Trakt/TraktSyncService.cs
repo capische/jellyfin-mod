@@ -153,8 +153,8 @@ public sealed class TraktSyncService(
                 if (!stockNoted && stock.IsLoaded)
                 {
                     stockNoted = true;
-                    await accounts.NotifyAdminsAsync("trakt-stock-on", "Trakt is paused: the Trakt plugin is on",
-                        "Every watch would count twice, so JellyfinMod sends nothing to Trakt until the Trakt plugin is turned off.", once: true,
+                    await accounts.NotifyAdminsAsync("trakt-stock-on", "Trakt is paused",
+                        "The Trakt plugin is on: each watch would count twice.", once: true,
                         cancellationToken).ConfigureAwait(false);
                 }
 

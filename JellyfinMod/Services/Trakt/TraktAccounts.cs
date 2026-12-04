@@ -181,7 +181,7 @@ public sealed class TraktAccounts(
                 await secrets.RemoveAsync(oldRef, CancellationToken.None).ConfigureAwait(false);
                 logger.LogWarning("Trakt refused to renew the sign-in of user {UserId}; he/she has to connect again", userId);
                 await NotifyAsync(userId, "Connect Trakt again",
-                    "Trakt did not renew your sign-in, so nothing is sent or brought for you until you connect again.", CancellationToken.None).ConfigureAwait(false);
+                    "Your sign-in expired, so nothing syncs for you.", CancellationToken.None).ConfigureAwait(false);
                 return null;
             }
 
@@ -484,7 +484,7 @@ public sealed class TraktAccounts(
         await LinkAsync(old.UserId, tokens, cancellationToken).ConfigureAwait(false);
         logger.LogInformation("JellyfinMod borrowed the Trakt sign-in user {UserId} had in the Trakt plugin", old.UserId);
         await NotifyAsync(old.UserId, "Trakt sign-in borrowed",
-            "JellyfinMod now uses your sign-in from the Trakt plugin, so there was no code to enter.", cancellationToken).ConfigureAwait(false);
+            "Taken from the Trakt plugin, so no code was needed.", cancellationToken).ConfigureAwait(false);
         return "linked";
     }
 
@@ -548,8 +548,8 @@ public sealed class TraktAccounts(
 
     /// <summary>Trakt answered <c>invalid_client</c>: the app this build uses is refused; administrators are told once per start.</summary>
     private Task AppRefusedAsync() => Interlocked.Exchange(ref _appRefused, 1) == 1 ? Task.CompletedTask :
-        NotifyAdminsAsync("trakt-app-refused", "Trakt refuses JellyfinMod's app",
-            "Nobody can connect or sync with Trakt until a JellyfinMod build with a working Trakt app is installed.", once: false, CancellationToken.None);
+        NotifyAdminsAsync("trakt-app-refused", "Trakt refuses this app",
+            "Nobody can sync with Trakt until JellyfinMod updates.", once: false, CancellationToken.None);
 
     // A sign-in call Trakt answers 403 (an unknown or unapproved app's key) or invalid_client (a refused app's id or secret).
     private static bool IsAppRefused(TraktAnswer answer) => answer.Status == 403 ||
@@ -564,7 +564,7 @@ public sealed class TraktAccounts(
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         logger.LogWarning("Trakt no longer accepts the sign-in user {UserId} had in the Trakt plugin; he/she has to connect again", userId);
         await NotifyAsync(userId, "Connect Trakt again",
-            "Trakt no longer accepts your sign-in from the Trakt plugin, so JellyfinMod could not borrow it.", cancellationToken).ConfigureAwait(false);
+            "Trakt refused the sign-in from the Trakt plugin.", cancellationToken).ConfigureAwait(false);
         return "expired";
     }
 

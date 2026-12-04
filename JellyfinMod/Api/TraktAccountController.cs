@@ -180,7 +180,7 @@ public sealed class TraktAccountController(
         if (stock.TurnOff())
         {
             await accounts.NotifyAdminsAsync("trakt-stock-restart", "Restart Jellyfin to finish",
-                "The Trakt plugin is turned off and stops at the next restart; JellyfinMod then sends everyone's watches to Trakt.", once: false,
+                "The Trakt plugin stops then, and Trakt syncs again.", once: false,
                 CancellationToken.None).ConfigureAwait(false);
         }
 

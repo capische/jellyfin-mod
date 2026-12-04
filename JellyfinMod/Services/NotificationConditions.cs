@@ -57,7 +57,7 @@ public static class NotificationConditions
     {
         if (services.GetService<IServerApplicationHost>() is not { } host) return;
         await NotificationStore.ConditionAsync(database, "condition.restart", host.HasPendingRestart, "Restart Jellyfin to finish",
-            "A plugin or a setting changed. Playback stops while it restarts.", href: "#/dashboard", cancellationToken: cancellationToken)
+            "A plugin or setting changed; restarting stops playback.", href: "#/dashboard", cancellationToken: cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -79,13 +79,13 @@ public static class NotificationConditions
     {
         if (services.GetService<AutomationStatusService>() is not { } automation) return;
         var status = await automation.StatusAsync(cancellationToken).ConfigureAwait(false);
-        var floor = status.Budgets.FreeFloorBytes is { } bytes ? (bytes / 1e9).ToString("0", CultureInfo.InvariantCulture) + " GB" : "the floor";
+        var floor = status.Budgets.FreeFloorBytes is { } bytes ? (bytes / 1e9).ToString("0", CultureInfo.InvariantCulture) + " GB" : "free-space";
         await NotificationStore.ConditionAsync(database, "condition.disk", status.Enabled && status.PausedReasons.Contains(AutomationReasons.FreeSpaceFloor),
-            "Disk space is low", $"Free space is below the floor you set ({floor}), so automation stopped grabbing.", "automation",
+            "Disk space is low", $"Under the {floor} floor; automation stopped grabbing.", "automation",
             cancellationToken: cancellationToken).ConfigureAwait(false);
         await NotificationStore.ConditionAsync(database, "condition.indexers",
             status.Enabled && status.PausedReasons.Contains(AutomationReasons.AcquisitionNotReady), "Indexers are not ready",
-            "Automation is paused until Prowlarr’s indexers or the download client answer.", "indexers", cancellationToken: cancellationToken)
+            "Automation waits for Prowlarr and the download client.", "indexers", cancellationToken: cancellationToken)
             .ConfigureAwait(false);
     }
 
