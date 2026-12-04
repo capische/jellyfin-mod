@@ -118,10 +118,16 @@ public sealed class TraktCollection(
         // An add is always sent (the same path comes back with the same item id after a removal).
         foreach (var key in _sentDetails.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _sentDetails.TryRemove(key, out _);
         foreach (var key in _notFound.Keys.Where(key => key.ItemId == args.Item?.Id).ToList()) _notFound.TryRemove(key, out _);
+        if (args.Item is { } item) _details.TryRemove(item.Id, out _);
         Queue(args.Item, false);
     }
 
-    private void OnUpdated(object? sender, ItemChangeEventArgs args) => Queue(args.Item, false);
+    private void OnUpdated(object? sender, ItemChangeEventArgs args)
+    {
+        // An update may carry the probe's streams with the same DateModified: the details are read again.
+        if (args.Item is { } item) _details.TryRemove(item.Id, out _);
+        Queue(args.Item, false);
+    }
 
     private void OnRemoved(object? sender, ItemChangeEventArgs args)
     {
