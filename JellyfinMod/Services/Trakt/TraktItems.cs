@@ -75,10 +75,11 @@ public static class TraktItems
     /// <summary>
     /// A history (or collection) body for several titles: <c>{ movies: [...], shows: [{ ids, seasons: [{ number, episodes }] }] }</c>,
     /// each with its time under <paramref name="timeKey"/> (<c>watched_at</c> or <c>collected_at</c>), or none when null. A
-    /// multi-episode file goes as each episode of its range, or only those <paramref name="include"/> takes.
+    /// multi-episode file goes as each episode of its range, or only those <paramref name="include"/> takes; an episode's time is
+    /// <paramref name="episodeAt"/>'s when it gives one (each episode's own), else the title's.
     /// </summary>
     public static JsonObject Batch(IEnumerable<(BaseItem Item, DateTime? At)> titles, ILibraryManager library, string timeKey = "watched_at",
-        Func<BaseItem, JsonObject?>? details = null, Func<BaseItem, int, bool>? include = null)
+        Func<BaseItem, JsonObject?>? details = null, Func<BaseItem, int, bool>? include = null, Func<BaseItem, int, DateTime?>? episodeAt = null)
     {
         var movies = new JsonArray();
         var shows = new Dictionary<Guid, (Series Series, SortedDictionary<int, JsonArray> Seasons)>();
@@ -99,7 +100,7 @@ public static class TraktItems
                     if (!shows.TryGetValue(series.Id, out var show)) shows[series.Id] = show = (series, new SortedDictionary<int, JsonArray>());
                     if (!show.Seasons.TryGetValue(season, out var episodes)) show.Seasons[season] = episodes = new JsonArray();
                     var entry = new JsonObject { ["number"] = number };
-                    if (at is { } time) entry[timeKey] = Iso(time);
+                    if ((episodeAt?.Invoke(item, number) ?? at) is { } time) entry[timeKey] = Iso(time);
                     Merge(entry, extra);
                     episodes.Add(entry);
                 }

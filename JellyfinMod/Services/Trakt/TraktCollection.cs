@@ -77,6 +77,8 @@ public sealed class TraktCollection(
         var items = library.GetItemList(new InternalItemsQuery(user) { IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], Recursive = true, IsVirtualItem = false })
             .Where(item => TraktItems.CanSync(item, account, library)).ToList();
         var send = new List<(BaseItem Item, DateTime? At)>();
+        // A details-only repair keeps each episode's own collected_at on Trakt (a resend updates it), by item and episode number.
+        var traktAt = new Dictionary<(Guid ItemId, int Number), DateTime>();
         foreach (var item in items)
         {
             if (_notFound.ContainsKey((account.UserId, item.Id))) continue;
@@ -89,11 +91,21 @@ public sealed class TraktCollection(
             // Details are read only for a collected title, and only with "Send file details" on.
             if (!account.CollectionDetails || !entries.Any(entry => Differs(entry["metadata"], DetailsOf(item)))) continue;
             if (_sentDetails.TryGetValue((account.UserId, item.Id), out var sent) && sent == Sent(item, account)) continue;
-            send.Add((item, entries.Select(CollectedAt).Min() ?? Created(item)));
+            if (item is Episode episode)
+            {
+                // Collected lists the entries in the order of the file's episode numbers.
+                foreach (var (number, entry) in TraktItems.Numbers(episode).Zip(entries))
+                {
+                    if (CollectedAt(entry) is { } at) traktAt[(item.Id, number)] = at;
+                }
+            }
+
+            send.Add((item, item is Movie ? CollectedAt(entries[0]) ?? Created(item) : Created(item)));
         }
 
         if (send.Count == 0) return null;
-        var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(send, account), token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
+        var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/collection", Body(send, account, (item, number) => traktAt.TryGetValue((item.Id, number), out var at) ? at : null),
+            token, cancellationToken, account.DetailedLogs).ConfigureAwait(false);
         if (!answer.Ok) return $"Trakt answered {answer.Status}";
         await TakenAsync(account, send.Select(pair => pair.Item).ToList(), answer.Body).ConfigureAwait(false);
         return null;
@@ -208,8 +220,8 @@ public sealed class TraktCollection(
         }
     }
 
-    private JsonObject Body(IEnumerable<(BaseItem Item, DateTime? At)> titles, TraktAccount account) =>
-        TraktItems.Batch(titles, library, "collected_at", account.CollectionDetails ? DetailsOf : null);
+    private JsonObject Body(IEnumerable<(BaseItem Item, DateTime? At)> titles, TraktAccount account, Func<BaseItem, int, DateTime?>? episodeAt = null) =>
+        TraktItems.Batch(titles, library, "collected_at", account.CollectionDetails ? DetailsOf : null, episodeAt: episodeAt);
 
     private static DateTime? Created(BaseItem item) => DateTime.SpecifyKind(item.DateCreated, DateTimeKind.Utc);
 
