@@ -193,12 +193,14 @@ public static class NotificationStore
 
     /// <summary>
     /// Deletes the rows older than 30 days at once, by their time and not as part of the caller's save, so a row another writer
-    /// deleted or wrote again meanwhile is no error. Writers call it before they read a row.
+    /// deleted or wrote again meanwhile is no error, and the reads made more than 30 days ago (nm read state). Writers call it
+    /// before they read a row.
     /// </summary>
     public static async Task PruneAsync(ModDbContext database, DateTime now, CancellationToken cancellationToken)
     {
         var cutoff = now - Kept;
         await database.Notifications.Where(row => row.CreatedAt < cutoff).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+        await database.NotificationReads.Where(read => read.ReadAt < cutoff).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The Available row's key for a title.</summary>

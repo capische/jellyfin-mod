@@ -14,6 +14,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,8 +28,8 @@ namespace JellyfinMod.Api;
 /// read for the signed-in user only: Ready to Watch rows the user may see (library access and the item's own rules), Available and
 /// System rows for administrators only, but a System row written for one person for that person alone (all three kept 30 days), and
 /// the cards of the user's own New Releases that aired in the last 30 days (the user's decision), each dated by its air date, until
-/// it is older or the user plays or downloads it as on the New Releases page. Opening the list (<c>POST Seen</c>) makes every row so
-/// far no longer new. No per-row read state, no dismiss.
+/// it is older or the user plays or downloads it as on the New Releases page. Each row is unread until the user reads it (nm read
+/// state, the user 2026-12-04): opened, its button pressed, its Mark as Read, or Mark All as Read (<c>POST Read</c>). No dismiss.
 /// </summary>
 [ApiController, Authorize, Route("JellyfinMod/Notifications")]
 public sealed class NotificationsController(
@@ -40,7 +41,7 @@ public sealed class NotificationsController(
     IAuthorizationService authorization,
     ILogger<NotificationsController> logger) : ControllerBase
 {
-    /// <summary>The newest rows (stored ones and New Releases cards of the last 30 days), at most 50, and how many are new.</summary>
+    /// <summary>The newest rows (stored ones and New Releases cards of the last 30 days), at most 50, and how many are unread.</summary>
     [HttpGet]
     public async Task<ActionResult<NotificationsResult>> List(CancellationToken cancellationToken)
     {
@@ -55,6 +56,10 @@ public sealed class NotificationsController(
         var cutoff = now - NotificationStore.Kept;
         var seenAt = await database.NotificationsSeen.AsNoTracking().Where(seen => seen.UserId == user.Id)
             .Select(seen => (DateTime?)seen.SeenAt).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false) ?? DateTime.MinValue;
+        var reads = await database.NotificationReads.AsNoTracking().Where(read => read.UserId == user.Id)
+            .ToDictionaryAsync(read => read.Key, read => read.ReadAt, cancellationToken).ConfigureAwait(false);
+        // Unread while dated after both Mark All as Read and the row's own read: a row written again (a later date) is unread again.
+        bool Unread(string id, DateTime at) => at > seenAt && (!reads.TryGetValue(id, out var read) || at > read);
 
         var rows = new List<NotificationRow>();
         var stored = await database.Notifications.AsNoTracking().Where(row => row.CreatedAt >= cutoff)
@@ -88,29 +93,34 @@ public sealed class NotificationsController(
             if (row.Type == NotificationTypes.Ready && (item is null || !Visible(user, item))) continue;
             var (imageId, imageType) = Image(item);
             // SQLite gives the time back without its kind; it was written in UTC, and the client reads it as UTC.
-            rows.Add(new NotificationRow(row.Id.ToString("N"), row.Type, row.Title, row.Detail, DateTime.SpecifyKind(row.CreatedAt, DateTimeKind.Utc),
-                row.CreatedAt > seenAt)
+            var id = row.Id.ToString("N");
+            rows.Add(new NotificationRow(id, row.Type, row.Title, row.Detail, DateTime.SpecifyKind(row.CreatedAt, DateTimeKind.Utc),
+                Unread(id, row.CreatedAt))
             {
                 ItemId = item?.Id, ItemType = item?.GetBaseItemKind().ToString(), SeriesId = (item as TvEpisode)?.SeriesId,
                 EntryId = row.EntryId, Section = row.Section, Href = row.Href, ImageItemId = imageId, ImageType = imageType,
-                Icon = row.Type == NotificationTypes.System ? IconOf(row.Key) : null
+                Icon = row.Type == NotificationTypes.System ? IconOf(row.Key) : null,
+                Code = row.Type == NotificationTypes.System ? CodeOf(row.Key, row.UserId) : null
             });
         }
 
-        rows.AddRange(await AttentionAsync(user, administrator, seenAt, now, cancellationToken).ConfigureAwait(false));
+        rows.AddRange(await AttentionAsync(user, administrator, Unread, now, cancellationToken).ConfigureAwait(false));
 
         foreach (var card in await ReleasesAsync(user, cancellationToken).ConfigureAwait(false))
         {
-            // New by its air date: a release learnt of after it aired shows in the list but does not light the bell (the plan's cost).
+            // Unread by its air date: a release learnt of after it aired shows in the list but does not light the bell (the plan's cost).
             if (!DateTime.TryParseExact(card.AirDate, "yyyy-MM-dd", CultureInfo.InvariantCulture,
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var aired)) continue;
             if (aired < cutoff.Date) continue;
-            rows.Add(new NotificationRow("release:" + card.ItemId.ToString("N"), NotificationTypes.Release, card.SeriesName, string.Empty,
-                aired, aired > seenAt) { ItemId = card.OpenItemId ?? card.ItemId, SeriesId = card.SeriesId, Release = card });
+            var id = "release:" + card.ItemId.ToString("N");
+            rows.Add(new NotificationRow(id, NotificationTypes.Release, card.SeriesName, string.Empty, aired, Unread(id, aired))
+            {
+                ItemId = card.OpenItemId ?? card.ItemId, SeriesId = card.SeriesId, Release = card
+            });
         }
 
         var list = rows.OrderByDescending(row => row.CreatedAt).Take(NotificationStore.MaxRows).ToList();
-        return new NotificationsResult(list.Count(row => row.IsNew), list, now);
+        return new NotificationsResult(list.Count(row => row.Unread), list, now);
     }
 
     /// <summary>
@@ -120,7 +130,7 @@ public sealed class NotificationsController(
     /// it stopped: blocked by its newest <c>import_blocked</c> History record (one per reason change; <c>UpdatedAt</c> moves on every
     /// pass), failed when it failed, stalled since it stalled. Not cut at 30 days: it is listed while the download is stopped.
     /// </summary>
-    private async Task<List<NotificationRow>> AttentionAsync(User user, bool administrator, DateTime seenAt, DateTime now,
+    private async Task<List<NotificationRow>> AttentionAsync(User user, bool administrator, Func<string, DateTime, bool> unread, DateTime now,
         CancellationToken cancellationToken)
     {
         var operations = await database.ImportOperations.AsNoTracking()
@@ -202,7 +212,8 @@ public sealed class NotificationsController(
 
             var at = DateTime.SpecifyKind(when, DateTimeKind.Utc);
             var (imageId, imageType) = Image(item);
-            rows.Add(new NotificationRow("attention:" + operation.Id.ToString("N"), NotificationTypes.Attention, entry.Title, detail, at, at > seenAt)
+            var id = "attention:" + operation.Id.ToString("N");
+            rows.Add(new NotificationRow(id, NotificationTypes.Attention, entry.Title, detail, at, unread(id, when))
             {
                 ItemId = item?.Id, ItemType = item?.GetBaseItemKind().ToString(), SeriesId = (item as TvEpisode)?.SeriesId, EntryId = entry.Id,
                 ImageItemId = imageId, ImageType = imageType, Mark = mark, Alert = alert
@@ -233,51 +244,101 @@ public sealed class NotificationsController(
         ? Math.Max(1, (int)span.TotalHours) is var hours && hours == 1 ? "an hour" : $"{hours} hours"
         : (int)span.TotalDays is var days && days == 1 ? "a day" : $"{days} days";
 
-    /// <summary>A System row's glyph, from its key (no column): a condition's own, the link on a person's Trakt sign-in row, else the gear.</summary>
+    /// <summary>A System row's glyph, from its key (no column): a condition's own, the link on Trakt's rows (Phase 14), else the gear.</summary>
     private static string? IconOf(string key) => key switch
     {
         _ when key.StartsWith("system:condition.disk", StringComparison.Ordinal) => "storage",
         _ when key.StartsWith("system:condition.client", StringComparison.Ordinal) => "client",
         _ when key.StartsWith("system:condition.indexers", StringComparison.Ordinal) => "list",
-        _ when key.StartsWith("system:trakt:", StringComparison.Ordinal) => "link",
+        _ when key.StartsWith("system:trakt", StringComparison.Ordinal) => "link",
         _ when key.StartsWith("system:condition.restart", StringComparison.Ordinal) => "refresh",
         _ => null
     };
 
     /// <summary>
-    /// The user opened the list: every row of the list they were shown is no longer new. <paramref name="asOf"/> is that list's own
-    /// <c>asOf</c>, so a row written after it stays new (Codex review of nb, P2 2); without it (an older client) every row so far.
-    /// The seen time never moves back, and two devices opening the list at once both succeed (P3 4).
+    /// A System row's code: its key without <c>system:</c> and without the person it is for (<c>condition.client</c>,
+    /// <c>trakt-app-refused</c>), so a Settings section can repeat the row it belongs to.
     /// </summary>
-    [HttpPost("Seen")]
-    public async Task<ActionResult> Seen([FromQuery] DateTimeOffset? asOf, CancellationToken cancellationToken)
+    private static string CodeOf(string key, Guid? userId)
+    {
+        var code = key.StartsWith("system:", StringComparison.Ordinal) ? key["system:".Length..] : key;
+        var person = userId is { } id ? ":" + id.ToString("N") : null;
+        return person is not null && code.EndsWith(person, StringComparison.Ordinal) ? code[..^person.Length] : code;
+    }
+
+    /// <summary>The most rows one <c>Read</c> names: the list holds at most 50.</summary>
+    private const int MaxReadIds = 100;
+
+    /// <summary>
+    /// The user read rows (nm read state, the user 2026-12-04). With <c>ids</c> (rows' ids in the list) those rows are read; without
+    /// them, Mark All as Read: every row of the list. <paramref name="asOf"/> is the shown list's own <c>asOf</c>, so a row written
+    /// after it stays unread (Codex review of nb, P2 2); without it, now. A read time never moves back, and two calls at once both
+    /// succeed (P3 4).
+    /// </summary>
+    [HttpPost("Read")]
+    public async Task<ActionResult> Read([FromQuery] DateTimeOffset? asOf, [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] NotificationsReadRequest? request, CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
+        var ids = request?.Ids?.Distinct(StringComparer.Ordinal).ToList() ?? [];
+        if (ids.Count > MaxReadIds || ids.Any(id => string.IsNullOrEmpty(id) || id.Length > 200)) return BadRequest();
         var now = DateTime.UtcNow;
         var at = asOf is { } shown && shown.UtcDateTime < now ? shown.UtcDateTime : now;
+        if (ids.Count == 0)
+        {
+            await ForwardAsync(user.Id, at, cancellationToken).ConfigureAwait(false);
+            // Every read of a row the list time covers is now said by Mark All.
+            await database.NotificationReads.Where(read => read.UserId == user.Id && read.ReadAt <= at)
+                .ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            return NoContent();
+        }
+
+        foreach (var id in ids) await ForwardReadAsync(user.Id, id, at, cancellationToken).ConfigureAwait(false);
+        return NoContent();
+    }
+
+    /// <summary>Moves the user's Mark All time to <paramref name="at"/> when it is later, or writes it.</summary>
+    private async Task ForwardAsync(Guid userId, DateTime at, CancellationToken cancellationToken)
+    {
         // One statement each, so concurrent calls keep the later time: move an existing row forward only; else insert, and when
         // another call inserted first, move that one forward.
-        if (await ForwardAsync(user.Id, at, cancellationToken).ConfigureAwait(false) > 0) return NoContent();
+        if (await database.NotificationsSeen.Where(row => row.UserId == userId)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.SeenAt, row => row.SeenAt < at ? at : row.SeenAt), cancellationToken)
+                .ConfigureAwait(false) > 0) return;
         try
         {
-            database.NotificationsSeen.Add(new NotificationSeen { UserId = user.Id, SeenAt = at });
+            database.NotificationsSeen.Add(new NotificationSeen { UserId = userId, SeenAt = at });
             await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (DbUpdateException error) when (error.InnerException is SqliteException { SqliteErrorCode: 19 })
         {
             database.ChangeTracker.Clear();
-            await ForwardAsync(user.Id, at, cancellationToken).ConfigureAwait(false);
+            await database.NotificationsSeen.Where(row => row.UserId == userId)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.SeenAt, row => row.SeenAt < at ? at : row.SeenAt), cancellationToken)
+                .ConfigureAwait(false);
         }
-
-        return NoContent();
     }
 
-    /// <summary>Moves the user's seen time to <paramref name="at"/> when it is later; the rows matched (0 when there is none).</summary>
-    private Task<int> ForwardAsync(Guid userId, DateTime at, CancellationToken cancellationToken) =>
-        database.NotificationsSeen.Where(row => row.UserId == userId)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.SeenAt, row => row.SeenAt < at ? at : row.SeenAt), cancellationToken);
+    /// <summary>Moves one row's read time to <paramref name="at"/> when it is later, or writes it; as <see cref="ForwardAsync"/>.</summary>
+    private async Task ForwardReadAsync(Guid userId, string key, DateTime at, CancellationToken cancellationToken)
+    {
+        if (await database.NotificationReads.Where(row => row.UserId == userId && row.Key == key)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ReadAt, row => row.ReadAt < at ? at : row.ReadAt), cancellationToken)
+                .ConfigureAwait(false) > 0) return;
+        try
+        {
+            database.NotificationReads.Add(new NotificationRead { UserId = userId, Key = key, ReadAt = at });
+            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateException error) when (error.InnerException is SqliteException { SqliteErrorCode: 19 })
+        {
+            database.ChangeTracker.Clear();
+            await database.NotificationReads.Where(row => row.UserId == userId && row.Key == key)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.ReadAt, row => row.ReadAt < at ? at : row.ReadAt), cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
 
     /// <summary>The user's New Releases as Home reads them (the same cached answer), or none when they cannot be read now.</summary>
     private async Task<IReadOnlyList<NewReleaseCard>> ReleasesAsync(User user, CancellationToken cancellationToken)

@@ -23,9 +23,9 @@ internal static class NotificationsScenarios
     {
         await RunCoreAsync(address, dbPath, libraryId, movieLibrary, privateLibrary, viewer, blocked, other, shown, hidden, missing, missingMovie, items, libraryOf);
         await MessagesAsync(address, dbPath, libraryId, viewer, blocked, other, missing);
-        Console.WriteLine("PASS: notification messages (nm) over authenticated HTTP: Needs Attention read from the queue (a blocked import dated by its import_blocked record, a failed one by when it failed, a stalled one by when it stalled; not import turned off, not a retried failure; one row per grab) seen by the person who asked for the download, by the person who added the title (automation's grab) and by administrators, not by another user or an administrator without the library; a condition's System row (restart pending) written when first found and new, held with the same date and not new again after Seen, new once more after 30 days, and deleted when it clears; a person's Trakt row (Phase 14's) draws the link glyph");
+        Console.WriteLine("PASS: notification messages (nm) over authenticated HTTP: Needs Attention read from the queue (a blocked import dated by its import_blocked record, a failed one by when it failed, a stalled one by when it stalled; not import turned off, not a retried failure; one row per grab) seen by the person who asked for the download, by the person who added the title (automation's grab) and by administrators, not by another user or an administrator without the library; a condition's System row (restart pending) written when first found and new, held with the same date and not new again after Seen, new once more after 30 days, and deleted when it clears; Trakt's rows (Phase 14's) draw the link glyph, each with its code; a Needs Attention row read by one person stays unread for an administrator");
 
-        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Seen (through the list's own asOf: a row written after it stays new, to the tick, never back, a time to come counts as now; concurrent first calls all 204 with one row), one row per key (System replaced and new again, one older than 30 days written again kept, Available not repeated, dropped by a grab by its key even when already gone), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
+        Console.WriteLine("PASS: notifications (nb.1) over authenticated HTTP: New Releases aired in the last 30 days read at list time (an older one left out), Ready to Watch, Available and System written through the store, administrators only for Available and shared System, a System row for one person seen by that person alone, a System row's Settings section or in-app route (any other route refused), library and item access, Mark All as Read (through the list's own asOf: a row written after it stays new, to the tick, never back, a time to come counts as now; concurrent first calls all 204 with one row), per-row read state (a New Release and a System row read by id alone, the count following, per user, through the list's asOf to the tick and never back, unread again when written again, concurrent first reads one row, Mark All dropping the reads it covers, a read older than 30 days pruned, too many or overlong ids refused, opening the list reading nothing), one row per key (System replaced and new again, one older than 30 days written again kept, Available not repeated, dropped by a grab by its key even when already gone), an Available row's own episode or movie placeholder (gone, made again, not readable), the 30-day prune and the 50-row cap");
     }
 
     private static async Task RunCoreAsync(string address, string dbPath, Guid libraryId, Guid movieLibrary, Guid privateLibrary, User viewer, User blocked,
@@ -35,8 +35,8 @@ internal static class NotificationsScenarios
         using var anonymous = new HttpClient { BaseAddress = new Uri(address) };
         using (var refused = await anonymous.GetAsync("/JellyfinMod/Notifications"))
             Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous list gets 401");
-        using (var refused = await anonymous.PostAsync("/JellyfinMod/Notifications/Seen", null))
-            Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous Seen gets 401");
+        using (var refused = await anonymous.PostAsync("/JellyfinMod/Notifications/Read", null))
+            Assert(refused.StatusCode == HttpStatusCode.Unauthorized, "An anonymous Read gets 401");
 
         HttpClient Client(User user, bool admin)
         {
@@ -55,11 +55,21 @@ internal static class NotificationsScenarios
             return JsonDocument.Parse(body).RootElement.Clone();
         }
 
+        // Mark All as Read (nm read state): Read with no body, as the panel's head button sends it.
         async Task Seen(User user, string? asOf = null)
         {
             using var client = Client(user, false);
-            using var response = await client.PostAsync("/JellyfinMod/Notifications/Seen" + (asOf is null ? "" : "?asOf=" + Uri.EscapeDataString(asOf)), null);
-            Assert(response.StatusCode == HttpStatusCode.NoContent, $"Seen answers 204: {(int)response.StatusCode}");
+            using var response = await client.PostAsync("/JellyfinMod/Notifications/Read" + (asOf is null ? "" : "?asOf=" + Uri.EscapeDataString(asOf)), null);
+            Assert(response.StatusCode == HttpStatusCode.NoContent, $"Mark All answers 204: {(int)response.StatusCode}");
+        }
+
+        // One or more rows read: opened, their button, their Mark as Read.
+        async Task<HttpStatusCode> ReadRows(User user, IEnumerable<string> ids, string? asOf = null)
+        {
+            using var client = Client(user, false);
+            using var content = new StringContent(JsonSerializer.Serialize(new { ids }), System.Text.Encoding.UTF8, "application/json");
+            using var response = await client.PostAsync("/JellyfinMod/Notifications/Read" + (asOf is null ? "" : "?asOf=" + Uri.EscapeDataString(asOf)), content);
+            return response.StatusCode;
         }
 
         async Task<DateTime?> SeenAt(User user)
@@ -86,9 +96,17 @@ internal static class NotificationsScenarios
         Assert(recent.Length > 0 && aired[false].Any(), $"The fixture holds a card aired in the last 30 days and an older one: {cards}");
         Assert(!listed.Intersect(aired[false]).Any(), $"A release aired more than 30 days ago is not listed: {first} (cards {cards})");
         Assert(listed.SequenceEqual(recent) &&
-            releases.All(row => row.GetProperty("isNew").GetBoolean() && row.GetProperty("release").GetProperty("seriesName").GetString() == row.GetProperty("title").GetString()) &&
-            first.GetProperty("newCount").GetInt32() == first.GetProperty("items").GetArrayLength(),
+            releases.All(row => row.GetProperty("unread").GetBoolean() && row.GetProperty("release").GetProperty("seriesName").GetString() == row.GetProperty("title").GetString()) &&
+            first.GetProperty("unreadCount").GetInt32() == first.GetProperty("items").GetArrayLength(),
             $"The list holds the cards of the viewer's New Releases aired in the last 30 days, each with its card, all new before the list was ever opened: {first} (cards {cards})");
+
+        // A New Release row read by its id (nm read state): that row only, and opening the list reads nothing.
+        var releaseId = releases[0].GetProperty("id").GetString()!;
+        Assert(await ReadRows(viewer, [releaseId], first.GetProperty("asOf").GetString()) == HttpStatusCode.NoContent, "Reading a row answers 204");
+        var afterRelease = await List(viewer);
+        Assert(afterRelease.GetProperty("items").EnumerateArray().All(row => row.GetProperty("unread").GetBoolean() == (row.GetProperty("id").GetString() != releaseId)) &&
+            afterRelease.GetProperty("unreadCount").GetInt32() == first.GetProperty("unreadCount").GetInt32() - 1,
+            $"Reading one New Release row reads that row alone, and the count follows: {afterRelease}");
 
         // The stored kinds, written through the plugin's own store.
         Guid entryId = Guid.NewGuid(), episodeId = Guid.NewGuid(), hiddenEntry = Guid.NewGuid(), hiddenEpisode = Guid.NewGuid(), grab = Guid.NewGuid();
@@ -156,7 +174,7 @@ internal static class NotificationsScenarios
             $"A user who is not an administrator sees Ready to Watch for what they may see, and no Available or System: {plain}");
         var readyRow = plain.GetProperty("items").EnumerateArray().Single(row => row.GetProperty("type").GetString() == "ready");
         Assert(Guid.Parse(readyRow.GetProperty("itemId").GetString()!) == shown.Id && readyRow.GetProperty("itemType").GetString() == "Episode" &&
-            readyRow.GetProperty("isNew").GetBoolean() && readyRow.GetProperty("imageType").GetString() == "Backdrop",
+            readyRow.GetProperty("unread").GetBoolean() && readyRow.GetProperty("imageType").GetString() == "Backdrop",
             $"The Ready row names its item, its kind and its picture (an episode without a still shows its series' backdrop): {readyRow}");
         var admin = await List(viewer, admin: true);
         Assert(Types(admin).Count(type => type == "ready") == 1 && Types(admin).Contains("available") && Types(admin).Contains("system"),
@@ -167,13 +185,13 @@ internal static class NotificationsScenarios
 
         await Seen(viewer);
         var seen = await List(viewer, admin: true);
-        Assert(seen.GetProperty("newCount").GetInt32() == 0 && seen.GetProperty("items").EnumerateArray().All(row => !row.GetProperty("isNew").GetBoolean()),
+        Assert(seen.GetProperty("unreadCount").GetInt32() == 0 && seen.GetProperty("items").EnumerateArray().All(row => !row.GetProperty("unread").GetBoolean()),
             $"After Seen nothing is new for that user: {seen}");
-        Assert((await List(blocked, admin: true)).GetProperty("newCount").GetInt32() > 0, "Seen is per user");
+        Assert((await List(blocked, admin: true)).GetProperty("unreadCount").GetInt32() > 0, "Seen is per user");
         await using (var database = new ModDbContext(dbPath))
             await NotificationStore.SystemAsync(database, "nb-test", "JellyfinMod NB System", "Again", "trakt");
         var again = await List(viewer, admin: true);
-        Assert(again.GetProperty("newCount").GetInt32() == 1 && again.GetProperty("items")[0].GetProperty("type").GetString() == "system",
+        Assert(again.GetProperty("unreadCount").GetInt32() == 1 && again.GetProperty("items")[0].GetProperty("type").GetString() == "system",
             $"A System row written again with its key is new again, at the top: {again}");
 
         // The same System key shared and for two people: three rows, each person's seen by that person alone (administrator or not)
@@ -192,24 +210,24 @@ internal static class NotificationsScenarios
         }
 
         var mine = await List(viewer);
-        Assert(Systems(mine).SequenceEqual(["Viewer"]) && mine.GetProperty("newCount").GetInt32() == 1,
+        Assert(Systems(mine).SequenceEqual(["Viewer"]) && mine.GetProperty("unreadCount").GetInt32() == 1,
             $"A person who is not an administrator sees their own System row alone, counted as new: {mine}");
         Assert(Systems(await List(blocked)).SequenceEqual(["Blocked"]), "Another person sees their own row of the key alone");
         var bystander = await List(other, admin: true);
-        Assert(Systems(bystander).SequenceEqual(["Shared"]) && bystander.GetProperty("newCount").GetInt32() == 1,
+        Assert(Systems(bystander).SequenceEqual(["Shared"]) && bystander.GetProperty("unreadCount").GetInt32() == 1,
             $"An administrator a row is not for sees the shared row alone: {bystander}");
         Assert(Systems(await List(viewer, admin: true)).SequenceEqual(["Shared", "Viewer"]), "An administrator sees the shared row and their own");
 
         await Seen(viewer);
         await Seen(blocked);
         await Seen(other);
-        Assert((await List(viewer)).GetProperty("newCount").GetInt32() == 0, "Seen covers a person's own System row");
+        Assert((await List(viewer)).GetProperty("unreadCount").GetInt32() == 0, "Seen covers a person's own System row");
         await using (var database = new ModDbContext(dbPath))
             await NotificationStore.SystemAsync(database, "nb-person", "JellyfinMod NB Person Viewer Again", "", "trakt", viewer.Id);
         mine = await List(viewer, admin: true);
-        Assert(Systems(mine).SequenceEqual(["Shared", "Viewer Again"]) && mine.GetProperty("newCount").GetInt32() == 1 &&
+        Assert(Systems(mine).SequenceEqual(["Shared", "Viewer Again"]) && mine.GetProperty("unreadCount").GetInt32() == 1 &&
             mine.GetProperty("items")[0].GetProperty("title").GetString() == "JellyfinMod NB Person Viewer Again" &&
-            (await List(blocked)).GetProperty("newCount").GetInt32() == 0 && (await List(other, admin: true)).GetProperty("newCount").GetInt32() == 0,
+            (await List(blocked)).GetProperty("unreadCount").GetInt32() == 0 && (await List(other, admin: true)).GetProperty("unreadCount").GetInt32() == 0,
             $"One person's System row written again replaces it and is new again for that person only: {mine}");
 
         // A System row opens its Settings section, or an in-app route given instead; nothing else is accepted as a route.
@@ -238,7 +256,7 @@ internal static class NotificationsScenarios
         var routed = (await List(viewer)).GetProperty("items").EnumerateArray().Single(row => row.GetProperty("type").GetString() == "system");
         var sectioned = (await List(other, admin: true)).GetProperty("items").EnumerateArray()
             .First(row => row.GetProperty("title").GetString() == "JellyfinMod NB Person Shared");
-        Assert(Text(routed, "href") == "#/catalog/trakt" && Text(routed, "section") == "trakt" && Text(sectioned, "section") == "trakt" &&
+        Assert(Text(routed, "href") == "#/catalog/trakt" && Text(routed, "section") == "trakt" && Text(sectioned, "section") == "trakt" && Text(routed, "code") == "nb-person" &&
             Text(sectioned, "href") is null, $"The list returns a row's route and keeps the section of a row without one: {routed} {sectioned}");
 
         // Seen through the list the user was shown (Codex review of nb, P2 2): the list's asOf goes back with Seen, so a row written
@@ -252,14 +270,14 @@ internal static class NotificationsScenarios
         Assert(shownAt.Kind == DateTimeKind.Utc && (await SeenAt(viewer))?.Ticks == shownAt.Ticks, $"Seen keeps the list's own time to the tick: {asOf} {await SeenAt(viewer):O}");
         var later = await List(viewer, admin: true);
         var laterRows = later.GetProperty("items").EnumerateArray().ToArray();
-        Assert(later.GetProperty("newCount").GetInt32() == 1 && laterRows.Single(row => row.GetProperty("isNew").GetBoolean()).GetProperty("title").GetString() == "JellyfinMod NB Later" &&
-            shownList.GetProperty("items").EnumerateArray().All(row => laterRows.Any(now => now.GetProperty("id").GetString() == row.GetProperty("id").GetString() && !now.GetProperty("isNew").GetBoolean())),
+        Assert(later.GetProperty("unreadCount").GetInt32() == 1 && laterRows.Single(row => row.GetProperty("unread").GetBoolean()).GetProperty("title").GetString() == "JellyfinMod NB Later" &&
+            shownList.GetProperty("items").EnumerateArray().All(row => laterRows.Any(now => now.GetProperty("id").GetString() == row.GetProperty("id").GetString() && !now.GetProperty("unread").GetBoolean())),
             $"A row written after the list the user was shown is still new after Seen, and every row of that list is not: {later}");
         await Seen(viewer, shownAt.AddMinutes(-10).ToString("O", CultureInfo.InvariantCulture));
-        Assert((await SeenAt(viewer))?.Ticks == shownAt.Ticks && (await List(viewer, admin: true)).GetProperty("newCount").GetInt32() == 1,
+        Assert((await SeenAt(viewer))?.Ticks == shownAt.Ticks && (await List(viewer, admin: true)).GetProperty("unreadCount").GetInt32() == 1,
             "An older list's Seen never moves the seen time back");
         await Seen(viewer, DateTime.UtcNow.AddDays(1).ToString("O", CultureInfo.InvariantCulture));
-        Assert((await SeenAt(viewer)) is { } clamped && clamped <= DateTime.UtcNow && (await List(viewer, admin: true)).GetProperty("newCount").GetInt32() == 0,
+        Assert((await SeenAt(viewer)) is { } clamped && clamped <= DateTime.UtcNow && (await List(viewer, admin: true)).GetProperty("unreadCount").GetInt32() == 0,
             "A Seen time still to come counts as now");
 
         // Two devices opening the list at once for the first time (P3 4): every call answers 204 and the user keeps one seen row.
@@ -268,7 +286,7 @@ internal static class NotificationsScenarios
             await using (var database = new ModDbContext(dbPath))
                 await database.NotificationsSeen.Where(row => row.UserId == other.Id).ExecuteDeleteAsync();
             var clients = Enumerable.Range(0, 8).Select(_ => Client(other, false)).ToArray();
-            var answers = await Task.WhenAll(clients.Select(client => client.PostAsync("/JellyfinMod/Notifications/Seen", null)));
+            var answers = await Task.WhenAll(clients.Select(client => client.PostAsync("/JellyfinMod/Notifications/Read", null)));
             Assert(answers.All(answer => answer.StatusCode == HttpStatusCode.NoContent),
                 $"Concurrent first Seen calls all answer 204: {string.Join(", ", answers.Select(answer => (int)answer.StatusCode))}");
             foreach (var answer in answers) answer.Dispose();
@@ -276,6 +294,65 @@ internal static class NotificationsScenarios
             await using (var database = new ModDbContext(dbPath))
                 Assert(await database.NotificationsSeen.CountAsync(row => row.UserId == other.Id) == 1, "Concurrent first Seen calls keep one seen row");
         }
+
+        // Per-row read state (nm, the user 2026-12-04): Read with ids reads those rows only, through the shown list's asOf, never
+        // back, per user; a row written again is unread again; Mark All drops the rows' own reads it covers; a read older than 30
+        // days is pruned; too many ids or an overlong one is refused.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await NotificationStore.SystemAsync(database, "nb-read-a", "JellyfinMod NB Read A", "", "trakt");
+            await NotificationStore.SystemAsync(database, "nb-read-b", "JellyfinMod NB Read B", "", "trakt");
+        }
+
+        static JsonElement RowOf(JsonElement list, string title) => list.GetProperty("items").EnumerateArray().Single(row => row.GetProperty("title").GetString() == title);
+        static bool Unread(JsonElement list, string title) => RowOf(list, title).GetProperty("unread").GetBoolean();
+        var readList = await List(viewer, admin: true);
+        var readA = RowOf(readList, "JellyfinMod NB Read A").GetProperty("id").GetString()!;
+        var readAsOf = readList.GetProperty("asOf").GetString()!;
+        Assert(readList.GetProperty("unreadCount").GetInt32() == 2 && Unread(readList, "JellyfinMod NB Read A") && Unread(readList, "JellyfinMod NB Read B") &&
+            RowOf(readList, "JellyfinMod NB Read A").GetProperty("code").GetString() == "nb-read-a",
+            $"Two rows written after Mark All are unread, each with its code: {readList}");
+        Assert(await ReadRows(viewer, [readA], readAsOf) == HttpStatusCode.NoContent, "Reading a System row answers 204");
+        var afterOne = await List(viewer, admin: true);
+        Assert(!Unread(afterOne, "JellyfinMod NB Read A") && Unread(afterOne, "JellyfinMod NB Read B") && afterOne.GetProperty("unreadCount").GetInt32() == 1,
+            $"Reading one row reads that row alone, and the count follows: {afterOne}");
+        Assert(Unread(await List(other, admin: true), "JellyfinMod NB Read A"), "A read is the reader's own");
+        var readAt = DateTime.Parse(readAsOf, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        Assert(await ReadRows(viewer, [readA], readAt.AddMinutes(-10).ToString("O", CultureInfo.InvariantCulture)) == HttpStatusCode.NoContent, "An older read answers 204");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var kept = await database.NotificationReads.AsNoTracking().SingleAsync(row => row.UserId == viewer.Id && row.Key == readA);
+            Assert(kept.ReadAt.Ticks == readAt.Ticks, $"A row's read keeps the shown list's time to the tick and never moves back: {kept.ReadAt:O} {readAsOf}");
+            await NotificationStore.SystemAsync(database, "nb-read-a", "JellyfinMod NB Read A", "Written again", "trakt");
+        }
+
+        var rewritten = await List(viewer, admin: true);
+        Assert(Unread(rewritten, "JellyfinMod NB Read A") && RowOf(rewritten, "JellyfinMod NB Read A").GetProperty("id").GetString() == readA,
+            $"A read row written again is unread again: {rewritten}");
+        Assert(await ReadRows(viewer, Enumerable.Range(0, 101).Select(index => "nb-" + index)) == HttpStatusCode.BadRequest &&
+            await ReadRows(viewer, [new string('x', 201)]) == HttpStatusCode.BadRequest, "Too many ids, or an overlong one, are refused");
+        for (var round = 0; round < 5; round++)
+        {
+            await using (var database = new ModDbContext(dbPath))
+                await database.NotificationReads.Where(row => row.UserId == other.Id).ExecuteDeleteAsync();
+            var codes = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => ReadRows(other, [readA])));
+            Assert(codes.All(code => code == HttpStatusCode.NoContent), $"Concurrent first reads of one row all answer 204: {string.Join(", ", codes)}");
+            await using (var database = new ModDbContext(dbPath))
+                Assert(await database.NotificationReads.CountAsync(row => row.UserId == other.Id && row.Key == readA) == 1, "Concurrent first reads keep one read");
+        }
+
+        await Seen(viewer);
+        await using (var database = new ModDbContext(dbPath))
+        {
+            Assert(!await database.NotificationReads.AnyAsync(row => row.UserId == viewer.Id), "Mark All drops the rows' own reads it covers");
+            database.NotificationReads.Add(new NotificationRead { UserId = viewer.Id, Key = "nb-read-old", ReadAt = DateTime.UtcNow.AddDays(-31) });
+            await database.SaveChangesAsync();
+            await NotificationStore.SystemAsync(database, "nb-read-b", "JellyfinMod NB Read B", "Prune", "trakt");
+            Assert(!await database.NotificationReads.AnyAsync(row => row.Key == "nb-read-old"), "A read older than 30 days is pruned with the rows");
+        }
+
+        Assert((await List(viewer, admin: true)).GetProperty("items").EnumerateArray().Count(row => row.GetProperty("unread").GetBoolean()) == 1,
+            "After Mark All only the row written since is unread");
 
         // A System row whose key is older than 30 days, written again, is kept as a new row (P2 3), not deleted by the prune.
         await using (var database = new ModDbContext(dbPath))
@@ -297,7 +374,7 @@ internal static class NotificationsScenarios
         }
 
         Assert((await List(viewer, admin: true)).GetProperty("items").EnumerateArray().Any(row => row.GetProperty("title").GetString() == "JellyfinMod NB Stale Again" &&
-            row.GetProperty("isNew").GetBoolean()), "The refreshed System row is listed as new");
+            row.GetProperty("unread").GetBoolean()), "The refreshed System row is listed as new");
 
         // A grab admitted for the title drops its Available row (P2 1): by its key, outside the grab's own save, so a row another
         // writer deleted first (here after the grab's context read it) is no error and the grab's own rows are still saved.
@@ -392,6 +469,7 @@ internal static class NotificationsScenarios
         {
             database.Notifications.RemoveRange(database.Notifications);
             database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
+            database.NotificationReads.RemoveRange(database.NotificationReads);
             database.Episodes.RemoveRange(database.Episodes.Where(episode => episode.EntryId == entryId || episode.EntryId == hiddenEntry ||
                 episode.EntryId == seriesEntry));
             database.Entries.RemoveRange(database.Entries.Where(entry => entry.Id == entryId || entry.Id == hiddenEntry || entry.Id == seriesEntry ||
@@ -494,7 +572,7 @@ internal static class NotificationsScenarios
         var failed = rows.Single(row => row.GetProperty("id").GetString() == "attention:" + failedOp.ToString("N"));
         Assert(stopped.GetProperty("detail").GetString() == "S3:E5 · Stopped: The library folder cannot be written." && Text(stopped, "alert") == "Stopped:" &&
             Text(stopped, "mark") == "failed" && stopped.GetProperty("title").GetString() == "JellyfinMod NM Stopped" &&
-            Math.Abs((stopped.GetProperty("createdAt").GetDateTime().ToUniversalTime() - blockedAt).TotalSeconds) < 1 && stopped.GetProperty("isNew").GetBoolean() &&
+            Math.Abs((stopped.GetProperty("createdAt").GetDateTime().ToUniversalTime() - blockedAt).TotalSeconds) < 1 && stopped.GetProperty("unread").GetBoolean() &&
             Text(stopped, "entryId") is not null && Text(stopped, "itemId") is not null,
             $"A blocked download says why in the queue's words, marked failed, dated by its newest import_blocked record: {stopped}");
         Assert(failed.GetProperty("detail").GetString() == "S3:E6 · Failed: The download client no longer has this torrent." && Text(failed, "alert") == "Failed:" &&
@@ -512,6 +590,19 @@ internal static class NotificationsScenarios
         Assert(Of(await List(viewer), "attention").All(row => Text(row, "id") != "attention:" + addedOp.ToString("N")),
             "A user who neither added the title nor asked for its download does not see it");
         Assert(Of(await List(viewer, admin: true), "attention").Length == 4, "An administrator sees every stopped download");
+        // A Needs Attention row read by one person (nm read state) stays unread for everyone else.
+        var attentionId = "attention:" + addedOp.ToString("N");
+        using (var client = new HttpClient { BaseAddress = new Uri(address) })
+        {
+            client.DefaultRequestHeaders.Add("X-Smoke-User", other.Id.ToString());
+            using var content = new StringContent(JsonSerializer.Serialize(new { ids = new[] { attentionId } }), System.Text.Encoding.UTF8, "application/json");
+            using var answer = await client.PostAsync("/JellyfinMod/Notifications/Read", content);
+            Assert(answer.StatusCode == HttpStatusCode.NoContent, $"Reading a Needs Attention row answers 204: {(int)answer.StatusCode}");
+        }
+
+        static bool UnreadOf(JsonElement list, string id) => Of(list, "attention").Single(row => Text(row, "id") == id).GetProperty("unread").GetBoolean();
+        Assert(!UnreadOf(await List(other), attentionId) && UnreadOf(await List(viewer, admin: true), attentionId),
+            "A Needs Attention row read by the person who added the title stays unread for an administrator");
         Assert(Of(await List(blocked, admin: true), "attention").Length == 0, "An administrator without the library sees none");
         Assert(Of(await List(blocked), "attention").Length == 0, "A user who asked for none sees none");
 
@@ -521,18 +612,18 @@ internal static class NotificationsScenarios
         Assert(Restart(await List(viewer, admin: true)) is null, "No restart row while none is pending");
         PendingRestart = true;
         var first = Restart(await List(viewer, admin: true));
-        Assert(first is { } found && found.GetProperty("isNew").GetBoolean() && Text(found, "href") == "#/dashboard" && Text(found, "icon") == "refresh",
+        Assert(first is { } found && found.GetProperty("unread").GetBoolean() && Text(found, "href") == "#/dashboard" && Text(found, "icon") == "refresh",
             $"A pending restart writes its row, new, opening the Dashboard: {first}");
         Assert(Restart(await List(viewer)) is null, "A user who is not an administrator does not see it");
         using (var client = new HttpClient { BaseAddress = new Uri(address) })
         {
             client.DefaultRequestHeaders.Add("X-Smoke-User", viewer.Id.ToString());
-            (await client.PostAsync("/JellyfinMod/Notifications/Seen", null)).Dispose();
+            (await client.PostAsync("/JellyfinMod/Notifications/Read", null)).Dispose();
         }
 
         var held = Restart(await List(viewer, admin: true));
         Assert(held is { } kept && Text(kept, "id") == Text(first!.Value, "id") && kept.GetProperty("createdAt").GetDateTime() == first.Value.GetProperty("createdAt").GetDateTime() &&
-            !kept.GetProperty("isNew").GetBoolean(), $"While it holds the row stays, dated when it was first found, and is not new again: {held}");
+            !kept.GetProperty("unread").GetBoolean(), $"While it holds the row stays, dated when it was first found, and is not new again: {held}");
         await using (var database = new ModDbContext(dbPath))
         {
             var row = await database.Notifications.SingleAsync(value => value.Key == "system:condition.restart");
@@ -541,14 +632,14 @@ internal static class NotificationsScenarios
         }
 
         var again = Restart(await List(viewer, admin: true));
-        Assert(again is { } renewed && renewed.GetProperty("isNew").GetBoolean() &&
+        Assert(again is { } renewed && renewed.GetProperty("unread").GetBoolean() &&
             DateTime.UtcNow - renewed.GetProperty("createdAt").GetDateTime().ToUniversalTime() < TimeSpan.FromMinutes(1),
             $"A condition still there after the 30 days kept is dated again and new once more: {again}");
         PendingRestart = false;
         Assert(Restart(await List(viewer, admin: true)) is null, "The row goes when the condition clears");
 
-        // Phase 14's Trakt rows, written the way TraktAccounts writes them: a person's sign-in row draws the link glyph, the
-        // administrators' Trakt rows the gear.
+        // Phase 14's Trakt rows, written the way TraktAccounts writes them: the person's sign-in row and the administrators' Trakt
+        // rows all draw the link glyph (the approved read-state mockup), each with its code.
         await using (var database = new ModDbContext(dbPath))
         {
             await NotificationStore.SystemAsync(database, "trakt", "JellyfinMod NM Trakt Person", "", userId: viewer.Id, href: "#/catalog/trakt");
@@ -557,8 +648,9 @@ internal static class NotificationsScenarios
 
         JsonElement TraktRow(JsonElement list, string title) => Of(list, "system").Single(row => row.GetProperty("title").GetString() == title);
         var traktList = await List(viewer, admin: true);
-        Assert(Text(TraktRow(traktList, "JellyfinMod NM Trakt Person"), "icon") == "link" && Text(TraktRow(traktList, "JellyfinMod NM Trakt Admins"), "icon") is null,
-            $"A person's Trakt row draws the link glyph and the administrators' Trakt rows the gear: {traktList}");
+        Assert(Text(TraktRow(traktList, "JellyfinMod NM Trakt Person"), "icon") == "link" && Text(TraktRow(traktList, "JellyfinMod NM Trakt Admins"), "icon") == "link" &&
+            Text(TraktRow(traktList, "JellyfinMod NM Trakt Person"), "code") == "trakt" && Text(TraktRow(traktList, "JellyfinMod NM Trakt Admins"), "code") == "trakt-stock-on",
+            $"Trakt's rows draw the link glyph, each with its code (a person's without the person): {traktList}");
         await using (var database = new ModDbContext(dbPath))
         {
             Assert(!await database.Notifications.AnyAsync(row => row.Key == "system:condition.restart"), "A cleared condition's row is deleted");
@@ -568,6 +660,7 @@ internal static class NotificationsScenarios
             database.GrabOperations.RemoveRange(database.GrabOperations.Where(row => row.EntryId == entryId || row.EntryId == addedEntry));
             database.Notifications.RemoveRange(database.Notifications);
             database.NotificationsSeen.RemoveRange(database.NotificationsSeen);
+            database.NotificationReads.RemoveRange(database.NotificationReads);
             database.Episodes.RemoveRange(database.Episodes.Where(row => row.EntryId == entryId));
             database.Entries.RemoveRange(database.Entries.Where(row => row.Id == entryId || row.Id == addedEntry));
             await database.SaveChangesAsync();

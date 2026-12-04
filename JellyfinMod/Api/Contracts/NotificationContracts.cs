@@ -3,17 +3,18 @@ using System.Text.Json.Serialization;
 namespace JellyfinMod.Api.Contracts;
 
 /// <summary>
-/// The notifications bar's list (nb.1): the newest rows, at most 50, and how many are new. <c>asOf</c> is the server's time the list
-/// was read at (UTC); the client sends it back with <c>Seen</c>, so a row written after this list is still new (Codex review of nb, P2 2).
+/// The notifications bar's list (nb.1): the newest rows, at most 50, and how many are unread. <c>asOf</c> is the server's time the
+/// list was read at (UTC); the client sends it back with <c>Read</c>, so a row written after this list stays unread (Codex review of
+/// nb, P2 2).
 /// </summary>
 public sealed record NotificationsResult(
-    [property: JsonPropertyName("newCount")] int NewCount,
+    [property: JsonPropertyName("unreadCount")] int UnreadCount,
     [property: JsonPropertyName("items")] IReadOnlyList<NotificationRow> Items,
     [property: JsonPropertyName("asOf")] DateTime AsOf);
 
 /// <summary>
-/// One row. <c>type</c> is <c>release</c>, <c>available</c>, <c>ready</c>, <c>system</c> or <c>attention</c>; <c>isNew</c> while it is newer than the
-/// user's last opening of the list. A <c>release</c> row carries its New Releases card (<c>release</c>), from which the client draws
+/// One row. <c>type</c> is <c>release</c>, <c>available</c>, <c>ready</c>, <c>system</c> or <c>attention</c>; <c>unread</c> until the user
+/// reads it (nm read state: opened, its button, its Mark as Read or Mark All as Read), and again when it is written again. A <c>release</c> row carries its New Releases card (<c>release</c>), from which the client draws
 /// its line and its link as the New Releases page does. <c>imageItemId</c> and <c>imageType</c> name the row's 16:9 picture.
 /// </summary>
 public sealed record NotificationRow(
@@ -22,7 +23,7 @@ public sealed record NotificationRow(
     [property: JsonPropertyName("title")] string Title,
     [property: JsonPropertyName("detail")] string Detail,
     [property: JsonPropertyName("createdAt")] DateTime CreatedAt,
-    [property: JsonPropertyName("isNew")] bool IsNew)
+    [property: JsonPropertyName("unread")] bool Unread)
 {
     /// <summary>The Jellyfin item Play plays or the row opens (the episode, the movie), if any.</summary>
     [JsonPropertyName("itemId"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -68,7 +69,17 @@ public sealed record NotificationRow(
     [JsonPropertyName("icon"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Icon { get; init; }
 
+    /// <summary>
+    /// A System row's code, its key without the person (<c>condition.client</c>, <c>condition.indexers</c>, <c>trakt-app-refused</c>),
+    /// so the Settings section a row belongs to can repeat it.
+    /// </summary>
+    [JsonPropertyName("code"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
+
     /// <summary>A <c>release</c> row's New Releases card.</summary>
     [JsonPropertyName("release"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public NewReleaseCard? Release { get; init; }
 }
+
+/// <summary><c>POST Notifications/Read</c>'s body: the ids of the rows read; none, or no body, is Mark All as Read.</summary>
+public sealed record NotificationsReadRequest([property: JsonPropertyName("ids")] IReadOnlyList<string>? Ids);

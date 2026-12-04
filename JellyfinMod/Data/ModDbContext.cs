@@ -122,8 +122,11 @@ public class ModDbContext : DbContext
     /// <summary>Gets the notifications bar's stored rows, the last 30 days (2026-12-01, nb.1).</summary>
     public DbSet<Notification> Notifications => Set<Notification>();
 
-    /// <summary>Gets when each user last opened the notifications list (nb.1).</summary>
+    /// <summary>Gets when each user last pressed Mark All as Read (nb.1; until nm read state, when they last opened the list).</summary>
     public DbSet<NotificationSeen> NotificationsSeen => Set<NotificationSeen>();
+
+    /// <summary>Gets the rows each user has read (nm read state).</summary>
+    public DbSet<NotificationRead> NotificationReads => Set<NotificationRead>();
 
     /// <summary>Gets each person's own Trakt sign-in and options (Phase 14, D186); the tokens are in the secret store.</summary>
     public DbSet<TraktAccount> TraktAccounts => Set<TraktAccount>();
@@ -467,6 +470,12 @@ public class ModDbContext : DbContext
         {
             e.ToTable("NotificationsSeen");
             e.HasKey(x => x.UserId);
+        });
+        b.Entity<NotificationRead>(e =>
+        {
+            e.HasKey(x => new { x.UserId, x.Key });
+            e.Property(x => x.Key).HasMaxLength(200);
+            e.HasIndex(x => x.ReadAt);
         });
         b.Entity<TraktAccount>(e =>
         {

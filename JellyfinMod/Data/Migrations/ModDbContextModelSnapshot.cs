@@ -1519,6 +1519,25 @@ namespace JellyfinMod.Data.Migrations
                     b.ToTable("Notifications");
                 });
 
+            modelBuilder.Entity("JellyfinMod.Data.NotificationRead", b =>
+                {
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Key")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("ReadAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("UserId", "Key");
+
+                    b.HasIndex("ReadAt");
+
+                    b.ToTable("NotificationReads");
+                });
+
             modelBuilder.Entity("JellyfinMod.Data.NotificationSeen", b =>
                 {
                     b.Property<Guid>("UserId")
