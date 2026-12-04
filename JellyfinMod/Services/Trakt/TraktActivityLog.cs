@@ -35,11 +35,12 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
 
     /// <summary>
     /// The end of a sync (Phase 14): with the export's additions (<c>to</c>, <c>sent</c>), every title of this person still waiting
-    /// from before it started reads sent when the diff sent it (failed when Trakt answered not found), else <see cref="OnTrakt"/>
-    /// (the diff had nothing to send for it: Trakt already has the play); a burst of more than 50 titles at once is one count row.
+    /// from before it started reads sent when the diff sent it (failed when Trakt answered not found), stays waiting while an instant
+    /// send holds it (<paramref name="held"/>), else <see cref="OnTrakt"/> (the diff had nothing to send for it: Trakt already has the
+    /// play); a burst of more than 50 titles at once is one count row.
     /// </summary>
     public Task SyncedAsync(Guid userId, DateTime started, IReadOnlySet<Guid> failed, IReadOnlyList<(BaseItem Item, DateTime At)> sent,
-        string direction = "to", string state = "sent") =>
+        string direction = "to", string state = "sent", Func<Guid, bool>? held = null) =>
         WriteAsync(async database =>
         {
             if (direction == "to" && state == "sent")
@@ -50,6 +51,7 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
                 var sentIds = sent.Select(pair => pair.Item.Id).ToHashSet();
                 foreach (var row in waiting)
                 {
+                    if (row.ItemId is { } heldId && !sentIds.Contains(heldId) && held?.Invoke(heldId) == true) continue;
                     row.State = row.ItemId is not { } id || !sentIds.Contains(id) ? OnTrakt : failed.Contains(id) ? "failed" : "sent";
                 }
             }

@@ -129,6 +129,12 @@ public sealed class TraktAccountController(
             }
         }, cancellationToken).ConfigureAwait(false);
         if (!found) return NotFound();
+        // Sending turned on with titles still waiting: the sync that sends them runs after the quiet time (it does not while off).
+        if ((request.SendWatches == true || request.SendMissing == true) && await activity.HasWaitingAsync(user.Id).ConfigureAwait(false))
+        {
+            await sync.ScheduleAsync(user.Id).ConfigureAwait(false);
+        }
+
         return await GetMe(cancellationToken).ConfigureAwait(false);
     }
 

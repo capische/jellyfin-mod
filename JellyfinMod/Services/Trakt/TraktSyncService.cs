@@ -322,7 +322,12 @@ public sealed class TraktSyncService(
             }
 
             // Waiting rows read sent only when the additions ran.
-            if (account.SendMissing) await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList()).ConfigureAwait(false);
+            // A title an instant send holds stays waiting: that send writes its row.
+            if (account.SendMissing)
+            {
+                await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList(),
+                    held: id => IsHeld(account.UserId, id)).ConfigureAwait(false);
+            }
             return (send.Count - failed.Count, null);
         }
         finally
