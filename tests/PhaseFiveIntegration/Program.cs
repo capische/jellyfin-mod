@@ -492,6 +492,15 @@ internal static partial class Phase5
         transmission.Torrents[hashA] = removedA!;
         await Tick();
         Assert((await ImportFor(dbPath, grabA)).State == ImportStates.Waiting, "Re-adding it again resumes the same operation");
+        // Importing turned off once the download completes: blocked with one event however many passes run (P5.I3, nm re-review P2).
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(2, importEnabled: false)), 200,
+            "Administrator turns importing off");
+        transmission.Progress(hashA, 1.0);
+        for (var index = 0; index < 4; index++) await Tick();
+        var offA = await ImportFor(dbPath, grabA);
+        Assert(offA.State == ImportStates.Blocked && offA.Reason == ImportReasons.ImportDisabled &&
+            await HistoryCount(dbPath, ids["movieA"], "import_blocked") == 3, "Importing turned off blocks a complete download once with one history event");
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(3)), 200, "Administrator turns importing back on");
 
         await ExpectAsync(admin.DeleteAsync($"/JellyfinMod/Entries/{ids["movieA"]}"), 409, "grab_active",
             "A title that is still downloading keeps its grab and cannot be removed");
@@ -574,7 +583,7 @@ internal static partial class Phase5
             "Once the plugin's effective goal is met, the library file is due");
         // Whole-review chunk 1, P2 4: the floor is raised above what the torrent has seeded. The goal met earlier no longer
         // counts: the library file is blocked again until the new goal is met, and lowering the floor frees it.
-        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(2, floorRatio: 5.0)), 200,
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(4, floorRatio: 5.0)), 200,
             "Administrator raises the seed floor");
         preview = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Retention/Preview"));
         var raised = PreviewItem(preview, completedA.BindingId!.Value);
@@ -584,7 +593,7 @@ internal static partial class Phase5
         await using (var database = new ModDbContext(dbPath))
             Assert((await database.SeedReleaseOperations.AsNoTracking().SingleAsync(value => value.ImportOperationId == completedA.Id)).GoalMetAt is null,
                 "The seed release forgets a goal that is no longer met");
-        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(3)), 200, "Administrator restores the floor");
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(5)), 200, "Administrator restores the floor");
         await Tick();
         preview = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Retention/Preview"));
         Assert(PreviewItem(preview, completedA.BindingId!.Value).GetProperty("state").GetString() == "due",
@@ -627,7 +636,7 @@ internal static partial class Phase5
             transmission.AfterGet = null;
             return Task.CompletedTask;
         };
-        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(4, seedRelease: true)), 200,
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(6, seedRelease: true)), 200,
             "Administrator turns seed release on");
         await WaitAsync(async () =>
         {
@@ -1155,7 +1164,7 @@ internal static partial class Phase5
             "A colliding name blocks as destination_collision and leaves the existing file untouched");
 
         // ================= I7 visibility and polling cost.
-        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(5, seedRelease: true, visible: true)), 200,
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Import", ImportSettings(7, seedRelease: true, visible: true)), 200,
             "Administrator lets users see the queue");
         var userQueue = Json.Parse(await ordinary.GetStringAsync("/JellyfinMod/Queue"));
         Assert(userQueue.GetProperty("items").GetArrayLength() > 0 && userQueue.GetProperty("items").EnumerateArray()
@@ -2174,9 +2183,9 @@ internal static partial class Phase5
     // ---------------------------------------------------------------- helpers
 
     private static object ImportSettings(int revision, string[]? extensions = null, bool seedRelease = false, bool visible = false,
-        double floorRatio = 1.0) => new
+        double floorRatio = 1.0, bool importEnabled = true) => new
     {
-        importEnabled = true, seedReleaseEnabled = seedRelease, seedFloorRatio = floorRatio, seedFloorHours = (int?)null, importPollSeconds = 1,
+        importEnabled, seedReleaseEnabled = seedRelease, seedFloorRatio = floorRatio, seedFloorHours = (int?)null, importPollSeconds = 1,
         videoExtensions = extensions ?? ["mkv", "mp4"], stalledAfterHours = 24, scanTimeoutMinutes = 10, queueVisibleToUsers = visible,
         revision
     };

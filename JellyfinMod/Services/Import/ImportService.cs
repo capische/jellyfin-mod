@@ -396,11 +396,12 @@ public sealed class ImportService(
         var changed = Observe(operation, torrent, settings);
         if (operation.State == ImportStates.Blocked)
         {
+            // Back in the client: a later stop for the same reason is a new event with its own History record and date (nm review P2).
+            // Only a missing torrent is resolved here; import turned off blocks again on this pass and keeps its one record (P5.I3).
+            if (operation.Reason == ImportReasons.TorrentMissing) operation.HistoryReason = null;
             operation.State = ImportStates.Waiting;
             operation.Reason = null;
             operation.Error = null;
-            // Back in the client: a later stop for the same reason is a new event with its own History record and date (nm review P2).
-            operation.HistoryReason = null;
             operation.UpdatedAt = Now;
             changed = true;
         }
