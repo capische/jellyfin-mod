@@ -65,7 +65,7 @@ public sealed record IntroDbTestDto(
 /// <summary>What Settings › TheIntroDB shows under its title and in Advanced.</summary>
 /// <param name="Enabled">The feature switch.</param>
 /// <param name="Stock">The stock plugin: <c>active</c>, <c>turned_off</c> (until a restart) or <c>none</c>.</param>
-/// <param name="WithTimes">Movies and episodes with TheIntroDB skip times, whoever wrote them.</param>
+/// <param name="WithTimes">Movies and episodes with a file and TheIntroDB skip times, whoever wrote them (of <c>Eligible</c>).</param>
 /// <param name="Eligible">Movies and episodes with a file.</param>
 /// <param name="WithoutTimes">Titles TheIntroDB had nothing for (or refused), waiting to be asked again.</param>
 /// <param name="RequestsToday">Lookups today.</param>

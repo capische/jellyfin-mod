@@ -142,21 +142,25 @@ public sealed class IntroDbController(
     {
         if (!readiness.IsReady) return StatusCode(503);
         var configuration = Plugin.Instance!.Configuration;
+        // Both numbers count the same set, movies and episodes with a file: rows of virtual (missing) episodes, placeholders or
+        // deleted items are left out, so "with times" never exceeds the total.
+        var eligibleIds = library.GetItemIds(new InternalItemsQuery
+        {
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], IsVirtualItem = false, IsPlaceHolder = false, Recursive = true
+        }).ToHashSet();
+        var eligible = eligibleIds.Count;
         var withTimes = 0;
         if (jellyfin is not null)
         {
             var context = await jellyfin.CreateDbContextAsync(cancellationToken);
             await using (context.ConfigureAwait(false))
             {
-                withTimes = await context.MediaSegments.Where(row => row.SegmentProviderId == ProviderId).Select(row => row.ItemId).Distinct()
-                    .CountAsync(cancellationToken);
+                var itemIds = await context.MediaSegments.Where(row => row.SegmentProviderId == ProviderId).Select(row => row.ItemId).Distinct()
+                    .ToListAsync(cancellationToken);
+                withTimes = itemIds.Count(eligibleIds.Contains);
             }
         }
 
-        var eligible = library.GetCount(new InternalItemsQuery
-        {
-            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], IsVirtualItem = false, IsPlaceHolder = false, Recursive = true
-        });
         var withoutTimes = await database.IntroDbLookups.CountAsync(row => row.Outcome == IntroDbOutcomes.NotFound || row.Outcome == IntroDbOutcomes.Refused,
             cancellationToken);
         var usage = client.Usage(!string.IsNullOrEmpty(configuration.IntroDbApiKeyRef));
