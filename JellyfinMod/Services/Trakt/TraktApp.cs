@@ -14,7 +14,8 @@ internal static partial class TraktApp
     /// <summary>The app name a borrowed sign-in is saved with.</summary>
     internal const string Stock = "stock";
 
-    // Which app each access token in use belongs to, so a call sends that app's id (only borrowed tokens are listed).
+    // Which app each access token in use belongs to, so a call sends that app's id (only borrowed tokens are listed). A renewal
+    // does not forget the old token: a call made with it may still be on its way and must carry its app's id.
     private static readonly ConcurrentDictionary<string, byte> StockTokens = new(StringComparer.Ordinal);
 
     /// <summary>Gets a value indicating whether this build carries JellyfinMod's own Trakt app.</summary>

@@ -125,9 +125,11 @@ public sealed class TraktAccounts(
             var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
             var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
             if (row is null || row.State == "reconnect") return null;
-            var tokens = Current(userId, ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false)), row.RefreshAt, out var refreshAt);
+            var saved = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
+            var tokens = Current(userId, saved, row.RefreshAt, out var refreshAt);
             if (tokens is null) return null;
             if (tokens.Value.App == TraktApp.Stock) TraktApp.RememberStock(tokens.Value.Access);
+            await FollowAsync(database, row, saved, tokens, refreshAt).ConfigureAwait(false);
             // While the stock plugin runs, a borrowed sign-in is its to renew (D298): a renewal here would sign that plugin out.
             if (Now < refreshAt || (tokens.Value is { Borrowed: true, Own: false } && stock.IsLoaded)) return tokens.Value.Access;
 
@@ -144,8 +146,8 @@ public sealed class TraktAccounts(
             }, null, CancellationToken.None).ConfigureAwait(false);
             if (answer.Ok && ParseTokens(answer.Body, tokens.Value.App, tokens.Value.Borrowed) is { } fresh)
             {
-                // A borrowed sign-in stays with the stock plugin's app (D298): its renewal belongs to that app.
-                TraktApp.Forget(tokens.Value.Access);
+                // A borrowed sign-in stays with the stock plugin's app (D298): its renewal belongs to that app. The old access token
+                // keeps its app: a call made with it may still be on its way.
                 if (tokens.Value.App == TraktApp.Stock) TraktApp.RememberStock(fresh.Access);
                 // The new pair is saved before the old one is removed and before it is used, so a failure in between never
                 // leaves the account without a working refresh token.
@@ -183,6 +185,49 @@ public sealed class TraktAccounts(
         {
             gate.Release();
         }
+    }
+
+    /// <summary>
+    /// While the stock plugin runs it renews a borrowed pair (D298), and nothing here asks for a token: the sync loop calls this so
+    /// the copy in the secret store follows <c>Trakt.xml</c>. Renews and sends nothing; a failure is logged and tried at the next pass.
+    /// </summary>
+    public async Task FollowStockAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var scope = scopes.CreateScope();
+            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+            var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+            if (row is null || row.State == "reconnect") return;
+            var saved = ReadTokens(await secrets.GetAsync(row.TokenRef, cancellationToken).ConfigureAwait(false));
+            await FollowAsync(database, row, saved, Current(userId, saved, row.RefreshAt, out var refreshAt), refreshAt).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is DbUpdateException or IOException or InvalidOperationException or JsonException)
+        {
+            // Tried again at the next pass; the other people go on.
+            logger.LogWarning(error, "JellyfinMod could not save the newer borrowed Trakt sign-in of user {UserId}", userId);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// A borrowed pair the stock plugin renewed (<see cref="Current"/> read a newer one from its <c>Trakt.xml</c>): the copy is
+    /// saved, so it is never a spent refresh token once the file's entry is gone. The same order as a renewal, never cancelled.
+    /// </summary>
+    private async Task FollowAsync(ModDbContext database, TraktAccount row, (string Access, string Refresh, string? App, bool Own, bool Borrowed)? saved,
+        (string Access, string Refresh, string? App, bool Own, bool Borrowed)? tokens, DateTime refreshAt)
+    {
+        if (saved is not { } copy || tokens is not { } file || (copy.Access == file.Access && copy.Refresh == file.Refresh)) return;
+        var copyRef = row.TokenRef;
+        row.TokenRef = await secrets.AddAsync(TokenJson(file.Access, file.Refresh, TraktApp.Stock, own: false, borrowed: true), CancellationToken.None).ConfigureAwait(false);
+        row.RefreshAt = refreshAt;
+        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+        await secrets.RemoveAsync(copyRef, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>Reads the person's Trakt username and avatar again (renewing the sign-in first when due).</summary>
@@ -586,45 +631,79 @@ public sealed class TraktAccounts(
         cancel.Dispose();
     }
 
+    /// <summary>
+    /// Saves the pair as the person's account. When that does not finish (a Cancel, a Disconnect, a failed save), the stored pair is
+    /// removed again and, unless it was borrowed from the stock plugin (D298: that plugin's, or the next borrow pass's), revoked
+    /// at Trakt (best effort).
+    /// </summary>
     private async Task LinkAsync(Guid userId, (string Access, string Refresh, DateTime RefreshAt, string Json) tokens, CancellationToken cancellationToken)
     {
-        var reference = await secrets.AddAsync(tokens.Json, cancellationToken).ConfigureAwait(false);
-        var profile = await trakt.SendAsync(HttpMethod.Get, "/users/settings", null, tokens.Access, cancellationToken).ConfigureAwait(false);
-        var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        string? reference = null;
+        var saved = false;
         try
         {
-            using var scope = scopes.CreateScope();
-            var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
-            var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
-            var oldRef = row?.TokenRef;
-            if (row is null)
+            reference = await secrets.AddAsync(tokens.Json, cancellationToken).ConfigureAwait(false);
+            var profile = await trakt.SendAsync(HttpMethod.Get, "/users/settings", null, tokens.Access, cancellationToken).ConfigureAwait(false);
+            var gate = _locks.GetOrAdd(userId, static _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                // A new account starts from the defaults (D188: collection off; older watches only on the first Sync Now).
-                row = new TraktAccount { UserId = userId, ConnectedAt = Now };
-                database.TraktAccounts.Add(row);
-            }
+                using var scope = scopes.CreateScope();
+                var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
+                var row = await database.TraktAccounts.FirstOrDefaultAsync(account => account.UserId == userId, cancellationToken).ConfigureAwait(false);
+                var oldRef = row?.TokenRef;
+                if (row is null)
+                {
+                    // A new account starts from the defaults (D188: collection off; older watches only on the first Sync Now).
+                    row = new TraktAccount { UserId = userId, ConnectedAt = Now };
+                    database.TraktAccounts.Add(row);
+                }
 
-            // Reconnecting keeps the person's options and sync state.
-            row.TokenRef = reference;
-            row.RefreshAt = tokens.RefreshAt;
-            row.State = "linked";
-            row.StateSince = Now;
-            if (profile.Ok)
+                // Reconnecting keeps the person's options and sync state.
+                row.TokenRef = reference;
+                row.RefreshAt = tokens.RefreshAt;
+                row.State = "linked";
+                row.StateSince = Now;
+                if (profile.Ok)
+                {
+                    (row.TraktUsername, row.AvatarUrl) = Profile(profile.Body);
+                    row.ProfileReadAt = Now;
+                }
+
+                await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                // From here the account holds the pair.
+                saved = true;
+                await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
+            }
+            finally
             {
-                (row.TraktUsername, row.AvatarUrl) = Profile(profile.Body);
-                row.ProfileReadAt = Now;
+                gate.Release();
             }
-
-            await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await secrets.RemoveAsync(oldRef, cancellationToken).ConfigureAwait(false);
         }
-        finally
+        catch (Exception) when (!saved)
         {
-            gate.Release();
+            await DropUnusedAsync(userId, reference, tokens.Json).ConfigureAwait(false);
+            throw;
         }
 
         logger.LogInformation("JellyfinMod linked user {UserId} to Trakt", userId);
+    }
+
+    /// <summary>A pair no account holds: removed from the secret store, and revoked at Trakt unless borrowed. Never throws.</summary>
+    private async Task DropUnusedAsync(Guid userId, string? reference, string json)
+    {
+        try
+        {
+            await secrets.RemoveAsync(reference, CancellationToken.None).ConfigureAwait(false);
+            if (ReadTokens(json) is not { Borrowed: false } pair) return;
+            var app = TraktApp.Credentials(pair.App);
+            var answer = await trakt.SendAsync(HttpMethod.Post, "/oauth/revoke", new { token = pair.Access, client_id = app.Id, client_secret = app.Secret }, null, CancellationToken.None).ConfigureAwait(false);
+            if (!answer.Ok) logger.LogInformation("Trakt did not confirm revoking the unused sign-in of user {UserId} (status {Status})", userId, answer.Status);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not remove the unused Trakt sign-in of user {UserId}", userId);
+        }
     }
 
     private (string Access, string Refresh, DateTime RefreshAt, string Json)? ParseTokens(JsonNode? body, string? app, bool borrowed = false)

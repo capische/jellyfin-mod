@@ -174,6 +174,8 @@ public sealed class TraktSyncService(
                     }
 
                     if (!stock.IsLoaded && account.State == "linked" && account.NextSyncAt is { } due && due <= now) _ = Start(account.UserId, manual: false);
+                    // While the stock plugin runs, a borrowed pair's copy follows its renewals (D298).
+                    if (stock.IsLoaded && account.State == "linked") await accounts.FollowStockAsync(account.UserId, cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
