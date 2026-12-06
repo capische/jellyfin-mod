@@ -78,6 +78,11 @@ public sealed class RetentionRunner(
                 await cleanupScope.ServiceProvider.GetRequiredService<RetentionExecutor>()
                     .RetryNativeCleanupAsync(cancellationToken).ConfigureAwait(false);
 
+            // What a removal moved out of the libraries more than a week ago is deleted now, whether retention is on or not: a version
+            // removed by hand is in the quarantine too, and only the quarantine's own files are deleted.
+            using (var purgeScope = scopeFactory.CreateScope())
+                purgeScope.ServiceProvider.GetRequiredService<RetentionExecutor>().PurgeQuarantine();
+
             if (!await IsEnabledAsync(cancellationToken).ConfigureAwait(false))
             {
                 await FinishAsync(run, RetentionRunStatuses.Disabled,

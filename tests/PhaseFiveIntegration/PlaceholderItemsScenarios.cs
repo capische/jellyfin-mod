@@ -102,6 +102,8 @@ internal static class PlaceholderItemsScenarios
         finally
         {
             foreach (var path in inUse) RemoveFixture(path);
+            foreach (var location in world.Native.Libraries.Select(library => library.Location).Distinct())
+                RemoveFixture(Path.Combine(location, UnixFileInspector.QuarantineFolderName));
         }
     }
 
@@ -206,6 +208,14 @@ internal static class PlaceholderItemsScenarios
             Assert(removed == 4 && failed == 0 && complete && stubs.All(stub => !File.Exists(stub)),
                 $"The clean-up removes the four marked stubs and walks every location [removed {removed}, failed {failed}, complete {complete}]");
             Assert(File.Exists(real) && File.Exists(mine), "It leaves the real file and a .disc without the marker");
+            // Nothing is unlinked (prod safety fixes review, P1 5): each stub is moved, bytes intact, into the quarantine of the
+            // library location it was in, which Jellyfin's scan skips as a dot folder.
+            var quarantined = stubs.Select(stub => (Stub: stub, Held: Directory.GetFiles(
+                Path.Combine(stub == filmStub ? world.Movies.Location : world.Tv.Location, UnixFileInspector.QuarantineFolderName),
+                "*-" + Path.GetFileName(stub)))).ToArray();
+            Assert(quarantined.All(item => item.Held.Length == 1 && File.ReadAllText(item.Held[0]) == stubBody),
+                "Each removed stub is in its library location's quarantine with its bytes intact [missing: " +
+                string.Join(", ", quarantined.Where(item => item.Held.Length != 1).Select(item => Path.GetFileName(item.Stub))) + "]");
             // Only stub files are ever deleted (user, 2026-11-29: "never delete folders, only delete stub files (for now)"): the
             // season and title folders the removal emptied, the user's own empty folders and the library locations all stay.
             var kept = new[] { seasonOne, seasonTwo, seriesFolder, filmFolder, userSeason, userFilm, world.Movies.Location, world.Tv.Location }

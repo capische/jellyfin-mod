@@ -36,7 +36,11 @@ public sealed partial class UnixFileInspector
                 if ((mask & StatxRequiredStats) != StatxRequiredStats) return false;
                 var linkCount = unchecked((uint)Marshal.ReadInt32(buffer, 16));
                 var size = unchecked((ulong)Marshal.ReadInt64(buffer, 40));
-                snapshot = new UnixFileSnapshot(resolved, Identity(buffer), linkCount, size) { ContentStamp = ContentStamp(buffer) };
+                snapshot = new UnixFileSnapshot(resolved, Identity(buffer), linkCount, size)
+                {
+                    ContentStamp = ContentStamp(buffer),
+                    WriteStamp = WriteState(buffer)
+                };
                 return true;
             }
             finally
@@ -262,33 +266,44 @@ public sealed partial class UnixFileInspector
         ? OpenPath | 0x10000 | 0x20000 | 0x80000
         : OpenPath | 0x4000 | 0x8000 | 0x80000;
 
+    /// <summary>The folder in a library location that holds what the plugin took out of that library; Jellyfin's scan skips it.</summary>
+    public const string QuarantineFolderName = ".jellyfinmod-quarantine";
+
+    /// <summary>How long a file stays in a quarantine folder before <see cref="PurgeQuarantine"/> deletes it.</summary>
+    public static readonly TimeSpan QuarantineDays = TimeSpan.FromDays(7);
+
     /// <summary>
-    /// Unlinks the verified file (P3.T12). Every directory from <c>/</c> down is opened relative to its parent without
-    /// following symbolic links, so a directory swapped for a symlink before the walk cannot redirect the unlink; the final
-    /// name is checked, through that pinned folder, to be the very file with the same content fingerprint (device, inode,
-    /// birth time, size and modification time, <see cref="UnixFileSnapshot.FileFingerprint"/>) just before the unlink, so a
-    /// same-name replacement and a rewrite in place made before that check are both detected and kept (prod safety review 2,
-    /// finding 6).
+    /// Moves the verified file into the quarantine folder of the library location <paramref name="canonicalRoot"/> instead of
+    /// unlinking it (prod safety fixes review, P1 5). Every directory from <c>/</c> down is opened relative to its parent without
+    /// following symbolic links, so a directory swapped for a symlink cannot redirect the move. Just before the move the name must
+    /// still be that very file, unwritten since <paramref name="expectedWriteState"/> was read (<see cref="UnixFileSnapshot.WriteStamp"/>:
+    /// device, inode, birth time, size, modification time and the status change time, which no writer can set back). After the
+    /// move the moved entry is checked again; a file that took the name in the instant between the check and the move is moved
+    /// back, or, when the name was taken again, left in the quarantine. Nothing is ever deleted here.
     /// </summary>
     /// <remarks>
-    /// The check and the unlink are two system calls (<c>statx</c>, then <c>unlinkat</c> on the same folder descriptor), not
-    /// one: a replacement made in that instant is unlinked instead, and a folder moved after the walk is unlinked from in its
-    /// new place (Codex delta review 9, P3 8). The two calls run back to back with nothing between them.
+    /// The quarantine folder is made in the library location itself (mode 0700), so it is on the file's filesystem unless a mount
+    /// lies between them, in which case the move fails and the file stays. Size and times stand in for the content of a media file:
+    /// no copy of its bytes was ever recorded to compare with, and reading gigabytes at each removal is not done.
     /// </remarks>
-    public PinnedUnlinkResult UnlinkPinned(string canonicalPath, string expectedFingerprint)
+    public PinnedUnlinkResult QuarantinePinned(string canonicalPath, string canonicalRoot, string expectedWriteState)
     {
-        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalPath))
-            return PinnedUnlinkResult.Failed("Pinned unlink needs Linux and a canonical path.");
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalPath) || !Path.IsPathFullyQualified(canonicalRoot))
+            return PinnedUnlinkResult.Failed("Moving a file into the quarantine needs Linux and canonical paths.");
         var segments = canonicalPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var rootSegments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
             return PinnedUnlinkResult.Failed("The canonical path is not a file path.");
+        if (rootSegments.Length == 0 || rootSegments.Length >= segments.Length || !rootSegments.SequenceEqual(segments[..rootSegments.Length]))
+            return PinnedUnlinkResult.Failed("The file is not inside the library folder its quarantine would be made in.");
         var directory = NativeMethods.Open("/", DirectoryFlags, 0);
         if (directory < 0) return PinnedUnlinkResult.Failed($"Opening / failed ({Marshal.GetLastPInvokeError()}).");
+        var quarantine = -1;
         try
         {
-            foreach (var segment in segments[..^1])
+            for (var depth = 0; depth < segments.Length - 1; depth++)
             {
-                var next = NativeMethods.OpenAt(directory, segment, DirectoryFlags, 0);
+                var next = NativeMethods.OpenAt(directory, segments[depth], DirectoryFlags, 0);
                 var error = Marshal.GetLastPInvokeError();
                 NativeMethods.Close(directory);
                 directory = next;
@@ -296,22 +311,151 @@ public sealed partial class UnixFileInspector
                     return error == ErrorNoEntry
                         ? PinnedUnlinkResult.Replaced("A parent directory of the media file is gone.")
                         : PinnedUnlinkResult.Replaced($"A parent directory changed or became a link ({error}).");
+                if (depth + 1 == rootSegments.Length && (quarantine = OpenQuarantine(directory)) < 0)
+                    return PinnedUnlinkResult.Failed("The quarantine folder could not be made or opened in the library folder.");
             }
 
-            var name = segments[^1];
-            if (!TryReadIdentity(directory, name, out var identity, out var fingerprint, out var isRegular))
-                return PinnedUnlinkResult.Replaced("The media file is gone or unreadable at unlink time.");
-            if (!isRegular || !string.Equals(identity + "|" + fingerprint, expectedFingerprint, StringComparison.Ordinal))
-                return PinnedUnlinkResult.Replaced(isRegular && expectedFingerprint.StartsWith(identity + "|", StringComparison.Ordinal)
-                    ? "The media file was rewritten since it was checked."
-                    : "A different file now has the media file's name.");
-            if (NativeMethods.UnlinkAt(directory, name, 0) != 0)
-                return PinnedUnlinkResult.Failed($"unlinkat failed ({Marshal.GetLastPInvokeError()}).");
-            return PinnedUnlinkResult.Unlinked;
+            return MoveVerified(directory, segments[^1], quarantine, expectedWriteState, null);
         }
         finally
         {
             if (directory >= 0) NativeMethods.Close(directory);
+            if (quarantine >= 0) NativeMethods.Close(quarantine);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the files the quarantine folder of <paramref name="canonicalRoot"/> received before <paramref name="olderThan"/>:
+    /// only regular files directly in that folder whose names carry the time they were moved there, reached without following a
+    /// link. Returns how many were deleted; nothing else is touched, and a folder with no quarantine is left as it is.
+    /// </summary>
+    public int PurgeQuarantine(string canonicalRoot, DateTime olderThan)
+    {
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalRoot)) return 0;
+        var segments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0 || segments.Any(segment => segment is "." or "..")) return 0;
+        var directory = NativeMethods.Open("/", DirectoryFlags, 0);
+        if (directory < 0) return 0;
+        try
+        {
+            foreach (var segment in segments.Append(QuarantineFolderName))
+            {
+                var next = NativeMethods.OpenAt(directory, segment, DirectoryFlags, 0);
+                NativeMethods.Close(directory);
+                directory = next;
+                if (directory < 0) return 0;
+            }
+
+            var purged = 0;
+            foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray())
+            {
+                if (name.Length < 16 || !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt) ||
+                    movedAt >= olderThan || IsRegularEntry(directory, name) != true) continue;
+                if (NativeMethods.UnlinkAt(directory, name, 0) == 0) purged++;
+            }
+
+            return purged;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+        finally
+        {
+            if (directory >= 0) NativeMethods.Close(directory);
+        }
+    }
+
+    private const string QuarantineStampFormat = "yyyyMMdd'T'HHmmss'Z'";
+    private const int RenameNoReplace = 1;
+    private const int ErrorCrossDevice = 18;
+
+    /// <summary>Opens the quarantine folder in a folder held by descriptor, making it (0700) when missing, never through a link; -1 when it cannot.</summary>
+    private static int OpenQuarantine(int directory)
+    {
+        var quarantine = NativeMethods.OpenAt(directory, QuarantineFolderName, DirectoryFlags, 0);
+        if (quarantine >= 0 || Marshal.GetLastPInvokeError() != ErrorNoEntry) return quarantine;
+        if (NativeMethods.MakeDirectoryAt(directory, QuarantineFolderName, 0x1c0) != 0 && Marshal.GetLastPInvokeError() != ErrorExists) return -1;
+        return NativeMethods.OpenAt(directory, QuarantineFolderName, DirectoryFlags, 0);
+    }
+
+    /// <summary>The name a file gets in the quarantine: the time it was moved, a unique part, then its own name (shortened when too long).</summary>
+    private static string QuarantineEntryName(string name)
+    {
+        var prefix = DateTime.UtcNow.ToString(QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture) + "-" +
+            Guid.NewGuid().ToString("N")[..12] + "-";
+        var full = prefix + name;
+        return System.Text.Encoding.UTF8.GetByteCount(full) <= 255 ? full
+            : prefix + "file" + (Path.GetExtension(name) is { Length: <= 16 } extension ? extension : string.Empty);
+    }
+
+    /// <summary>Whether a directory entry is a regular file, not following a link; null when it could not be read.</summary>
+    private static bool? IsRegularEntry(int directory, string name)
+    {
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+            if (NativeMethods.Statx(directory, name, AtSymlinkNoFollow, StatxBasicStats, buffer) != 0) return null;
+            if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxType) == 0) return null;
+            return (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>
+    /// The one move into a quarantine both removals use: the entry <paramref name="name"/> in <paramref name="from"/> must be a regular
+    /// file whose write state is still <paramref name="expectedWriteState"/>; it is renamed into <paramref name="quarantine"/> under a
+    /// new name; the moved entry must then be that file (identity, size and modification time; the status change time moves with the
+    /// rename) and, when <paramref name="sameContent"/> is given, hold the same bytes. Otherwise it is moved back without replacing
+    /// anything, or left in the quarantine when its name was taken again. Nothing is deleted.
+    /// </summary>
+    private static PinnedUnlinkResult MoveVerified(int from, string name, int quarantine, string expectedWriteState,
+        Func<int, string, bool>? sameContent)
+    {
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+            if (NativeMethods.Statx(from, name, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) != 0)
+                return PinnedUnlinkResult.Replaced("The media file is gone or unreadable at the move.");
+            var regular = (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000;
+            var state = WriteState(buffer);
+            if (!regular || !string.Equals(state, expectedWriteState, StringComparison.Ordinal))
+                return PinnedUnlinkResult.Replaced(regular && expectedWriteState.StartsWith(Identity(buffer) + "|", StringComparison.Ordinal)
+                    ? "The media file was written to since it was checked."
+                    : "A different file now has the media file's name.");
+
+            var target = QuarantineEntryName(name);
+            if (NativeMethods.RenameAt(from, name, quarantine, target) != 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                return error switch
+                {
+                    ErrorNoEntry => PinnedUnlinkResult.Replaced("The media file was gone at the move."),
+                    ErrorCrossDevice => PinnedUnlinkResult.Failed("The quarantine folder is on another filesystem than the file; nothing was moved."),
+                    _ => PinnedUnlinkResult.Failed($"Moving the file into the quarantine failed ({error}).")
+                };
+            }
+
+            for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+            var moved = NativeMethods.Statx(quarantine, target, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) == 0 &&
+                (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000 &&
+                string.Equals(Identity(buffer) + "|" + ContentStamp(buffer), expectedWriteState[..expectedWriteState.LastIndexOf("|c", StringComparison.Ordinal)],
+                    StringComparison.Ordinal) &&
+                (sameContent?.Invoke(quarantine, target) ?? true);
+            if (moved) return PinnedUnlinkResult.Unlinked;
+            return NativeMethods.RenameAt2(quarantine, target, from, name, RenameNoReplace) == 0
+                ? PinnedUnlinkResult.Replaced("A different file took the media file's name just before the move; it was moved back.")
+                : PinnedUnlinkResult.Failed($"A different file took the media file's name just before the move and stays in the quarantine as {target}; nothing was deleted.");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
         }
     }
 
@@ -446,9 +590,15 @@ public sealed partial class UnixFileInspector
     /// </summary>
     public sealed class PinnedFolder : IDisposable
     {
+        private readonly PinnedFolder? root;
         private int descriptor;
+        private int quarantine = -1;
 
-        internal PinnedFolder(int descriptor) => this.descriptor = descriptor;
+        internal PinnedFolder(int descriptor, PinnedFolder? root = null)
+        {
+            this.descriptor = descriptor;
+            this.root = root;
+        }
 
         /// <summary>A path that names this folder itself, through its descriptor, for listing what is in it.</summary>
         public string ListingPath => $"/proc/self/fd/{descriptor}";
@@ -462,7 +612,7 @@ public sealed partial class UnixFileInspector
             failed = false;
             if (!IsName(name)) return null;
             var next = NativeMethods.OpenAt(descriptor, name, DirectoryFlags, 0);
-            if (next >= 0) return new PinnedFolder(next);
+            if (next >= 0) return new PinnedFolder(next, root ?? this);
             failed = Marshal.GetLastPInvokeError() is not (ErrorNoEntry or ErrorNotDirectory or ErrorLoop);
             return null;
         }
@@ -504,61 +654,92 @@ public sealed partial class UnixFileInspector
         }
 
         /// <summary>
-        /// Removes the file <paramref name="name"/> in this folder when it is a marked file: opened without following a link and
-        /// without blocking, on that one handle a regular file with one link, at most <paramref name="maxBytes"/>, starting with
-        /// <paramref name="head"/>; with that handle still open, the name is read again and must still be that file, and only then
-        /// unlinked. Nothing that cannot be read is called kept: a read that fails is <see cref="MarkedRemoval.Failed"/>.
+        /// Moves the file <paramref name="name"/> in this folder into the quarantine of the pinned library location (prod safety fixes
+        /// review, P1 5) when it is a marked file: opened without following a link and without blocking, on that one handle a regular
+        /// file with one link, at most <paramref name="maxBytes"/>, starting with <paramref name="head"/>. Its whole contents are read
+        /// through that handle, the handle is read again (a write meanwhile keeps it), and the move then checks that the name is still
+        /// that file, unwritten. After the move the moved file must be that file with those same bytes, or it is moved back. Nothing
+        /// is ever deleted. Nothing that cannot be read is called kept: a read that fails is <see cref="MarkedRemoval.Failed"/>.
         /// </summary>
-        /// <remarks>
-        /// The open file is read again after its first bytes, and the name must then still be that file with the same size, times
-        /// and status change time (prod safety review 2, finding 6), so a write after the read is detected and kept. The last check
-        /// and the unlink are still two system calls (<c>statx</c>, then <c>unlinkat</c> on this folder's descriptor), as in
-        /// <see cref="UnlinkPinned"/>: a file renamed into the name in that instant is unlinked instead. Accepted for the one-time
-        /// clean-up of the stubs line's files at start.
-        /// </remarks>
-        public MarkedRemoval RemoveMarked(string name, ReadOnlySpan<byte> head, long maxBytes)
+        public MarkedRemoval QuarantineMarked(string name, ReadOnlySpan<byte> head, long maxBytes)
         {
             if (!IsName(name)) return MarkedRemoval.Kept;
             var file = NativeMethods.OpenAt(descriptor, name, MarkedFileFlags, 0);
             if (file < 0) return Marshal.GetLastPInvokeError() is ErrorNoEntry or ErrorLoop ? MarkedRemoval.Kept : MarkedRemoval.Failed;
-            using var handle = new SafeFileHandle(file, true);
-            switch (ReadMarked(handle, head, maxBytes, true, out var identity))
+            byte[] content;
+            string identity;
+            using (var handle = new SafeFileHandle(file, true))
             {
-                case null: return MarkedRemoval.Failed;
-                case false: return MarkedRemoval.Kept;
+                switch (ReadMarked(handle, head, maxBytes, true, out identity))
+                {
+                    case null: return MarkedRemoval.Failed;
+                    case false: return MarkedRemoval.Kept;
+                }
+
+                if (ReadAll(handle, maxBytes) is not { } read) return MarkedRemoval.Failed;
+                content = read;
+                var buffer = Marshal.AllocHGlobal(256);
+                try
+                {
+                    // The open file is read again after its contents were: a write meanwhile changed it, and it is kept.
+                    for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+                    if (NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath | AtSymlinkNoFollow,
+                            StatxBasicStats | StatxBirthTime, buffer) != 0)
+                        return MarkedRemoval.Failed;
+                    if (!string.Equals(WriteState(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
             }
 
-            var buffer = Marshal.AllocHGlobal(256);
+            var quarantineDescriptor = (root ?? this).QuarantineDescriptor();
+            if (quarantineDescriptor < 0) return MarkedRemoval.Failed;
+            var result = MoveVerified(descriptor, name, quarantineDescriptor, identity, (folder, target) =>
+            {
+                var moved = NativeMethods.OpenAt(folder, target, MarkedFileFlags, 0);
+                if (moved < 0) return false;
+                using var movedHandle = new SafeFileHandle(moved, true);
+                return ReadAll(movedHandle, maxBytes) is { } bytes && bytes.AsSpan().SequenceEqual(content);
+            });
+            return result.Removed ? MarkedRemoval.Removed : result.IsReplacement ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+        }
+
+        /// <summary>The quarantine folder of this pinned location, opened (and made) once; -1 when it cannot be.</summary>
+        private int QuarantineDescriptor()
+        {
+            if (descriptor < 0) return -1;
+            if (quarantine < 0) quarantine = OpenQuarantine(descriptor);
+            return quarantine;
+        }
+
+        private static byte[]? ReadAll(SafeFileHandle handle, long maxBytes)
+        {
             try
             {
-                // The open file is read again after its first bytes were: a write meanwhile changed it, and it is kept (prod
-                // safety review 2, finding 6).
-                for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
-                if (NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath | AtSymlinkNoFollow,
-                        StatxBasicStats | StatxBirthTime, buffer) != 0)
-                    return MarkedRemoval.Failed;
-                if (!string.Equals(WriteState(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
-                for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
-                if (NativeMethods.Statx(descriptor, name, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) != 0)
-                    return Marshal.GetLastPInvokeError() == ErrorNoEntry ? MarkedRemoval.Kept : MarkedRemoval.Failed;
-                // A type or inode the filesystem did not report cannot prove the name is still that file.
-                if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxTypeAndInode) != StatxTypeAndInode) return MarkedRemoval.Failed;
-                var mode = unchecked((ushort)Marshal.ReadInt16(buffer, 28));
-                // The name must still be that file, unchanged since it was read: same identity, size, times and status change.
-                if ((mode & 0xF000) != 0x8000 || !string.Equals(WriteState(buffer), identity, StringComparison.Ordinal)) return MarkedRemoval.Kept;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
+                var buffer = new byte[maxBytes + 1];
+                var total = 0;
+                while (total < buffer.Length)
+                {
+                    var count = RandomAccess.Read(handle, buffer.AsSpan(total), total);
+                    if (count == 0) break;
+                    total += count;
+                }
 
-            if (NativeMethods.UnlinkAt(descriptor, name, 0) == 0) return MarkedRemoval.Removed;
-            return Marshal.GetLastPInvokeError() == ErrorNoEntry ? MarkedRemoval.Kept : MarkedRemoval.Failed;
+                return total > maxBytes ? null : buffer[..total];
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                return null;
+            }
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
+            if (quarantine >= 0) NativeMethods.Close(quarantine);
+            quarantine = -1;
             if (descriptor < 0) return;
             NativeMethods.Close(descriptor);
             descriptor = -1;
@@ -775,6 +956,15 @@ public sealed partial class UnixFileInspector
 
         [LibraryImport("libc", EntryPoint = "mkdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         internal static partial int MakeDirectory(string path, uint mode);
+
+        [LibraryImport("libc", EntryPoint = "mkdirat", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        internal static partial int MakeDirectoryAt(int directoryFileDescriptor, string path, uint mode);
+
+        [LibraryImport("libc", EntryPoint = "renameat", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        internal static partial int RenameAt(int fromDirectory, string from, int toDirectory, string to);
+
+        [LibraryImport("libc", EntryPoint = "renameat2", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+        internal static partial int RenameAt2(int fromDirectory, string from, int toDirectory, string to, uint flags);
     }
 }
 
@@ -809,26 +999,26 @@ public sealed record EntryInspection(bool Found, bool IsRegular, string Identity
     public static EntryInspection Unreadable(string error) => new(false, false, string.Empty, 0, 0, null, [], error);
 }
 
-/// <summary>The outcome of a pinned unlink.</summary>
-/// <param name="Removed">True when the name was unlinked after it last checked as the verified file (the check and the unlink are separate system calls).</param>
+/// <summary>The outcome of a pinned move into the quarantine (<see cref="UnixFileInspector.QuarantinePinned"/>).</summary>
+/// <param name="Removed">True when the verified file was moved into the quarantine and checked there as that file.</param>
 /// <param name="IsReplacement">True when the path now leads to a different file or directory chain.</param>
 /// <param name="Detail">Why nothing was removed.</param>
 public readonly record struct PinnedUnlinkResult(bool Removed, bool IsReplacement, string? Detail)
 {
-    /// <summary>The verified file was unlinked.</summary>
+    /// <summary>The verified file left the library: moved into the quarantine, from which it is deleted later.</summary>
     public static PinnedUnlinkResult Unlinked => new(true, false, null);
 
     /// <summary>The path leads somewhere else now; nothing was removed.</summary>
     public static PinnedUnlinkResult Replaced(string detail) => new(false, true, detail);
 
-    /// <summary>The unlink could not be attempted or failed; nothing was removed.</summary>
+    /// <summary>The move could not be attempted or failed; nothing was deleted (see the detail for where the file is).</summary>
     public static PinnedUnlinkResult Failed(string detail) => new(false, false, detail);
 }
 
-/// <summary>The outcome of removing a marked file (<see cref="UnixFileInspector.PinnedFolder.RemoveMarked"/>).</summary>
+/// <summary>The outcome of moving a marked file into the quarantine (<see cref="UnixFileInspector.PinnedFolder.QuarantineMarked"/>).</summary>
 public enum MarkedRemoval
 {
-    /// <summary>The marked file was unlinked.</summary>
+    /// <summary>The marked file was moved into the library location's quarantine.</summary>
     Removed,
 
     /// <summary>Nothing was removed: the file is not a marked regular file with one link, is gone, or was replaced.</summary>
@@ -871,4 +1061,10 @@ public readonly record struct UnixFileSnapshot(
     /// changes the size or the modification time (RET3-R3).
     /// </summary>
     public string FileFingerprint => PhysicalIdentity + "|" + ContentStamp;
+
+    /// <summary>
+    /// Gets <see cref="FileFingerprint"/> plus the status change time, which every write and every new link moves and nobody can
+    /// set back: what <see cref="UnixFileInspector.QuarantinePinned"/> checks just before it moves the file.
+    /// </summary>
+    public string WriteStamp { get; init; } = string.Empty;
 }

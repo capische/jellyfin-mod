@@ -13,15 +13,18 @@ namespace JellyfinMod.Services.Placeholders;
 /// line holds the plugin's <c>.disc</c> stubs and Jellyfin's items for them; left there, a movie stub would read as the title's
 /// file and every stubbed episode would get a second placeholder. So at start, before this line makes any item
 /// (<see cref="WaitAsync"/>), every <c>.disc</c> file in a title or season folder of a TV or movie library whose first line is the
-/// stubs' marker is removed. Only marked stub files are ever deleted: never a folder, even one the removal left empty (user,
-/// 2026-11-29: "never delete folders, only delete stub files (for now)"). The plugin removes no Jellyfin item: each folder it
-/// removed a stub from is reported to Jellyfin's library monitor, and Jellyfin's own scan drops the stub's item.
+/// stubs' marker is moved out of the library into the location's quarantine folder (<see cref="UnixFileInspector.QuarantineFolderName"/>,
+/// which Jellyfin's scan skips; prod safety fixes review, P1 5), from which retention's purge deletes it after a week. Nothing is
+/// unlinked here, and no folder is ever removed, even one the move left empty (user, 2026-11-29: "never delete folders, only
+/// delete stub files (for now)"). The plugin removes no Jellyfin item: each folder it moved a stub out of is reported to
+/// Jellyfin's library monitor, and Jellyfin's own scan drops the stub's item.
 /// <para>
 /// Each library location is opened once and held by descriptor; the title and season folders are opened below it without
 /// following a link and listed through their descriptors; a stub is checked and removed through one no-follow, non-blocking handle
-/// (<see cref="UnixFileInspector.PinnedFolder.RemoveMarked"/>): a regular file with one link, at most 4 KB, starting with the
-/// marker line, its name read again with that handle open just before the unlink. Left: a file renamed into the name, or the stub
-/// rewritten in place, in the instant between that check and the unlink (two system calls).
+/// (<see cref="UnixFileInspector.PinnedFolder.QuarantineMarked"/>): a regular file with one link, at most 4 KB, starting with the
+/// marker line, its whole contents read and its name checked again with that handle open just before the move; after the move the
+/// moved file must be that file with those bytes, or it is moved back (or, when its name was taken again meanwhile, left in the
+/// quarantine). Nothing is lost when the instant between the check and the move is raced.
 /// </para>
 /// <para>
 /// Jellyfin's removal of an item, its scan's included, deletes the trickplay folder named like its file beside it (<c>Film.disc</c>
@@ -323,7 +326,8 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
             var real = new List<string>();
             foreach (var path in Directory.EnumerateDirectories(parent.ListingPath))
             {
-                if (Path.GetFileName(path) is not { Length: > 0 } name) continue;
+                // The quarantine holds the stubs already moved out; walking it would move them again.
+                if (Path.GetFileName(path) is not { Length: > 0 } name || name == UnixFileInspector.QuarantineFolderName) continue;
                 if (new DirectoryInfo(path).LinkTarget is null) real.Add(name);
                 else if (linked is not null)
                 {
@@ -415,7 +419,7 @@ public sealed class PlaceholderStubCleanup(ILibraryManager library, UnixFileInsp
                     continue;
             }
 
-            switch (folder.RemoveMarked(name, Head, MaxBytes))
+            switch (folder.QuarantineMarked(name, Head, MaxBytes))
             {
                 case MarkedRemoval.Removed:
                     removed++;

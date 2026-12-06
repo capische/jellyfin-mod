@@ -243,9 +243,9 @@ public sealed class RetentionExecutor(
         database.RetentionOperations.Add(operation);
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        // The last point at which cancellation is honoured; everything after the unlink must finish.
+        // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operation.MediaPath, observed.FileFingerprint);
+        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -343,9 +343,9 @@ public sealed class RetentionExecutor(
         database.RetentionOperations.Add(operation);
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        // The last point at which cancellation is honoured; everything after the unlink must finish.
+        // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operation.MediaPath, observed.FileFingerprint);
+        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -662,8 +662,9 @@ public sealed class RetentionExecutor(
             .Select(operation => (operation.EpisodeId ?? operation.EntryId)!.Value)).ToHashSet();
         var currentPreview = await preview.PreviewAsync(cancellationToken,
             replacement ? operations.Select(operation => operation.BindingId).ToHashSet() : null, actionTargets).ConfigureAwait(false);
-        // The content fingerprint every binding recorded, checked here and again at the unlink itself (prod safety review 2,
-        // finding 6): a rewrite in place keeps the device, inode and birth time, and only the fingerprint tells it apart.
+        // The content fingerprint every binding recorded, checked here; its write state (with the status change time) is checked
+        // again at the move itself (prod safety review 2, finding 6): a rewrite in place keeps the device, inode and birth time,
+        // and only the fingerprint tells it apart.
         string? expectedFingerprint = null;
         foreach (var operation in operations)
         {
@@ -688,7 +689,7 @@ public sealed class RetentionExecutor(
             if (await FingerprintReasonAsync(candidate, observed, cancellationToken).ConfigureAwait(false) is { } fingerprintReason)
                 return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked, fingerprintReason, null,
                     cancellationToken).ConfigureAwait(false);
-            expectedFingerprint ??= observed.FileFingerprint;
+            expectedFingerprint ??= observed.WriteStamp;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -761,9 +762,9 @@ public sealed class RetentionExecutor(
             return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked,
                 blockedLate, null, cancellationToken).ConfigureAwait(false);
 
-        // The last point at which cancellation is honoured; everything after the unlink must finish.
+        // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = files.UnlinkPinned(operations[0].MediaPath, expectedFingerprint!);
+        var unlink = Quarantine(operations[0].MediaPath, expectedFingerprint!);
         if (!unlink.Removed)
             return await FinishAsync(operations, requestedBindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -1409,6 +1410,36 @@ public sealed class RetentionExecutor(
             return RetentionExecutionReasons.SharedExposure;
         }
     }
+
+    /// <summary>
+    /// Takes the file out of the library by moving it into the quarantine folder of the deepest library location that holds it
+    /// (prod safety fixes review, P1 5), checked just before against <paramref name="writeStamp"/>; it is deleted only by
+    /// <see cref="PurgeQuarantine"/>, a week later. A file no library location holds by its canonical path is not moved.
+    /// </summary>
+    private PinnedUnlinkResult Quarantine(string mediaPath, string writeStamp) =>
+        QuarantineRoots().Where(root => MediaStorageIdentity.Contains(root, mediaPath) && root != mediaPath)
+            .MaxBy(root => root.Length) is { } root
+            ? files.QuarantinePinned(mediaPath, root, writeStamp)
+            : PinnedUnlinkResult.Failed("No library folder holds the file by its canonical path, so it has no quarantine; nothing was moved.");
+
+    /// <summary>
+    /// Deletes what the quarantine folders of the library locations received more than <see cref="UnixFileInspector.QuarantineDays"/>
+    /// ago: retention's removed versions and the old placeholder stubs. Only files inside a quarantine folder are deleted.
+    /// </summary>
+    public void PurgeQuarantine()
+    {
+        var before = clock.GetUtcNow().UtcDateTime - UnixFileInspector.QuarantineDays;
+        foreach (var root in QuarantineRoots())
+            if (files.PurgeQuarantine(root, before) is > 0 and var purged)
+                logger.LogInformation("JellyfinMod deleted {Count} files kept for {Days} days in the quarantine of {Location}", purged,
+                    UnixFileInspector.QuarantineDays.Days, root);
+    }
+
+    /// <summary>The canonical paths of every library location, the folders a quarantine is made in.</summary>
+    private IEnumerable<string> QuarantineRoots() => (library.GetVirtualFolders() ?? [])
+        .SelectMany(folder => folder.Locations ?? [])
+        .Select(location => files.TryCanonicalize(location, out var canonical) ? canonical : null)
+        .OfType<string>().Distinct(StringComparer.Ordinal);
 
     /// <summary>Libraries whose configured roots contain the path, which must all be locked around its unlink.</summary>
     private IEnumerable<Guid> LibrariesContaining(string? path)

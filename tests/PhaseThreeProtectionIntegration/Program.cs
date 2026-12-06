@@ -2024,6 +2024,10 @@ static async Task VerifyUnlinkSurvivesBusyDatabaseAsync(
     Assert(result.State == "completed" && result.Reason == "reclaimed" && !File.Exists(fixture.MediaPath) &&
         File.Exists(fixture.SidecarPath),
         $"An unlink whose first save met a busy database is still recorded as reclaimed (RET3-R6): {result.State}/{result.Reason}");
+    var reclaimedQuarantine = Path.Combine(Path.GetDirectoryName(fixture.MediaPath)!, UnixFileInspector.QuarantineFolderName);
+    Assert(Directory.Exists(reclaimedQuarantine) &&
+        Directory.GetFiles(reclaimedQuarantine, "*-" + Path.GetFileName(fixture.MediaPath)).Length == 1,
+        "A reclaimed file is moved into the library location's quarantine, not unlinked (prod safety fixes review, P1 5)");
     await using (var database = new ModDbContext(databasePath))
     {
         var operation = await database.RetentionOperations.AsNoTracking().SingleAsync(candidate => candidate.Id == fixture.OperationId);
@@ -2165,7 +2169,7 @@ static async Task VerifyReclamationAsync(
         runJson.RootElement.GetProperty("reclaimed").GetInt32() == 1 &&
         runJson.RootElement.GetProperty("logicalBytesUnlinked").GetInt64() == 2048 &&
         runJson.RootElement.GetProperty("physicalBytesReleased").GetInt64() == 0,
-        "The bounded runner reports one physical hardlink action and separate logical/physical space");
+        "The bounded runner reports one physical hardlink action and separate logical/physical space: " + runJson.RootElement.GetRawText());
     using var latestRun = await http.GetFromJsonAsync<JsonDocument>("/JellyfinMod/Retention/Runs/Latest");
     Assert(latestRun!.RootElement.GetProperty("id").GetGuid() == runJson.RootElement.GetProperty("id").GetGuid(),
         "The latest-run endpoint returns the durable manual run summary");
@@ -2928,8 +2932,11 @@ static async Task VerifyPinnedExecutionAsync(
     File.Delete(prepared.MediaPath);
     File.Delete(prepared.SidecarPath);
 
-    // A parent directory swapped for a symlink after the check cannot redirect the unlink.
+    // A parent directory swapped for a symlink after the check cannot redirect the move into the quarantine (P3.T12; prod
+    // safety fixes review, P1 5: a removed file is moved into the library location's quarantine, never unlinked).
     var inspector = new UnixFileInspector();
+    Assert(inspector.TryCanonicalize(libraryPath, out var libraryRoot), "The library folder has a canonical path");
+    var quarantine = Path.Combine(libraryRoot, UnixFileInspector.QuarantineFolderName);
     var season = Path.Combine(libraryPath, "t12-show", "season");
     var decoy = Path.Combine(libraryPath, "t12-decoy");
     Directory.CreateDirectory(season);
@@ -2937,26 +2944,58 @@ static async Task VerifyPinnedExecutionAsync(
     var episode = Path.Combine(season, "episode.mkv");
     await File.WriteAllBytesAsync(episode, new byte[512]);
     await File.WriteAllBytesAsync(Path.Combine(decoy, "episode.mkv"), new byte[512]);
-    Assert(inspector.TryInspect(episode, out var verified), "The pinned-unlink fixture has inode evidence");
+    Assert(inspector.TryInspect(episode, out var verified), "The pinned-move fixture has inode evidence");
     Directory.Move(season, season + ".moved");
     Directory.CreateSymbolicLink(season, decoy);
-    var swapped = inspector.UnlinkPinned(verified.CanonicalPath, verified.FileFingerprint);
+    var swapped = inspector.QuarantinePinned(verified.CanonicalPath, libraryRoot, verified.WriteStamp);
     Assert(!swapped.Removed && swapped.IsReplacement && File.Exists(Path.Combine(decoy, "episode.mkv")) &&
         File.Exists(Path.Combine(season + ".moved", "episode.mkv")),
-        $"A parent directory swapped for a symlink cannot redirect the unlink: {swapped.Detail}");
+        $"A parent directory swapped for a symlink cannot redirect the move: {swapped.Detail}");
     File.Delete(season);
     Directory.Move(season + ".moved", season);
 
-    // A same-name replacement is a different inode and is not deleted.
+    // A same-name replacement is a different inode and is not moved.
     File.Delete(episode);
     await File.WriteAllBytesAsync(episode, new byte[512]);
-    var replaced = inspector.UnlinkPinned(verified.CanonicalPath, verified.FileFingerprint);
+    var replaced = inspector.QuarantinePinned(verified.CanonicalPath, libraryRoot, verified.WriteStamp);
     Assert(!replaced.Removed && replaced.IsReplacement && File.Exists(episode),
         $"A same-name replacement is detected by inode and kept: {replaced.Detail}");
 
-    Assert(inspector.TryInspect(episode, out var current) &&
-        inspector.UnlinkPinned(current.CanonicalPath, current.FileFingerprint).Removed && !File.Exists(episode),
-        "The pinned unlink removes exactly the verified file");
+    // A write after the check, keeping the inode, the size and even the modification time, still keeps the file: the status
+    // change time it moved is part of the state checked at the move.
+    Assert(inspector.TryInspect(episode, out var beforeWrite), "The rewrite fixture has inode evidence");
+    var keptTime = File.GetLastWriteTimeUtc(episode);
+    await using (var stream = new FileStream(episode, FileMode.Open, FileAccess.Write)) stream.Write(new byte[] { 7 });
+    File.SetLastWriteTimeUtc(episode, keptTime);
+    var rewritten = inspector.QuarantinePinned(beforeWrite.CanonicalPath, libraryRoot, beforeWrite.WriteStamp);
+    Assert(!rewritten.Removed && rewritten.IsReplacement && File.Exists(episode),
+        $"A file written in place after the check is kept: {rewritten.Detail}");
+
+    // The verified file leaves the library into the quarantine with its bytes intact, and nothing else moves with it: the real
+    // file beside it and the empty folder beside it stay.
+    var content = Enumerable.Range(0, 2048).Select(index => (byte)(index * 31)).ToArray();
+    await File.WriteAllBytesAsync(episode, content);
+    var neighbour = Path.Combine(season, "other.mkv");
+    await File.WriteAllBytesAsync(neighbour, new byte[333]);
+    var emptyFolder = Path.Combine(season, "Extras");
+    Directory.CreateDirectory(emptyFolder);
+    Assert(inspector.TryInspect(episode, out var current), "The move fixture has inode evidence");
+    var moved = inspector.QuarantinePinned(current.CanonicalPath, libraryRoot, current.WriteStamp);
+    var held = Directory.Exists(quarantine) ? Directory.GetFiles(quarantine, "*-episode.mkv") : [];
+    Assert(moved.Removed && !File.Exists(episode) && held.Length == 1 && File.ReadAllBytes(held[0]).AsSpan().SequenceEqual(content) &&
+        File.Exists(neighbour) && Directory.Exists(emptyFolder) && Directory.Exists(season),
+        $"The pinned move puts exactly the verified file into the quarantine, bytes intact, and leaves its neighbours: {moved.Detail}");
+
+    // The purge deletes only what the quarantine received before its cut-off, and only files it named itself.
+    var foreign = Path.Combine(quarantine, "not-ours.txt");
+    await File.WriteAllTextAsync(foreign, "kept");
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(held[0]),
+        "The purge keeps a file the quarantine received within the last week");
+    // The retention runs above moved their reclaimed files into this quarantine too.
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) >= 1 && !File.Exists(held[0]) && File.Exists(foreign) &&
+        Directory.GetFiles(quarantine).SequenceEqual([foreign]),
+        "The purge deletes a quarantined file past its time and leaves a file the quarantine did not name");
+    Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
 

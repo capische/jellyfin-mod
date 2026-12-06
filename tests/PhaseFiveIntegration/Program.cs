@@ -614,9 +614,17 @@ internal static partial class Phase5
             $"Retention asks the client before a seed-shared file is due: {incomplete.GetProperty("state")}/{incomplete.GetProperty("reason")}, " +
             $"{clientRaised.GetProperty("state")}/{clientRaised.GetProperty("reason")}");
         var reclaim = await host.Service<RetentionExecutor>().ReclaimAsync(completedA.BindingId!.Value, CancellationToken.None);
-        Assert(reclaim.State == "completed" && reclaim.PhysicalBytesReleased == 0 && !File.Exists(destinationA) &&
-            inspector.TryInspect(sourceA, out var afterReclaim) && afterReclaim.HardlinkCount == 1,
-            $"Retention unlinks only the library path and honestly reports 0 bytes released while the seeding copy remains: {reclaim.State}/{reclaim.Reason}");
+        // The library name is moved into the Movies location's quarantine, not unlinked (prod safety fixes review, P1 5); the
+        // purge a week later deletes it there, and only then is the seeding copy the inode's one name.
+        Assert(inspector.TryCanonicalize(world.Movies.Location, out var moviesRoot), "The Movies location has a canonical path");
+        var quarantinedA = Directory.GetFiles(Path.Combine(moviesRoot, UnixFileInspector.QuarantineFolderName), "*-" + Path.GetFileName(destinationA));
+        Assert(reclaim.State == "completed" && reclaim.PhysicalBytesReleased == 0 && !File.Exists(destinationA) && quarantinedA.Length == 1 &&
+            inspector.TryInspect(sourceA, out var afterReclaim) && afterReclaim.HardlinkCount == 2,
+            $"Retention moves only the library path into the quarantine and honestly reports 0 bytes released while the seeding copy remains: {reclaim.State}/{reclaim.Reason}");
+        Assert(inspector.PurgeQuarantine(moviesRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(quarantinedA[0]) &&
+            inspector.PurgeQuarantine(moviesRoot, DateTime.UtcNow.AddMinutes(1)) == 1 && !File.Exists(quarantinedA[0]) &&
+            inspector.TryInspect(sourceA, out var afterPurge) && afterPurge.HardlinkCount == 1,
+            "The quarantine's purge keeps the file for a week, then deletes only that name, leaving the seeding copy");
         // Codex delta reviews 1 and 5, P1: right after the release reads the torrent under the gate, the client relocates it
         // into a library folder holding a file of the same name. The release deletes nothing at all: the client only forgets
         // the torrent, and the checked download stays on disk for the administrator's manual cleanup (user decision
@@ -2023,9 +2031,9 @@ internal static partial class Phase5
             "Once the plugin's goal is met, the library file of a plugin torrent is due: " + previewM);
         var reclaimM = await host.Service<RetentionExecutor>().ReclaimAsync(completedM.BindingId!.Value, CancellationToken.None);
         Assert(reclaimM.State == "completed" && reclaimM.PhysicalBytesReleased == 0 && !File.Exists(completedM.DestinationPath!) &&
-            inspector.TryInspect(completedM.SourceLocalPath!, out var seedingM) && seedingM.HardlinkCount == 1 &&
+            inspector.TryInspect(completedM.SourceLocalPath!, out var seedingM) && seedingM.HardlinkCount == 2 &&
             transmission.Torrents.ContainsKey(hashM) && transmission.RemoveCalls == removeCallsBeforeM,
-            "Retention reclaims only the library link, reports 0 bytes and leaves the seeding torrent alone");
+            "Retention moves only the library link into the quarantine (its second name until the purge), reports 0 bytes and leaves the seeding torrent alone");
 
         // ================= Season packs (2026-10-08): one torrent with N episode files, a sample, a special and a double episode
         // imports each claimed episode it holds, names what it skipped, finishes the grab only when every import is final,
