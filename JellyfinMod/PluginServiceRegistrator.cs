@@ -98,7 +98,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<RetentionEventListener>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<RetentionEventListener>());
         // Before anything that makes a placeholder: the Trakt plugin never sends one (prod safety review 2, finding 1).
-        services.AddSingleton<IHostedService, TraktPlaceholderGuard>();
+        services.AddSingleton<TraktPlaceholderGuard>();
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TraktPlaceholderGuard>());
         // The Trakt indicator (P7.Q16): a listener of its own for the history JellyfinMod's import brings (Phase 14).
         services.AddSingleton<IHostedService, TraktObservationListener>();
         // Settings › Trakt's per-title Activity (Phase 13, kept by Phase 14).
@@ -150,6 +151,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<PlaceholderSyncQueue>());
         services.AddSingleton<PlaceholderFilter>();
         services.Configure<MvcOptions>(options => options.Filters.AddService<PlaceholderFilter>());
+        // The stock Trakt plugin's settings leave placeholders out wherever they change (prod safety fixes review, P1 4).
+        services.AddSingleton<TraktExclusionFilter>();
+        services.Configure<MvcOptions>(options => options.Filters.AddService<TraktExclusionFilter>());
         // Ratings (Phase 9): manual refreshes run in the background, through the daily task's gate and budget.
         RatingsServices.AddHostedServices(services);
         // TheIntroDB (IDB1): a media segment provider named like the stock plugin's, so it keeps its rows, and the arrival triggers.

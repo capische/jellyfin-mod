@@ -1,7 +1,10 @@
 using System.Collections;
 using System.Reflection;
+using System.Text.Json;
+using Jellyfin.Extensions.Json;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 
 namespace JellyfinMod.Services.Trakt;
@@ -58,10 +61,12 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
     private bool _exclusionUnsaved;
 
     /// <summary>
-    /// Puts <see cref="Placeholders.PlaceholderItems.Scheme"/> in every Trakt user's excluded locations where it is missing, and
-    /// saves the Trakt plugin's settings when that changed one; the only thing the plugin writes there. Every loaded copy counts,
-    /// one disabled until the next restart included, as it still sends. True when no loaded copy would send a placeholder; false
-    /// when one's settings do not have the shape of v31 to v33 or could not be saved.
+    /// Puts <see cref="Placeholders.PlaceholderItems.Scheme"/> in every Trakt user's excluded locations where it is missing, on the
+    /// settings object the plugin runs with, in place, and saves that object when that changed one (prod safety fixes review, P2 6:
+    /// never a captured copy, which would put back settings an administrator changed meanwhile). Every loaded copy counts, one
+    /// disabled until the next restart included, as it still sends. True when no loaded copy would send a placeholder: every
+    /// user's list in memory has the scheme, which the plugin reads at each send; a save that fails is tried again at the next
+    /// call. False when one's settings do not have the shape of v31 to v33.
     /// </summary>
     public bool ExcludePlaceholders()
     {
@@ -72,27 +77,23 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
                 foreach (var plugin in plugins.Plugins.ToArray().Where(candidate => candidate.Id == PluginId && candidate.Instance is not null))
                 {
                     if (plugin.Instance is not IHasPluginConfiguration configured || configured.Configuration is not { } configuration ||
-                        configuration.GetType().GetProperty("TraktUsers", BindingFlags.Public | BindingFlags.Instance)?.GetValue(configuration)
-                            is not IEnumerable users)
+                        AddExclusion(configuration) is not { } changed)
                         return false;
-                    var changed = 0;
-                    foreach (var user in users)
-                    {
-                        if (user is null) continue;
-                        var property = user.GetType().GetProperty("LocationsExcluded", BindingFlags.Public | BindingFlags.Instance);
-                        if (property is null || property.PropertyType != typeof(string[]) || !property.CanWrite) return false;
-                        var current = property.GetValue(user) as string[] ?? [];
-                        if (current.Contains(Placeholders.PlaceholderItems.Scheme, StringComparer.OrdinalIgnoreCase)) continue;
-                        property.SetValue(user, current.Append(Placeholders.PlaceholderItems.Scheme).ToArray());
-                        changed++;
-                    }
-
                     if (changed == 0 && !_exclusionUnsaved) continue;
-                    // Excluded in memory already; a save that fails is tried again at the next check.
                     _exclusionUnsaved = true;
-                    configured.UpdateConfiguration(configuration);
-                    _exclusionUnsaved = false;
-                    logger.LogInformation("JellyfinMod excluded its placeholders from the Trakt plugin for {Count} user(s)", changed);
+                    try
+                    {
+                        // BasePlugin's own save of the object it holds now, as the Trakt plugin saves after a sign-in.
+                        configured.GetType().GetMethod("SaveConfiguration", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)!
+                            .Invoke(configured, null);
+                        _exclusionUnsaved = false;
+                        logger.LogInformation("JellyfinMod excluded its placeholders from the Trakt plugin for {Count} user(s)", changed);
+                    }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        logger.LogWarning("JellyfinMod excluded its placeholders from the Trakt plugin in memory but could not save its settings: {Error}",
+                            (error.InnerException ?? error).GetType().Name);
+                    }
                 }
 
                 return true;
@@ -103,6 +104,57 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
                 return false;
             }
         }
+    }
+
+    /// <summary>
+    /// Rewrites a settings save for the Trakt plugin (<c>POST /Plugins/{id}/Configuration</c>) before Jellyfin reads it, so the
+    /// settings it installs already leave placeholders out (prod safety fixes review, P1 4): the body is read as the plugin's
+    /// settings type with Jellyfin's own JSON options, the scheme is added to every user's excluded locations, and the result
+    /// replaces the body. False, with the body left as it was, when it could not be read or has another shape.
+    /// </summary>
+    public async Task<bool> ExcludeInSaveAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        if (Copies().Select(plugin => plugin.Instance).OfType<IHasPluginConfiguration>().FirstOrDefault() is not { } configured) return false;
+        using var buffer = new MemoryStream();
+        await request.Body.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        var original = buffer.ToArray();
+        request.Body = new MemoryStream(original);
+        try
+        {
+            if (JsonSerializer.Deserialize(original, configured.ConfigurationType, JsonDefaults.Options) is not { } configuration ||
+                AddExclusion(configuration) is null)
+                return false;
+            var rewritten = JsonSerializer.SerializeToUtf8Bytes(configuration, configured.ConfigurationType, JsonDefaults.Options);
+            request.Body = new MemoryStream(rewritten);
+            request.ContentLength = rewritten.Length;
+            return true;
+        }
+        catch (Exception error) when (error is JsonException or NotSupportedException or ArgumentException or TargetInvocationException)
+        {
+            logger.LogDebug("JellyfinMod could not read a Trakt plugin settings save: {Error}", error.GetType().Name);
+            return false;
+        }
+    }
+
+    /// <summary>Adds the scheme to every user's excluded locations in one settings object; how many changed, or null for another shape.</summary>
+    private static int? AddExclusion(object configuration)
+    {
+        if (configuration.GetType().GetProperty("TraktUsers", BindingFlags.Public | BindingFlags.Instance)?.GetValue(configuration)
+            is not IEnumerable users)
+            return null;
+        var changed = 0;
+        foreach (var user in users)
+        {
+            if (user is null) continue;
+            var property = user.GetType().GetProperty("LocationsExcluded", BindingFlags.Public | BindingFlags.Instance);
+            if (property is null || property.PropertyType != typeof(string[]) || !property.CanWrite) return null;
+            var current = property.GetValue(user) as string[] ?? [];
+            if (current.Contains(Placeholders.PlaceholderItems.Scheme, StringComparer.OrdinalIgnoreCase)) continue;
+            property.SetValue(user, current.Append(Placeholders.PlaceholderItems.Scheme).ToArray());
+            changed++;
+        }
+
+        return changed;
     }
 
     private LocalPlugin[] Copies()

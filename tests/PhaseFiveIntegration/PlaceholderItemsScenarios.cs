@@ -2,6 +2,7 @@ using System.Text.Json;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
 using JellyfinMod.Services.Placeholders;
+using JellyfinMod.Services.Trakt;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Entities;
@@ -28,6 +29,116 @@ internal static class PlaceholderItemsScenarios
         await StubCleanupAsync(host, admin, world, dbPath);
         await DeleteRepairAsync(world, dbPath);
         CacheRefresh(host, world);
+        TraktGuard(host, world);
+    }
+
+    /// <summary>
+    /// Prod safety fixes review, P1 4 and P2 6: the stock Trakt plugin's settings get the placeholder exclusion on the object it runs
+    /// with, saved by the plugin's own save, never by putting back a copy; and when its settings cannot take it (another shape),
+    /// the placeholders are removed so it finds none to send, real items kept. The stock plugin is a stand-in of its settings'
+    /// shape (v33: <c>TraktUsers[].LocationsExcluded</c>); the live save path is checked against the real plugin on an environment.
+    /// </summary>
+    private static void TraktGuard(PluginHost host, World world)
+    {
+        // A real series with a placeholder episode under it, as the placeholder sync makes one for a missing episode.
+        var real = new MediaBrowser.Controller.Entities.TV.Series
+        {
+            Id = Guid.NewGuid(), Name = "Guard Show", Path = Path.Combine(world.Tv.Location, "Guard Show [tmdbid-99001]")
+        };
+        var placeholder = new MediaBrowser.Controller.Entities.TV.Episode
+        {
+            Id = Guid.NewGuid(), Name = "Guard Missing", Path = PlaceholderItems.EpisodePath(real.Id, 1, 1), IsPlaceHolder = true,
+            SeriesId = real.Id, ParentIndexNumber = 1, IndexNumber = 1
+        };
+        world.Native.Add(world.Tv, real);
+        world.Native.Add(world.Tv, placeholder);
+        var library = host.Service<MediaBrowser.Controller.Library.ILibraryManager>();
+        try
+        {
+            var user = new StandInTraktUser { LocationsExcluded = ["/media/other"], PostUnwatchedHistory = true };
+            var settings = new StandInTraktSettings { TraktUsers = [user] };
+            var stock = new StandInTrakt(settings);
+            var guard = GuardFor(stock);
+            Assert(guard.Enforce() && ReferenceEquals(stock.Configuration, settings) &&
+                user.LocationsExcluded.SequenceEqual(["/media/other", PlaceholderItems.Scheme]) && user.PostUnwatchedHistory &&
+                stock.Saves == 1 && stock.Updates == 0 && library.GetItemById(placeholder.Id) is not null,
+                $"The exclusion is added to the settings the Trakt plugin runs with and saved by its own save, no copy put back: saves {stock.Saves}, " +
+                $"replacements {stock.Updates}, excluded [{string.Join(", ", user.LocationsExcluded)}]");
+            Assert(guard.Enforce() && stock.Saves == 1, "With the exclusion in place nothing is saved again");
+
+            var wrong = new StandInTrakt(new MediaBrowser.Model.Plugins.BasePluginConfiguration());
+            var enforced = GuardFor(wrong).Enforce();
+            Assert(!enforced && library.GetItemById(placeholder.Id) is null && library.GetItemById(real.Id) is not null &&
+                wrong.Saves == 0 && wrong.Updates == 0,
+                "Settings of another shape fail closed: the placeholders are removed, real items kept, the Trakt plugin's settings untouched " +
+                $"[enforced {enforced}, placeholder kept {library.GetItemById(placeholder.Id) is not null}, real kept {library.GetItemById(real.Id) is not null}]");
+        }
+        finally
+        {
+            world.Native.Forget(placeholder);
+            world.Native.Forget(real);
+        }
+
+        TraktPlaceholderGuard GuardFor(StandInTrakt stock)
+        {
+            var local = new MediaBrowser.Common.Plugins.LocalPlugin(world.Folder, true, new MediaBrowser.Common.Plugins.PluginManifest
+            {
+                Id = TraktStockPlugin.PluginId, Name = "Trakt", Version = "33.0.0.0", Status = MediaBrowser.Model.Plugins.PluginStatus.Active
+            }) { Instance = stock };
+            var plugins = Stub<MediaBrowser.Common.Plugins.IPluginManager>.Create((method, _) => method.Name == "get_Plugins" ? new[] { local } : null);
+            return new TraktPlaceholderGuard(new TraktStockPlugin(plugins, Microsoft.Extensions.Logging.Abstractions.NullLogger<TraktStockPlugin>.Instance),
+                Stub<MediaBrowser.Model.Tasks.ITaskManager>.Create((_, _) => null), library, host.Service<ReconciliationLibraryLock>(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<TraktPlaceholderGuard>.Instance);
+        }
+    }
+
+    /// <summary>The stock Trakt plugin as JellyfinMod sees it: its id, and settings it saves with its own save.</summary>
+    private sealed class StandInTrakt(MediaBrowser.Model.Plugins.BasePluginConfiguration configuration)
+        : MediaBrowser.Common.Plugins.IPlugin, MediaBrowser.Common.Plugins.IHasPluginConfiguration
+    {
+        public int Saves { get; private set; }
+
+        public int Updates { get; private set; }
+
+        public string Name => "Trakt";
+
+        public string Description => "Stand-in";
+
+        public Guid Id => TraktStockPlugin.PluginId;
+
+        public Version Version => new(33, 0, 0, 0);
+
+        public string AssemblyFilePath => string.Empty;
+
+        public bool CanUninstall => false;
+
+        public string DataFolderPath => string.Empty;
+
+        public Type ConfigurationType => configuration.GetType();
+
+        public MediaBrowser.Model.Plugins.BasePluginConfiguration Configuration => configuration;
+
+        public MediaBrowser.Model.Plugins.PluginInfo GetPluginInfo() => null!;
+
+        public void OnUninstalling()
+        {
+        }
+
+        public void UpdateConfiguration(MediaBrowser.Model.Plugins.BasePluginConfiguration replacement) => Updates++;
+
+        public void SaveConfiguration() => Saves++;
+    }
+
+    private sealed class StandInTraktSettings : MediaBrowser.Model.Plugins.BasePluginConfiguration
+    {
+        public StandInTraktUser[] TraktUsers { get; set; } = [];
+    }
+
+    private sealed class StandInTraktUser
+    {
+        public string[] LocationsExcluded { get; set; } = [];
+
+        public bool PostUnwatchedHistory { get; set; }
     }
 
     /// <summary>
