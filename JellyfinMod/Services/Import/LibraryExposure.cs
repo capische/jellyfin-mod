@@ -1,5 +1,4 @@
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Model.Entities;
 
 namespace JellyfinMod.Services.Import;
 
@@ -21,10 +20,9 @@ public enum ExposureRelation
 
 /// <summary>One library location that shows a path.</summary>
 /// <param name="LibraryId">The library, when its id reads as one.</param>
-/// <param name="Tracked">Whether it is a movie or TV library, whose files the catalog binds.</param>
 /// <param name="Location">The location as the library lists it.</param>
 /// <param name="Relation">How it shows the path.</param>
-public sealed record LibraryExposureHit(Guid? LibraryId, bool Tracked, string Location, ExposureRelation Relation);
+public sealed record LibraryExposureHit(Guid? LibraryId, string Location, ExposureRelation Relation);
 
 /// <summary>
 /// Whether a library shows a directory entry, by more than its path (prod safety review 2, findings 4 and 5): canonical paths
@@ -51,8 +49,7 @@ public static class LibraryExposure
             {
                 var relation = Relate(files, mounts, canonicalPath, location);
                 if (relation == ExposureRelation.Unknown) return null;
-                if (relation != ExposureRelation.None) hits.Add(new(libraryId,
-                    folder.CollectionType is CollectionTypeOptions.movies or CollectionTypeOptions.tvshows, location, relation));
+                if (relation != ExposureRelation.None) hits.Add(new(libraryId, location, relation));
             }
         }
 

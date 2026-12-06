@@ -519,10 +519,11 @@ internal sealed partial class NativeWorld
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
             {
-                // Every library over the item's folder, as Jellyfin answers for overlapping libraries.
+                // As Jellyfin 12.4 answers (LibraryManager.GetCollectionFolders): the item's top physical folder is matched against
+                // each library's own folders, so a library over the same folder is listed and one over a folder above it is not.
                 var shown = (BaseItem)arguments![0]!;
                 var owner = LibraryOf(shown);
-                return Libraries.Where(folder => folder == owner || shown.Path is { } path && path.StartsWith(folder.Location + "/", StringComparison.Ordinal))
+                return Libraries.Where(folder => folder == owner || owner is not null && folder.Location == owner.Location)
                     .Cast<Folder>().ToList();
             }
             case "DeleteItem": Delete((BaseItem)arguments![0]!); return null;

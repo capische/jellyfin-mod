@@ -1376,21 +1376,25 @@ public sealed class RetentionExecutor(
 
     /// <summary>
     /// Why a file must not be unlinked although its bindings allow it, or null. Every library that shows it counts (prod safety
-    /// review 2, finding 5): one that shows it under another name (a bind mount or another name for a folder above it), or one
-    /// of a type the catalog does not bind, refuses. Another movie or TV library over the same folder is accounted for by its
-    /// bindings, which the caller has read, as long as every item Jellyfin holds at the path is one being removed here, shown only
-    /// by the libraries whose bindings are removed: an item with no usable identity has no binding, and one item can be in two
-    /// libraries with a binding in one. What cannot be read refuses.
+    /// review 2, finding 5): one that shows it under another name (a bind mount or another name for a folder above it) refuses,
+    /// and so does any other library, of whatever type, unless it lists the very location a library whose bindings are removed
+    /// here lists (prod safety fixes review, P1 2): Jellyfin's collection folders of an item name every library over its root
+    /// folder but not one over a folder above or below it, so only a library at the same location is seen by the item check that
+    /// follows. That check then needs every item Jellyfin holds at the path to be one being removed here, shown only by those
+    /// libraries: an item with no usable identity has no binding, and one item can be in two libraries with a binding in one.
+    /// What cannot be read refuses.
     /// </summary>
     private string? ExposureReason(string canonicalPath, IReadOnlySet<Guid> libraries, IReadOnlySet<Guid> itemIds)
     {
         try
         {
             if (Import.LibraryExposure.Find(library, files, canonicalPath) is not { } hits) return RetentionExecutionReasons.SharedExposure;
+            var removedLocations = hits.Where(hit => hit.LibraryId is { } id && libraries.Contains(id))
+                .Select(hit => hit.Location).ToHashSet(StringComparer.Ordinal);
             foreach (var hit in hits)
             {
                 if (hit.Relation != Import.ExposureRelation.SamePath) return RetentionExecutionReasons.SharedExposure;
-                if (!hit.Tracked && !(hit.LibraryId is { } id && libraries.Contains(id))) return RetentionExecutionReasons.SharedExposure;
+                if (!removedLocations.Contains(hit.Location)) return RetentionExecutionReasons.SharedExposure;
             }
 
             return library.GetItemList(new InternalItemsQuery

@@ -1640,6 +1640,19 @@ internal static partial class Phase5
             $"Retention never unlinks a file a second movie library shows with no binding of its own (prod safety 5): " +
             $"{secondReclaim.State}/{secondReclaim.Reason}, kept {File.Exists(sharedMovie)}");
         aliasLibraries.Remove(secondMovies);
+        // And a second movie library over the folder above (prod safety fixes review, P1 2): Jellyfin's collection folders of the
+        // item do not list it, since they match the item's top folder only; the library still shows the file and is refused.
+        var aboveMovies = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Above Movies", CollectionType = Jellyfin.Data.Enums.CollectionType.movies,
+            Location = Path.Combine(aliasA!, aliasRoot)
+        };
+        aliasLibraries.Add(aboveMovies);
+        var aboveReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(aboveReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never unlinks a file a movie library over a folder above shows with no binding of its own (prod safety fixes P1 2): " +
+            $"{aboveReclaim.State}/{aboveReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+        aliasLibraries.Remove(aboveMovies);
         aliasLibraries.Remove(sharedTracked);
         await using (var database = new ModDbContext(dbPath))
         {
