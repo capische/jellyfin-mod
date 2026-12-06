@@ -28,7 +28,8 @@ public sealed record LibraryExposureHit(Guid? LibraryId, string Location, Exposu
 /// Whether a library shows a directory entry, by more than its path (prod safety review 2, findings 4 and 5): canonical paths
 /// resolve links but not bind mounts, so <c>/legacy-TV</c> and <c>/data/downloads/TV</c> can be one folder. A location shows a
 /// path when the path lies under it by name, when the mount table places both on one device with the path's place inside the
-/// location's (<see cref="MountExposure"/>), or when a folder above the path is the location's folder by device and inode.
+/// location's (<see cref="MountExposure"/>), when a mount below the location shows it, or when a folder above the path is the
+/// location's folder by device and inode.
 /// Every library counts, whatever its type. Anything that cannot be read is <see cref="ExposureRelation.Unknown"/>.
 /// </summary>
 public static class LibraryExposure
@@ -90,6 +91,8 @@ public static class LibraryExposure
         if (MediaStorageIdentity.Contains(outer, innerCanonical)) return ExposureRelation.SamePath;
         if (mounts.Locate(innerCanonical) is not { } inner || mounts.Locate(outer) is not { } place) return ExposureRelation.Unknown;
         if (inner.Device == place.Device && MediaStorageIdentity.Contains(place.SourcePath, inner.SourcePath)) return ExposureRelation.Alias;
+        // A mount below the location that shows the entry, or a part of it (a download folder bind-mounted into a library's tree).
+        if (mounts.ExposesBelow(outer, inner.Device, inner.SourcePath)) return ExposureRelation.Alias;
 
         // A folder above the entry (or the entry itself, when it is a folder) that is the location's folder by device and inode.
         var current = innerCanonical;

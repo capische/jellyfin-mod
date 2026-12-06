@@ -1400,6 +1400,30 @@ internal static partial class Phase5
         var aliasFile = transmission.Local("/data/alias/dl/" + heldAliasK.Files[0].Name);
         Directory.CreateDirectory(Path.GetDirectoryName(aliasFile)!);
         await File.WriteAllBytesAsync(aliasFile, new byte[Size]);
+        // Prod safety fixes review, P1 1: a library over a folder that holds a mount of the download side below it ("Nested Legacy":
+        // the runner mounts the whole alias folder again at <location>/Imported) shows the torrent's data, though neither its
+        // location nor any folder above the data is the download folder. The queue neither deletes the data nor lets it seed on
+        // inside that library; the same removal without the library goes through below.
+        var nestedLocation = Environment.GetEnvironmentVariable("JFMOD_NESTED_LIBRARY");
+        Assert(nestedLocation is { Length: > 0 } && Directory.Exists(Path.Combine(nestedLocation, "Imported", aliasRoot, "dl")),
+            "The nested-mount case runs: JFMOD_NESTED_LIBRARY names a folder with the alias folder mounted at its Imported subfolder");
+        var nestedLibrary = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Nested Legacy", CollectionType = Jellyfin.Data.Enums.CollectionType.movies, Location = nestedLocation!
+        };
+        aliasLibraries.Add(nestedLibrary);
+        foreach (var deleteFiles in new[] { true, false })
+        {
+            using var nestedRemove = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedK.Id}")
+                { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles, blocklist = false }) });
+            var nestedBody = await nestedRemove.Content.ReadAsStringAsync();
+            Assert(nestedRemove.StatusCode == HttpStatusCode.Conflict && File.Exists(aliasFile) && transmission.Torrents.ContainsKey(hashK) &&
+                transmission.RemoveDeletedData.All(deleted => !deleted),
+                $"The queue never removes a torrent whose data a library shows through a mount below its folder (deleteFiles={deleteFiles}, " +
+                $"prod safety fixes P1 1): {(int)nestedRemove.StatusCode} {nestedBody} file={File.Exists(aliasFile)}");
+        }
+
+        aliasLibraries.Remove(nestedLibrary);
         // Prod safety review 2, finding 4: once a library shows the download folder under another mount ("Alias Downloads" is the
         // same folder through the first mount), the queue never lets the client delete the torrent's data, which is library media
         // there, and the folder is refused as a download folder. Before, both compared path strings and the client deleted it.
@@ -1435,7 +1459,8 @@ internal static partial class Phase5
         // alias library was added.
         aliasLibraries.Remove(aliasDownloads);
         await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedK.Id}")
-            { Content = JsonContent.Create(new { removeFromClient = true, blocklist = false }) }), 200, "Remove the aliased torrent from the queue");
+            { Content = JsonContent.Create(new { removeFromClient = true, blocklist = false }) }), 200,
+            "Remove the aliased torrent from the queue (with no library showing its data, the nested-mount refusal above does not apply)");
         aliasLibraries.Add(aliasDownloads);
         // The alias library scans the same directory entry under its own name, and the catalog binds it.
         await using (var database = new ModDbContext(dbPath))

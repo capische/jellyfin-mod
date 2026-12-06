@@ -56,6 +56,16 @@ public sealed class MountExposure
         return (best.Device, Join(best.Root, relative), best.FileSystem);
     }
 
+    /// <summary>
+    /// Whether a mount below <paramref name="canonicalFolder"/> (its mount point inside the folder, not the folder itself) shows
+    /// the place <paramref name="device"/>/<paramref name="sourcePath"/> or a part of it (prod safety fixes review, P1 1): a folder
+    /// bind-mounted into a library's tree puts what it holds in that library, which neither the folder's own mount nor the
+    /// ancestor walk sees.
+    /// </summary>
+    public bool ExposesBelow(string canonicalFolder, string device, string sourcePath) =>
+        _mounts.Any(mount => mount.MountPoint != canonicalFolder && Within(canonicalFolder, mount.MountPoint) && mount.Device == device &&
+            (MediaStorageIdentity.Contains(mount.Root, sourcePath) || MediaStorageIdentity.Contains(sourcePath, mount.Root)));
+
     private static bool Within(string folder, string path) =>
         folder == "/" || path == folder || path.StartsWith(folder.TrimEnd('/') + "/", StringComparison.Ordinal);
 
