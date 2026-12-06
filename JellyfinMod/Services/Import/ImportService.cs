@@ -699,21 +699,21 @@ public sealed class ImportService(
                 operation.UpdatedAt = Now;
                 await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
 
-                // Only a folder this attempt provably made (mkdir succeeded here) is ever removed again; one another process
-                // made meanwhile is used and kept (prod safety review 2, finding 8).
-                var created = new List<(string Path, string Identity)>();
+                // Folders are made with mkdir(2), so one another process made meanwhile is never taken for this attempt's own.
+                // None is ever removed again, even when the link below fails (prod safety fixes review, P2 7): a pathname check cannot
+                // prove the folder is still the one made here, so an empty folder may stay behind.
+                var created = new List<string>();
                 try
                 {
                     foreach (var directory in plan.MissingDirectories)
                     {
-                        if (files.CreateOwnDirectory(directory, out var existed) is { } identity) created.Add((directory, identity));
+                        if (files.CreateOwnDirectory(directory, out var existed)) created.Add(directory);
                         else if (!existed && !Directory.Exists(directory))
                             throw new IOException("The folder " + directory + " could not be created.");
                     }
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
-                    RemoveCreated(created);
                     await BlockAsync(operation, ImportReasons.DestinationNotWritable, "The library folder cannot be written.")
                         .ConfigureAwait(false);
                     return;
@@ -722,7 +722,6 @@ public sealed class ImportService(
                 var result = files.Link(source.CanonicalPath, plan.Path!);
                 if (!result.Linked)
                 {
-                    RemoveCreated(created);
                     var (linkReason, linkDetail) = result.CrossDevice
                         ? (ImportReasons.CrossFilesystem, "The download and the library are on different mounts; nothing was copied.")
                         : result.Exists
@@ -742,7 +741,7 @@ public sealed class ImportService(
 
                 // The host's watcher reports the topmost folder this link created; its refresher groups this import
                 // under that folder, or under the file when the folders already existed (P5.I5 scan wait).
-                operation.RefreshAnchorPath = created.Count > 0 ? created[0].Path : plan.Path;
+                operation.RefreshAnchorPath = created.Count > 0 ? created[0] : plan.Path;
                 await MarkLinkedAsync(operation, linked).ConfigureAwait(false);
                 SwapPlaceholders(operation, episode);
                 logger.LogInformation("Import {Operation} hardlinked the download into library {Library}", operation.Id,
@@ -780,12 +779,6 @@ public sealed class ImportService(
         operation.Error = null;
         operation.UpdatedAt = Now;
         await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
-    }
-
-    private void RemoveCreated(List<(string Path, string Identity)> created)
-    {
-        // Only folders this attempt created, deepest first, and only while they are still the same folder and empty.
-        for (var index = created.Count - 1; index >= 0; index--) files.RemoveOwnDirectory(created[index].Path, created[index].Identity);
     }
 
     /// <summary>

@@ -232,37 +232,23 @@ public sealed partial class UnixFileInspector
 
     /// <summary>
     /// Creates one directory with <c>mkdir(2)</c>, which fails when anything already has the name, so a directory another process
-    /// made meanwhile is never taken for the caller's own (prod safety review 2, finding 8). Returns the new directory's device and
-    /// inode, or null when it was not made here: <paramref name="existed"/> is then true when the name was already there, false
-    /// when the directory could not be made. Off Linux the directory is made as before and never called the caller's own.
+    /// made meanwhile is never taken for the caller's own (prod safety review 2, finding 8). True when it was made here; otherwise
+    /// <paramref name="existed"/> is true when the name was already there, false when the directory could not be made. Off Linux
+    /// the directory is made as before and never called the caller's own.
     /// </summary>
-    public string? CreateOwnDirectory(string path, out bool existed)
+    public bool CreateOwnDirectory(string path, out bool existed)
     {
         existed = false;
         if (!OperatingSystem.IsLinux())
         {
             existed = Directory.Exists(path);
             if (!existed) Directory.CreateDirectory(path);
-            return null;
+            return false;
         }
 
-        if (NativeMethods.MakeDirectory(path, 0x1ff) != 0)
-        {
-            existed = Marshal.GetLastPInvokeError() == ErrorExists;
-            return null;
-        }
-
-        return TryGetDirectoryId(path, out var id) ? id : null;
-    }
-
-    /// <summary>
-    /// Removes a directory the caller made with <see cref="CreateOwnDirectory"/>, only while it is still that same directory
-    /// (<paramref name="identity"/>) and empty; anything else is left alone.
-    /// </summary>
-    public bool RemoveOwnDirectory(string path, string identity)
-    {
-        if (!OperatingSystem.IsLinux() || !TryGetDirectoryId(path, out var current) || current != identity) return false;
-        return NativeMethods.RemoveDirectory(path) == 0;
+        if (NativeMethods.MakeDirectory(path, 0x1ff) == 0) return true;
+        existed = Marshal.GetLastPInvokeError() == ErrorExists;
+        return false;
     }
 
     private const int AccessWrite = 2;
@@ -786,8 +772,6 @@ public sealed partial class UnixFileInspector
         [LibraryImport("libc", EntryPoint = "statvfs", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         internal static partial int StatVfs(string path, IntPtr buffer);
 
-        [LibraryImport("libc", EntryPoint = "rmdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
-        internal static partial int RemoveDirectory(string path);
 
         [LibraryImport("libc", EntryPoint = "mkdir", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         internal static partial int MakeDirectory(string path, uint mode);

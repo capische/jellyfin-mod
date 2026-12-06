@@ -944,8 +944,9 @@ internal static partial class Phase5
         transmission.Torrents[hashD].DownloadDir = "/other/torrents/jfmod";
         transmission.Progress(hashD, 1.0);
         var blockedD = await BlockedAsync(dbPath, grabD, Tick);
+        var crossFolder = Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]");
         Assert(blockedD.Reason == ImportReasons.CrossFilesystem && LibraryFiles(world).SequenceEqual(libraryFilesBefore) &&
-            !Directory.Exists(Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]")),
+            !Directory.Exists(crossFolder),
             "A download on another mount is blocked as cross_filesystem; nothing is copied or created in the library");
         // Prod safety review 2, finding 8: back on one mount, another organizer makes the movie's folder, which this process may not
         // write, after the import planned it as missing and before the import makes it. The import does not take it for its own:
@@ -954,7 +955,6 @@ internal static partial class Phase5
         // makes the folder.
         transmission.Torrents[hashD].DownloadDir = downloadDirD;
         transmission.Progress(hashD, 1.0);
-        var crossFolder = Path.Combine(world.Movies.Location, "Cross Movie (2021) [tmdbid-110]");
         var writer = new SqliteConnection($"Data Source={dbPath};Pooling=False");
         await writer.OpenAsync();
         Task racedTick;
