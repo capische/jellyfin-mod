@@ -250,6 +250,25 @@ try
     Check(Archives().Length == 1 && File.ReadAllText(Archives()[0]) == foreign, "the edited document is archived (prod safety 10)");
     Check((await EditedEngine().ReconcileAsync(true, editedWeb, "startup", default)).Status == "inconsistent" &&
         File.ReadAllText(edited.Index) == foreign && Archives().Length == 1, "a second restart still keeps it and archives it once");
+    // Prod safety fixes review, P2 8: the kept page loads the bundle it was patched with. An upgrade installs a newer bundle and
+    // prunes, but never the bundle the takeover's record names, however long ago it was superseded.
+    var editedRecordFile = Path.Combine(editedState, "state.json");
+    var keptRecord = JsonSerializer.Deserialize<TakeoverRecord>(File.ReadAllText(editedRecordFile))!;
+    Directory.CreateDirectory(Path.Combine(bundlesRoot, "00000000000b"));
+    File.WriteAllText(Path.Combine(bundlesRoot, "00000000000b", "jellyfinmod.html"), "bundle the kept page loads");
+    File.WriteAllText(Path.Combine(bundlesRoot, "retained.json"), JsonSerializer.Serialize(new Dictionary<string, DateTime>
+    {
+        ["00000000000b"] = DateTime.UtcNow.AddDays(-90), [store.Current!.BundleId] = DateTime.UtcNow.AddDays(-1)
+    }));
+    File.WriteAllText(editedRecordFile, JsonSerializer.Serialize(keptRecord with { BundleId = "00000000000b" }));
+    var keepingStore = new WebBundleStore(Path.Combine(root, "bundles"), Path.GetDirectoryName(package)!, NullLogger<WebBundleStore>.Instance);
+    await keepingStore.InstallAsync(14, CancellationToken.None, EditedEngine().RecordedBundleId);
+    Check(Directory.Exists(Path.Combine(bundlesRoot, "00000000000b")) && keepingStore.RetainedBundleIds.Contains("00000000000b"),
+        "the bundle a kept page loads is never pruned (prod safety fixes P2 8): " + string.Join(",", keepingStore.RetainedBundleIds));
+    var pruningStore = new WebBundleStore(Path.Combine(root, "bundles"), Path.GetDirectoryName(package)!, NullLogger<WebBundleStore>.Instance);
+    await pruningStore.InstallAsync(14, CancellationToken.None);
+    Check(!Directory.Exists(Path.Combine(bundlesRoot, "00000000000b")), "control: with no recorded patch naming it, the expired bundle is pruned");
+    File.WriteAllText(editedRecordFile, JsonSerializer.Serialize(keptRecord));
     Check((await EditedEngine().ReconcileAsync(false, editedWeb, "restoreStock", default)).Status == "stock" &&
         File.ReadAllText(edited.Index) == edited.Stock && Archives().Length == 1, "Restore stock now restores the original bytes, the edit stays archived");
     Check((await EditedEngine().ReconcileAsync(true, editedWeb, "setting", default)).Status == "patched", "turning the takeover on patches again");

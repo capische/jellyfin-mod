@@ -64,6 +64,9 @@ public sealed class WebRootTakeover
         _baseUrl = string.IsNullOrEmpty(baseUrl.Trim('/')) ? string.Empty : "/" + baseUrl.Trim('/');
     }
 
+    /// <summary>The bundle the recorded patch of the live page loads, or null when no patch is recorded.</summary>
+    public string? RecordedBundleId => ReadState()?.BundleId;
+
     /// <summary>Gets the last observed state.</summary>
     public TakeoverState State { get; private set; } = new();
 
