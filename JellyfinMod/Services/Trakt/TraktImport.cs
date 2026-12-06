@@ -25,7 +25,7 @@ public sealed record TraktImportResult(int Brought, string? Error);
 /// Trakt has watched (the higher play count, Trakt's time only when more than 10 minutes newer, a show's rewatch reset
 /// honoured); marks unwatched here what Trakt has no play of only with the Careful switch, after the person's first Sync Now and
 /// never for a title waiting to be sent; sets resume points from Trakt's
-/// paused list when Trakt's pause is newer. Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
+/// paused list when Trakt's pause is newer. The plugin's placeholders take the watches only (user, 2026-12-06). Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
 /// retention reads it as "watched on another device (Trakt)", nothing it saves is sent back, and the Trakt indicator's
 /// listener (Q16) records it.
 /// </summary>
@@ -61,7 +61,7 @@ public sealed class TraktImport(
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
             Recursive = true,
             IsVirtualItem = false
-        }).Where(item => TraktItems.CanSync(item, account, library)).ToList();
+        }).Where(item => TraktItems.CanImport(item, account, library)).ToList();
         // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is (count and
         // newest addition).
         var stamp = JsonSerializer.Serialize(new
@@ -100,7 +100,8 @@ public sealed class TraktImport(
                     Save(user, item, data, cancellationToken);
                     if (became) changed.Add((item, "imported", null, DateTime.UtcNow));
                 }
-                else if (watch is null && unwatch && data.Played && !waiting.Contains(item.Id))
+                // A placeholder only ever takes Trakt's watches (user, 2026-12-06).
+                else if (watch is null && unwatch && data.Played && !waiting.Contains(item.Id) && !TraktPlaceholders.IsPlaceholder(item))
                 {
                     data.Played = false;
                     data.PlayCount = 0;
@@ -117,7 +118,7 @@ public sealed class TraktImport(
             if (paused is null || pausedEpisodes is null) return new(changed.Count, "Trakt could not be reached");
             foreach (var entry in paused.Concat(pausedEpisodes))
             {
-                var item = items.FirstOrDefault(candidate => Names(entry, candidate));
+                var item = items.FirstOrDefault(candidate => !TraktPlaceholders.IsPlaceholder(candidate) && Names(entry, candidate));
                 var data = item is null ? null : userData.GetUserData(user, item);
                 if (item is null || data is null || item.RunTimeTicks is not > 0 || data.Played) continue;
                 var pausedAt = Time(entry["paused_at"]);

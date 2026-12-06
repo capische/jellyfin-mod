@@ -20,9 +20,16 @@ public static class TraktItems
     /// Whether this item is sent to (and changed from) Trakt for this person. <paramref name="libraries"/>: the ids of the libraries a
     /// removed title was in when it was removed (they no longer resolve from the title then); null reads them from the title.
     /// </summary>
-    public static bool CanSync(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
+    public static bool CanSync(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null) =>
+        !TraktPlaceholders.IsPlaceholder(item) && CanImport(item, account, library, libraries);
+
+    /// <summary>
+    /// Whether Trakt's watches may be brought to the item: <see cref="CanSync"/>'s rule with the plugin's placeholders let in (user,
+    /// 2026-12-06: what Trakt has watched shows watched here, placeholder or not). Nothing is ever sent for a placeholder.
+    /// </summary>
+    public static bool CanImport(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
     {
-        if (item is not (Movie or Episode) || item.Path is null || item.IsVirtualItem || TraktPlaceholders.IsPlaceholder(item)) return false;
+        if (item is not (Movie or Episode) || item.Path is null || item.IsVirtualItem) return false;
         if (IsExcluded(item, account, library, libraries)) return false;
         if (item is Movie movie) return movie.HasProviderId(MetadataProvider.Imdb) || movie.HasProviderId(MetadataProvider.Tmdb);
         return item is Episode episode && library.GetItemById(episode.SeriesId) is Series series &&
