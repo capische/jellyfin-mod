@@ -131,6 +131,12 @@ internal sealed partial class NativeWorld
     /// <summary>Per-user records for scenarios that need distinct native state; other items keep the completed fixture default.</summary>
     public ConcurrentDictionary<(Guid UserId, Guid ItemId), UserItemData> UserData { get; } = new();
 
+    /// <summary>
+    /// Jellyfin's per-user data cache (<c>UserDataManager</c>'s LRU, 12.4): <c>GetUserDataBatch</c> answers with the cached record
+    /// itself on a hit and caches what is stored on a miss; <c>SaveUserData</c> puts the saved record in.
+    /// </summary>
+    public ConcurrentDictionary<(Guid UserId, Guid ItemId), UserItemData> UserDataCache { get; } = new();
+
     /// <summary>Observes or fails a user data save before it is stored.</summary>
     public Action<Guid, Guid>? UserDataSaving { get; set; }
 
@@ -601,10 +607,15 @@ internal sealed class PluginHost : IAsyncDisposable
                 return world.Native.UserDataReading?.Invoke(((User)args[0]!).Id, item) ??
                     (world.Native.UserData.TryGetValue((((User)args[0]!).Id, item.Id), out var stored) ? stored
                     : new UserItemData { Key = item.Id.ToString("N"), Played = true, LastPlayedDate = time.GetUtcNow().UtcDateTime });
+            if (method.Name == "GetUserDataBatch" && args is [IReadOnlyList<BaseItem> listed, User reader])
+                return listed.ToDictionary(item => item.Id, item => world.Native.UserDataCache.GetOrAdd((reader.Id, item.Id), _ =>
+                    world.Native.UserData.TryGetValue((reader.Id, item.Id), out var stored) ? stored
+                    : new UserItemData { Key = item.Id.ToString("N"), Played = true, LastPlayedDate = time.GetUtcNow().UtcDateTime }));
             // A save is recorded and stored on the item, as Jellyfin stores a user data row for it (the watched restore, P1.FU27).
             if (method.Name == "SaveUserData" && args is [User saver, BaseItem saved, UserItemData data, ..])
             {
                 world.Native.UserDataSaving?.Invoke(saver.Id, saved.Id);
+                world.Native.UserDataCache[(saver.Id, saved.Id)] = data;
                 if (world.Native.UserData.ContainsKey((saver.Id, saved.Id))) world.Native.UserData[(saver.Id, saved.Id)] = data;
                 world.Native.SavedUserData.Enqueue((saver.Id, saved.Id, data));
                 saved.UserData = [.. saved.UserData ?? [], new UserData { ItemId = saved.Id, UserId = saver.Id, CustomDataKey = data.Key ?? saved.Id.ToString("N"),

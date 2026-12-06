@@ -22,14 +22,12 @@ namespace JellyfinMod.Services.Placeholders;
 /// filters (SQL) are right throughout.</para>
 /// <para>The remedy: once a new movie or episode's first refresh has saved it, and only when it then holds stored user data
 /// (which a brand-new item never does: such rows exist only when Jellyfin re-attached them), each such user's cached answer is
-/// compared with the rows as stored now (prod safety review 2, finding 2). When they agree, which is nearly always, nothing is
-/// written. When the cache is stale, the stored value just read goes through <c>IUserDataManager.SaveUserData</c>, the one public
-/// call that replaces the cache entry. Never a snapshot read earlier: a Trakt import or a play saved through another instance of
-/// the item since then stays. What is left is the instant between that read and that save. The save is marked
-/// <see cref="IsResaving"/> on its thread and uses
-/// <see cref="UserDataSaveReason.UpdateUserData"/>: the plugin's retention listener skips it (no completion is ever recorded
-/// from it), the Trakt plugin acts only on <c>TogglePlayed</c>, the plugin's Trakt indicator only on <c>Import</c>; InfuseSync
-/// records the item as changed, which only makes Infuse read its data again.</para>
+/// compared with the rows as stored now. When they agree, which is nearly always, nothing changes. When the cache is stale, the
+/// stored values are copied onto the cached record itself, and nothing is written to the database (prod safety fixes review,
+/// P1 3): a save of what was read could overwrite a play, a resume point or a Trakt import saved in between. Jellyfin 12.4's
+/// <c>GetUserDataBatch</c> returns the cache's own record on a hit, and its <c>ResetPlaybackStreamSelections</c> changes a cached
+/// record the same way. The cached record is taken before the stored rows are read: a save in between puts its own record in
+/// the cache, and the copy then lands on the replaced one, changing nothing anyone reads.</para>
 /// </remarks>
 public static class PlaceholderUserData
 {
@@ -40,9 +38,9 @@ public static class PlaceholderUserData
     public static bool IsResaving => _resaving;
 
     /// <summary>
-    /// Saves one user's data of an item with <see cref="UserDataSaveReason.UpdateUserData"/> under the quiet flag, as
-    /// <see cref="RefreshCache"/> does: the retention listener records no completion from it and the Trakt plugin sends nothing (the
-    /// watched restore, P1.FU27).
+    /// Saves one user's data of an item with <see cref="UserDataSaveReason.UpdateUserData"/> under the quiet flag: the retention
+    /// listener records no completion from it and the Trakt plugin sends nothing (the watched restore, P1.FU27, and the version
+    /// merge).
     /// </summary>
     public static void SaveQuietly(IUserDataManager userData, Jellyfin.Database.Implementations.Entities.User user, BaseItem item,
         UserItemData data, CancellationToken cancellationToken)
@@ -121,8 +119,8 @@ public static class PlaceholderUserData
     public static bool IsCandidate(BaseItem item) => item is Movie or Episode && item.Path is { Length: > 0 };
 
     /// <summary>
-    /// Makes Jellyfin's per-user cache of an item agree with what is stored, for each user with stored rows. Nothing is written for
-    /// a user whose cached answer already agrees. Returns how many were refreshed; never throws.
+    /// Makes Jellyfin's per-user cache of an item agree with what is stored, for each user with stored rows, without writing to the
+    /// database. Returns how many cached records were corrected; never throws.
     /// </summary>
     public static int RefreshCache(IUserDataManager userData, IUserManager users, ILibraryManager library, Guid itemId, ILogger logger)
     {
@@ -133,12 +131,19 @@ public static class PlaceholderUserData
             foreach (var userId in (listed.UserData ?? []).Where(row => row.ItemId == itemId).Select(row => row.UserId).Distinct().ToArray())
             {
                 if (users.GetUserById(userId) is not { } user) continue;
-                // A miss is filled from the fresh instance's own rows, so it agrees; a hit is what list answers give now.
+                // The cache's own record, taken first; a miss is filled from the fresh instance's own rows, so it agrees.
                 if (!userData.GetUserDataBatch([listed], user).TryGetValue(itemId, out var cached)) continue;
-                // Read again for each user, right before the one write that can follow.
                 if (StoredUserData.TryItem(library, itemId, out var fresh, out _) != StoredRead.Found || fresh is null) return refreshed;
                 if (userData.GetUserData(user, fresh) is not { } stored || SameData(cached, stored)) continue;
-                SaveQuietly(userData, user, library.GetItemById(itemId) ?? fresh, stored, CancellationToken.None);
+                cached.Played = stored.Played;
+                cached.PlayCount = stored.PlayCount;
+                cached.LastPlayedDate = stored.LastPlayedDate;
+                cached.PlaybackPositionTicks = stored.PlaybackPositionTicks;
+                cached.IsFavorite = stored.IsFavorite;
+                cached.Rating = stored.Rating;
+                cached.Likes = stored.Likes;
+                cached.AudioStreamIndex = stored.AudioStreamIndex;
+                cached.SubtitleStreamIndex = stored.SubtitleStreamIndex;
                 refreshed++;
             }
 

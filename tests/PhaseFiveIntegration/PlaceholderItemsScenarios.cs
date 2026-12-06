@@ -2,6 +2,7 @@ using System.Text.Json;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
 using JellyfinMod.Services.Placeholders;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Entities;
 using Episode = JellyfinMod.Data.Episode;
@@ -26,6 +27,69 @@ internal static class PlaceholderItemsScenarios
     {
         await StubCleanupAsync(host, admin, world, dbPath);
         await DeleteRepairAsync(world, dbPath);
+        CacheRefresh(host, world);
+    }
+
+    /// <summary>
+    /// Prod safety fixes review, P1 3: a new item's stale cached user data is corrected in the cache alone. Nothing is saved, so a
+    /// play saved by someone else between the plugin's read and its correction is never overwritten. The cache is modelled on
+    /// Jellyfin 12.4's <c>UserDataManager</c> (its source, not a running server).
+    /// </summary>
+    private static void CacheRefresh(PluginHost host, World world)
+    {
+        var user = world.Admin;
+        var movie = new MediaBrowser.Controller.Entities.Movies.Movie
+        {
+            Id = Guid.NewGuid(), Name = "Cache Check", Path = Path.Combine(world.Movies.Location, "Cache Check (2020)", "Cache Check (2020).mkv")
+        };
+        movie.UserData = [new Jellyfin.Database.Implementations.Entities.UserData
+        {
+            ItemId = movie.Id, UserId = user.Id, CustomDataKey = "cache-check", Played = true, Item = null!, User = null!
+        }];
+        var key = (user.Id, movie.Id);
+        var played = new DateTime(2026, 11, 1, 20, 0, 0, DateTimeKind.Utc);
+        world.Native.UserData[key] = new UserItemData { Key = "cache-check", Played = true, PlayCount = 2, LastPlayedDate = played, IsFavorite = true };
+        var stale = new UserItemData { Key = "cache-check" };
+        world.Native.UserDataCache[key] = stale;
+        world.Native.Add(world.Movies, movie);
+        var savesBefore = world.Native.SavedUserData.Count;
+        var userData = host.Service<MediaBrowser.Controller.Library.IUserDataManager>();
+        var users = host.Service<MediaBrowser.Controller.Library.IUserManager>();
+        var library = host.Service<MediaBrowser.Controller.Library.ILibraryManager>();
+        try
+        {
+            var refreshed = PlaceholderUserData.RefreshCache(userData, users, library, movie.Id, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            Assert(refreshed == 1 && ReferenceEquals(world.Native.UserDataCache[key], stale) && stale.Played && stale.PlayCount == 2 &&
+                stale.LastPlayedDate == played && stale.IsFavorite && world.Native.SavedUserData.Count == savesBefore,
+                $"A stale cached record is corrected in place and nothing is saved (prod safety fixes P1 3): refreshed {refreshed}, " +
+                $"played {stale.Played}, saves {world.Native.SavedUserData.Count - savesBefore}");
+
+            // Another writer saves a resume point right after the plugin read the stored rows: its save stays, and the cache holds it.
+            var staleAgain = new UserItemData { Key = "cache-check" };
+            world.Native.UserDataCache[key] = staleAgain;
+            var newer = new UserItemData { Key = "cache-check", Played = false, PlaybackPositionTicks = 12_345, LastPlayedDate = played.AddDays(1) };
+            var read = world.Native.UserData[key];
+            world.Native.UserDataReading = (_, item) =>
+            {
+                if (item.Id != movie.Id) return null;
+                world.Native.UserDataReading = null;
+                world.Native.UserData[key] = newer;
+                world.Native.UserDataCache[key] = newer;
+                return read;
+            };
+            refreshed = PlaceholderUserData.RefreshCache(userData, users, library, movie.Id, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            Assert(ReferenceEquals(world.Native.UserData[key], newer) && ReferenceEquals(world.Native.UserDataCache[key], newer) &&
+                newer.PlaybackPositionTicks == 12_345 && !newer.Played && world.Native.SavedUserData.Count == savesBefore,
+                $"A save made between the plugin's read and its correction is never overwritten (prod safety fixes P1 3): refreshed {refreshed}, " +
+                $"stored position {world.Native.UserData[key].PlaybackPositionTicks}, saves {world.Native.SavedUserData.Count - savesBefore}");
+        }
+        finally
+        {
+            world.Native.UserDataReading = null;
+            world.Native.Forget(movie);
+            world.Native.UserData.TryRemove(key, out _);
+            world.Native.UserDataCache.TryRemove(key, out _);
+        }
     }
 
     private static async Task StubCleanupAsync(PluginHost host, HttpClient admin, World world, string dbPath)
