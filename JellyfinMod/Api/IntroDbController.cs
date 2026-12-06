@@ -117,15 +117,20 @@ public sealed class IntroDbController(
 
     /// <summary>
     /// Look Again Now: forgets every answer without times (nothing submitted, or numbers TheIntroDB refused), so the next scan asks
-    /// TheIntroDB again for those titles.
+    /// TheIntroDB again for those titles. A refused title that kept earlier rows is made due rather than forgotten: without a record,
+    /// its rows would read as a takeover and wait for the refresh window.
     /// </summary>
     [HttpPost("IntroDb/LookAgain")]
     public async Task<ActionResult<IntroDbLookAgainDto>> LookAgain(CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
-        var forgotten = await database.IntroDbLookups.Where(row => row.Outcome == IntroDbOutcomes.NotFound || row.Outcome == IntroDbOutcomes.Refused)
+        var now = clock.GetUtcNow().UtcDateTime;
+        var due = await database.IntroDbLookups.Where(row => row.Outcome == IntroDbOutcomes.Refused && row.Segments > 0)
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.DueAt, now), cancellationToken);
+        var forgotten = await database.IntroDbLookups
+            .Where(row => (row.Outcome == IntroDbOutcomes.NotFound || row.Outcome == IntroDbOutcomes.Refused) && row.Segments == 0)
             .ExecuteDeleteAsync(cancellationToken);
-        return new IntroDbLookAgainDto(forgotten);
+        return new IntroDbLookAgainDto(due + forgotten);
     }
 
     /// <summary>Turns the stock TheIntroDB plugin off, as the Dashboard's Disable does; it stops at the next restart of Jellyfin.</summary>

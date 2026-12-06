@@ -23,8 +23,8 @@ namespace JellyfinMod.Services.IntroDb;
 /// MD5 of its lower-cased name, so these are the rows the stock plugin wrote, and every skip time it found keeps playing (Q1).
 /// </summary>
 /// <remarks>
-/// <para>Jellyfin deletes a provider's rows when it returns an empty list, so only TheIntroDB's own "nothing here" (404 with its code)
-/// returns empty. Every other non-answer — the feature off, the stock plugin still loaded, a rate limit, an error, a timeout,
+/// <para>Jellyfin deletes a provider's rows when it returns an empty list, so only TheIntroDB's own "nothing here" (404 with its code),
+/// or times only of kinds switched off, return empty. Every other non-answer — the feature off, the stock plugin still loaded, a rate limit, an error, a timeout,
 /// a refused number, an unusable body, no ids — hands back the existing rows unchanged, which Jellyfin leaves as they are.
 /// </para>
 /// <para>Jellyfin builds its segment manager, and so this provider, before any plugin is loaded, while <c>Plugin.Instance</c> is
@@ -100,11 +100,12 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         {
             case IntroDbAnswers.Found:
             {
-                var segments = Map(answer.Ranges, item, settings);
-                // An answer that maps to nothing while a kind is switched on (empty arrays, ranges dropped for want of a runtime)
-                // is not TheIntroDB's "nothing here": keep the rows. With every kind off, empty is meant and clears them.
+                var segments = Map(answer.Ranges, item, settings, existing, out var usable);
+                // An answer without one usable range while a kind is switched on (empty arrays, ranges dropped for want of a runtime)
+                // is not TheIntroDB's "nothing here": keep the rows. Otherwise the mapped segments replace them, which clears the
+                // rows of kinds switched off (all of them when every kind is off).
                 var anyKind = settings.IntroDbIntro || settings.IntroDbRecap || settings.IntroDbCredits || settings.IntroDbPreview;
-                var kept = segments.Count == 0 && anyKind;
+                var kept = anyKind && !usable;
                 await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false),
                     kept ? existing.Count : segments.Count, cancellationToken).ConfigureAwait(false);
                 return kept ? existing : segments;
@@ -168,11 +169,16 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// <summary>
     /// TheIntroDB's ranges as Jellyfin segments: intro → Intro, recap → Recap, credits → Outro, preview → Preview, only the kinds
     /// switched on. A missing start is the beginning, a missing end the runtime; a range that ends where it starts is dropped.
+    /// A kind switched on whose ranges are all dropped keeps its existing rows. <paramref name="usable"/> says whether any range had
+    /// usable times, whatever its kind.
     /// </summary>
-    private static List<MediaSegmentDto> Map(IReadOnlyList<IntroDbRange> ranges, BaseItem item, PluginConfiguration settings)
+    private static List<MediaSegmentDto> Map(IReadOnlyList<IntroDbRange> ranges, BaseItem item, PluginConfiguration settings,
+        IReadOnlyList<MediaSegmentDto> existing, out bool usable)
     {
         var runtime = item.RunTimeTicks;
         var result = new List<MediaSegmentDto>();
+        var dropped = new HashSet<MediaSegmentType>();
+        usable = false;
         foreach (var range in ranges)
         {
             MediaSegmentType? type = range.Kind switch
@@ -183,13 +189,21 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
                 "preview" when settings.IntroDbPreview => MediaSegmentType.Preview,
                 _ => null
             };
-            if (type is null) continue;
             var start = (range.StartMs ?? 0) * TimeSpan.TicksPerMillisecond;
             long? end = range.EndMs is { } endMs ? endMs * TimeSpan.TicksPerMillisecond : runtime;
-            if (end is not { } stop || stop <= start) continue;
+            if (end is not { } stop || stop <= start)
+            {
+                if (type is { } droppedType) dropped.Add(droppedType);
+                continue;
+            }
+
+            usable = true;
+            if (type is null) continue;
             result.Add(new MediaSegmentDto { Id = Guid.NewGuid(), ItemId = item.Id, Type = type.Value, StartTicks = start, EndTicks = stop });
         }
 
+        dropped.ExceptWith(result.Select(segment => segment.Type));
+        result.AddRange(existing.Where(segment => dropped.Contains(segment.Type)));
         return result;
     }
 

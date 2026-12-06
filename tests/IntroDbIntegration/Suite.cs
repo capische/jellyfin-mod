@@ -124,18 +124,24 @@ internal static partial class Suite
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.All(call => call.Target != Scripts.Episode1), "A refused episode waits 14 days, as one TheIntroDB has nothing for does", Targets(calls));
 
-            // E. Look Again Now forgets the refusal too. The episode still has rows and no record now, which is what a takeover
-            // looks like: it is remembered as found without a request; once due (the short test refresh), changed times replace
-            // the old ones.
+            // E. Look Again Now asks the refused episode again at the next scan, with the normal refresh window too: it still has
+            // rows, so it is made due rather than forgotten (forgotten, it would read as a takeover and wait up to 30 days).
+            // Changed times replace the old ones.
+            await SetRefreshSecondsAsync(jellyfin, 0);
             fake.Answers[Scripts.Episode1] = Times(11000, 41000, 1400000);
             var again = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
-            Assert((int?)again!["forgotten"] == 2, "Look Again Now forgets the refused episode and the not-found one", again);
+            Assert((int?)again!["forgotten"] == 2, "Look Again Now covers the refused episode and the not-found one", again);
             calls = await ScanAsync(jellyfin, fake);
-            Assert(calls.All(call => call.Target != Scripts.Episode1), "An episode with rows and no record is remembered as found, not asked", Targets(calls));
-            await Task.Delay(1500);
-            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "With the normal refresh, the next scan asks the refused episode again", Targets(calls));
             await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}",
                 "A refresh with changed times replaces the rows");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "Found again, it waits for the refresh window", Targets(calls));
+            // Back to the short test refresh; a change of kinds makes it due now, so the short refresh applies from here.
+            await SetRefreshSecondsAsync(jellyfin, 1);
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = false });
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+            await ScanAsync(jellyfin, fake);
             await Task.Delay(1500);
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "With the short test refresh, a found episode is asked again once due", Targets(calls));
@@ -172,6 +178,37 @@ internal static partial class Suite
             await PatchAsync(jellyfin, new JsonObject { ["credits"] = true });
             await ScanAsync(jellyfin, fake);
             await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With Credits on again, it comes back");
+
+            // G2. Times only of a kind switched off clear that kind's rows, even while another kind is on; they are not kept as an
+            // unusable answer would be.
+            fake.Answers[Scripts.Episode1] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":11000,"end_ms":41000}]}""");
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = false });
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 11000-41000", "An intro-only answer leaves the Intro row alone");
+            await PatchAsync(jellyfin, new JsonObject { ["intro"] = false });
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "Turning Intro off makes the found episode due", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "", "With Intro off and the others on, an intro-only answer clears the Intro row");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "Cleared, it waits for the refresh window", Targets(calls));
+            fake.Answers[Scripts.Episode1] = Times(11000, 41000, 1400000);
+            await PatchAsync(jellyfin, new JsonObject { ["intro"] = true });
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With Intro on again, both rows are back");
+
+            // G3. An Intro switched on whose range is unusable (it ends where it starts, as a missing end without a runtime does)
+            // keeps its row, while the usable credits of the switched-off Credits clear the Outro row.
+            fake.Answers[Scripts.Episode1] = FakeAnswer.Times(
+                """{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":11000,"end_ms":11000}],"credits":[{"start_ms":1400000,"end_ms":1410000}]}""");
+            await PatchAsync(jellyfin, new JsonObject { ["credits"] = false });
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "Turning Credits off makes the found episode due", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 11000-41000", "An unusable range of a kind switched on keeps its row; the switched-off kind's row goes");
+            fake.Answers[Scripts.Episode1] = Times(11000, 41000, 1400000);
+            await PatchAsync(jellyfin, new JsonObject { ["credits"] = true });
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With Credits on again, both rows are back");
 
             // I. The switch off: nothing is asked and the rows stay.
             await SetRefreshSecondsAsync(jellyfin, 1);
