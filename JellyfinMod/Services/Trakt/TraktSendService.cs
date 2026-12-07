@@ -17,7 +17,8 @@ namespace JellyfinMod.Services.Trakt;
 /// (more than 10 s off real time) sends pause or start; on stop, stop at 100 when Jellyfin says played to completion, else
 /// pause at the percent. Instant marks: a person marking by hand (<c>TogglePlayed</c>) is batched for 5 s, then sent to
 /// <c>sync/history</c> with the last-played time or to <c>sync/history/remove</c> (the stock bug — a watched mark sending a
-/// removal — fixed). Placeholders, quiet re-saves, switched-off libraries and titles Trakt cannot match send nothing. Every
+/// removal — fixed). A placeholder sends only a watched mark (a history add, user 2026-12-07); quiet re-saves, switched-off
+/// libraries and titles Trakt cannot match send nothing. Every
 /// result is written to Activity from Trakt's own answer; a send that fails leaves the title waiting for the sync 10 minutes
 /// later. A title is held from its playback start or its mark until its send is done, and the stop and the batch write under
 /// the person's history gate, so the sync never adds it too (<see cref="TraktSyncService.History"/>). A multi-episode file
@@ -69,12 +70,16 @@ public sealed class TraktSendService(
         return runtime > 0 ? Math.Clamp(100.0 * (position ?? 0) / runtime, 0, 100) : 0;
     }
 
-    /// <summary>The person's account when this item is sent for him/her now, else null.</summary>
-    private async Task<TraktAccount?> ReadyAsync(Guid userId, BaseItem item)
+    /// <summary>
+    /// The person's account when this item is sent for him/her now, else null. <paramref name="watch"/>: a watched mark, a history
+    /// add only, which a placeholder may send too (<see cref="TraktItems.CanShareWatch"/>).
+    /// </summary>
+    private async Task<TraktAccount?> ReadyAsync(Guid userId, BaseItem item, bool watch = false)
     {
         if (stock.IsLoaded || item is not (Movie or Episode)) return null;
         var account = await accounts.GetAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        return account is { State: "linked", SendWatches: true } && TraktItems.CanSync(item, account, library) ? account : null;
+        if (account is not { State: "linked", SendWatches: true }) return null;
+        return (watch ? TraktItems.CanShareWatch(item, account, library) : TraktItems.CanSync(item, account, library)) ? account : null;
     }
 
     private void OnPlaybackStart(object? sender, PlaybackProgressEventArgs args)
@@ -216,7 +221,7 @@ public sealed class TraktSendService(
             TraktAccount? account;
             try
             {
-                account = await ReadyAsync(userId, item).ConfigureAwait(false);
+                account = await ReadyAsync(userId, item, watch: watched).ConfigureAwait(false);
             }
             catch
             {
@@ -281,7 +286,7 @@ public sealed class TraktSendService(
         var account = await accounts.GetAsync(userId, CancellationToken.None).ConfigureAwait(false);
         if (account is not { State: "linked", SendWatches: true } || stock.IsLoaded) return;
         var token = await accounts.AccessTokenAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        var adds = marks.Where(mark => mark.Watched && account.MarkWatched && TraktItems.CanSync(mark.Item, account, library))
+        var adds = marks.Where(mark => mark.Watched && account.MarkWatched && TraktItems.CanShareWatch(mark.Item, account, library))
             .Select(mark => (mark.Item, (DateTime?)mark.At)).ToList();
         var removes = marks.Where(mark => !mark.Watched && account.MarkUnwatched && TraktItems.CanSync(mark.Item, account, library))
             .Select(mark => (mark.Item, (DateTime?)null)).ToList();

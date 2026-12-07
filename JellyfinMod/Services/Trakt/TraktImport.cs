@@ -61,7 +61,7 @@ public sealed class TraktImport(
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
             Recursive = true,
             IsVirtualItem = false
-        }).Where(item => TraktItems.CanImport(item, account, library)).ToList();
+        }).Where(item => TraktItems.CanShareWatch(item, account, library)).ToList();
         // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is (count and
         // newest addition).
         var stamp = JsonSerializer.Serialize(new

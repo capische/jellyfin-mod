@@ -12,7 +12,8 @@ namespace JellyfinMod.Services.Trakt;
 /// <summary>
 /// What JellyfinMod sends to Trakt for an item, and which items it sends at all (Phase 14). The stock plugin's
 /// <c>TraktApi.CanSync</c> rule at v33 (a real file, a movie with an IMDb or TMDB id, an episode with a number or ids whose
-/// series has TV ids), plus JellyfinMod's own: no placeholder, and none of a library the person switched off (D188).
+/// series has TV ids), plus JellyfinMod's own: none of a library the person switched off (D188), and a placeholder only for a
+/// watch (<see cref="CanShareWatch"/>).
 /// </summary>
 public static class TraktItems
 {
@@ -21,13 +22,15 @@ public static class TraktItems
     /// removed title was in when it was removed (they no longer resolve from the title then); null reads them from the title.
     /// </summary>
     public static bool CanSync(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null) =>
-        !TraktPlaceholders.IsPlaceholder(item) && CanImport(item, account, library, libraries);
+        !TraktPlaceholders.IsPlaceholder(item) && CanShareWatch(item, account, library, libraries);
 
     /// <summary>
-    /// Whether Trakt's watches may be brought to the item: <see cref="CanSync"/>'s rule with the plugin's placeholders let in (user,
-    /// 2026-12-06: what Trakt has watched shows watched here, placeholder or not). Nothing is ever sent for a placeholder.
+    /// Whether a watch travels between the item and Trakt, in either direction: <see cref="CanSync"/>'s rule with the plugin's
+    /// placeholders let in (user, 2026-12-06 and 2026-12-07: what Trakt has watched shows watched here, and a placeholder marked
+    /// watched here, such as a cinema visit, is added to Trakt's history). Only Trakt's watches and history adds use it; a
+    /// placeholder never sends a removal, a scrobble, a collection change or a resume point.
     /// </summary>
-    public static bool CanImport(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
+    public static bool CanShareWatch(BaseItem item, TraktAccount account, ILibraryManager library, IReadOnlyCollection<Guid>? libraries = null)
     {
         if (item is not (Movie or Episode) || item.Path is null || item.IsVirtualItem) return false;
         if (IsExcluded(item, account, library, libraries)) return false;

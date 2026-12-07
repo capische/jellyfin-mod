@@ -262,7 +262,10 @@ public sealed class TraktSyncService(
         }
     }
 
-    /// <summary>The titles this person played here that are sent (or removed) by the export diff.</summary>
+    /// <summary>
+    /// The titles of this person the export diff sends (<paramref name="played"/>) or removes. A placeholder watched here is sent
+    /// like any title (a history add, user 2026-12-07); a placeholder is never removed.
+    /// </summary>
     private List<BaseItem> Items(Jellyfin.Database.Implementations.Entities.User user, TraktAccount account, bool played) =>
         library.GetItemList(new InternalItemsQuery(user)
         {
@@ -270,7 +273,7 @@ public sealed class TraktSyncService(
             IsPlayed = played,
             Recursive = true,
             IsVirtualItem = false
-        }).Where(item => TraktItems.CanSync(item, account, library)).ToList();
+        }).Where(item => played ? TraktItems.CanShareWatch(item, account, library) : TraktItems.CanSync(item, account, library)).ToList();
 
     private async Task<(int Sent, string? Error)> ExportAsync(TraktAccount account, Jellyfin.Database.Implementations.Entities.User user, string token, bool all,
         DateTime started, bool log, CancellationToken cancellationToken)
