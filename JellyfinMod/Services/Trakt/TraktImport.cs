@@ -23,9 +23,9 @@ public sealed record TraktImportResult(int Brought, string? Error);
 /// Bringing a person's watches from Trakt (Phase 14, T3), the stock <c>SyncFromTraktTask</c> rules: skipped when Trakt's
 /// <c>/sync/last_activities</c>, the person's options and library are unchanged since the last import; marks watched here what
 /// Trakt has watched (the higher play count, Trakt's time only when more than 10 minutes newer, a show's rewatch reset
-/// honoured); marks unwatched here what Trakt has no play of only with the Careful switch, after the person's first Sync Now and
-/// never for a title waiting to be sent; sets resume points from Trakt's
-/// paused list when Trakt's pause is newer. The plugin's placeholders take the watches only (user, 2026-12-06). Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
+/// honoured); sets resume points from Trakt's paused list when Trakt's pause is newer. It never marks anything unwatched here
+/// (user, 2026-12-07: a watch on either side goes to the other, an unwatched state travels in neither direction). The plugin's
+/// placeholders take the watches only, never a resume point (user, 2026-12-06). Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
 /// retention reads it as "watched on another device (Trakt)", nothing it saves is sent back, and the Trakt indicator's
 /// listener (Q16) records it.
 /// </summary>
@@ -67,18 +67,14 @@ public sealed class TraktImport(
         var stamp = JsonSerializer.Serialize(new
         {
             trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
-            options = $"{account.ImportWatched}{account.ImportProgress}{account.ImportUnwatched}{account.FirstSyncDone}{account.ExcludedLibraryIds}",
+            options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}",
             library = $"{items.Count}/{(items.Count > 0 ? items.Max(item => item.DateCreated).Ticks : 0)}"
         });
         if (stamp == account.ImportStamps) return new(0, null);
 
         // Activity's time is when the title was brought here (Trakt's watch can be older than Activity's 30 days).
         var changed = new List<(BaseItem Item, string State, int? Detail, DateTime At)>();
-        // "Mark unwatched here what Trakt has no play of" only after the person's first Sync Now (D188 holds the older watches
-        // back until then), and never for a title still waiting to be sent.
-        var unwatch = account.ImportUnwatched && account.FirstSyncDone;
-        var waiting = unwatch ? await activity.WaitingAsync(account.UserId).ConfigureAwait(false) : [];
-        if (account.ImportWatched || unwatch)
+        if (account.ImportWatched)
         {
             var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
             var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
@@ -88,7 +84,7 @@ public sealed class TraktImport(
                 var watch = Watch(item, movies, shows);
                 var data = userData.GetUserData(user, item);
                 if (data is null) continue;
-                if (watch is { } seen && account.ImportWatched)
+                if (watch is { } seen)
                 {
                     var became = !data.Played;
                     var later = data.LastPlayedDate is { } last && seen.At - DateTime.SpecifyKind(last, DateTimeKind.Utc) > Newer;
@@ -99,14 +95,6 @@ public sealed class TraktImport(
                     if (became || later || data.LastPlayedDate is null) data.LastPlayedDate = seen.At;
                     Save(user, item, data, cancellationToken);
                     if (became) changed.Add((item, "imported", null, DateTime.UtcNow));
-                }
-                // A placeholder only ever takes Trakt's watches (user, 2026-12-06).
-                else if (watch is null && unwatch && data.Played && !waiting.Contains(item.Id) && !TraktPlaceholders.IsPlaceholder(item))
-                {
-                    data.Played = false;
-                    data.PlayCount = 0;
-                    Save(user, item, data, cancellationToken);
-                    changed.Add((item, "unwatched", null, DateTime.UtcNow));
                 }
             }
         }

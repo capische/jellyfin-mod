@@ -35,9 +35,6 @@ public sealed class TraktOptionsDto
     /// <summary>Gets or sets "Bring resume points from Trakt".</summary>
     [JsonPropertyName("importProgress")] public bool? ImportProgress { get; set; }
 
-    /// <summary>Gets or sets "Mark unwatched here what Trakt has no play of".</summary>
-    [JsonPropertyName("importUnwatched")] public bool? ImportUnwatched { get; set; }
-
     /// <summary>Gets or sets "Add my library to my Trakt collection".</summary>
     [JsonPropertyName("collection")] public bool? Collection { get; set; }
 

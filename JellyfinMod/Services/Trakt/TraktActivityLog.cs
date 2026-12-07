@@ -102,17 +102,6 @@ public sealed class TraktActivityLog(IServiceScopeFactory scopes, ILogger<TraktA
         return await database.TraktActivity.AnyAsync(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting").ConfigureAwait(false);
     }
 
-    /// <summary>The titles of this person still waiting for Trakt (Phase 14).</summary>
-    public async Task<HashSet<Guid>> WaitingAsync(Guid userId)
-    {
-        await using var scope = scopes.CreateAsyncScope();
-        var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
-        var ids = await database.TraktActivity.AsNoTracking()
-            .Where(entry => entry.UserId == userId && entry.Direction == "to" && entry.State == "waiting" && entry.ItemId != null)
-            .Select(entry => entry.ItemId!.Value).ToListAsync().ConfigureAwait(false);
-        return ids.ToHashSet();
-    }
-
     private Task UpsertAsync(Guid userId, BaseItem item, string direction, string state, int? detail, DateTime at) =>
         WriteAsync(database => SetAsync(database, userId, item, direction, state, detail, at));
 

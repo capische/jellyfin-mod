@@ -61,7 +61,10 @@ public sealed class TraktAccount
     /// <summary>Gets or sets "Bring resume points from Trakt" (inverted <c>SkipPlaybackProgressImportFromTrakt</c>).</summary>
     public bool ImportProgress { get; set; } = true;
 
-    /// <summary>Gets or sets "Mark unwatched here what Trakt has no play of" (inverted <c>SkipUnwatchedImportFromTrakt</c>, careful).</summary>
+    /// <summary>
+    /// Gets or sets nothing any more: the retired "Mark unwatched here what Trakt has no play of" (user, 2026-12-07: an unwatched
+    /// state never travels from Trakt). Kept only because its column is <c>NOT NULL</c> without a default; never read.
+    /// </summary>
     public bool ImportUnwatched { get; set; }
 
     /// <summary>Gets or sets "Add my library to my Trakt collection" (<c>SynchronizeCollections</c>; off by default, D188).</summary>

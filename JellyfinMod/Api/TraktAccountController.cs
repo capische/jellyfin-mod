@@ -116,7 +116,6 @@ public sealed class TraktAccountController(
             row.RemoveUnwatched = request.RemoveUnwatched ?? row.RemoveUnwatched;
             row.ImportWatched = request.ImportWatched ?? row.ImportWatched;
             row.ImportProgress = request.ImportProgress ?? row.ImportProgress;
-            row.ImportUnwatched = request.ImportUnwatched ?? row.ImportUnwatched;
             row.Collection = request.Collection ?? row.Collection;
             row.CollectionKeep = request.CollectionKeep ?? row.CollectionKeep;
             row.CollectionDetails = request.CollectionDetails ?? row.CollectionDetails;
@@ -208,7 +207,6 @@ public sealed class TraktAccountController(
             RemoveUnwatched = row.RemoveUnwatched,
             ImportWatched = row.ImportWatched,
             ImportProgress = row.ImportProgress,
-            ImportUnwatched = row.ImportUnwatched,
             Collection = row.Collection,
             CollectionKeep = row.CollectionKeep,
             CollectionDetails = row.CollectionDetails,
