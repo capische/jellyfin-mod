@@ -84,8 +84,7 @@ public static class PlaceholderUserData
                 var current = userData.GetUserData(user, fresh)
                     ?? throw new InvalidOperationException("Jellyfin returned no survivor user data record.");
                 var changed = false;
-                if ((current.LastPlayedDate is null && (old.LastPlayedDate.HasValue || current.PlaybackPositionTicks == 0) ||
-                        old.LastPlayedDate > current.LastPlayedDate) &&
+                if (old.LastPlayedDate is { } oldPlayed && (current.LastPlayedDate is null || oldPlayed > current.LastPlayedDate) &&
                     (old.PlaybackPositionTicks == 0 || sameContent || fresh.RunTimeTicks is > 0 && old.PlaybackPositionTicks <= fresh.RunTimeTicks) &&
                     old.PlaybackPositionTicks != current.PlaybackPositionTicks)
                     (current.PlaybackPositionTicks, changed) = (old.PlaybackPositionTicks, true);
