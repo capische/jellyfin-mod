@@ -326,8 +326,11 @@ public sealed partial class UnixFileInspector
 
     /// <summary>
     /// Deletes the files the quarantine folder of <paramref name="canonicalRoot"/> received before <paramref name="olderThan"/>:
-    /// only regular files directly in that folder whose names carry the time they were moved there, reached without following a
-    /// link. Returns how many were deleted; nothing else is touched, and a folder with no quarantine is left as it is.
+    /// only regular files directly in that folder, reached without following a link, whose names carry the time they were moved
+    /// there and the seal <see cref="MoveVerified"/> gave them once the moved file proved to be the one checked, and whose identity
+    /// and content stamp, read again right before the unlink, still match that seal. A file a move rejected and could not put back,
+    /// a sealed entry replaced or written since, and any name the quarantine did not seal are kept for good. Returns how many were
+    /// deleted; nothing else is touched, and a folder with no quarantine is left as it is.
     /// </summary>
     public int PurgeQuarantine(string canonicalRoot, DateTime olderThan)
     {
@@ -349,9 +352,14 @@ public sealed partial class UnixFileInspector
             var purged = 0;
             foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray())
             {
-                if (name.Length < 16 || !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
+                if (name.Length < SealedPrefixLength || name[QuarantinePrefixLength] != '=' || name[SealedPrefixLength - 1] != '-' ||
+                    !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
                         System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt) ||
-                    movedAt >= olderThan || IsRegularEntry(directory, name) != true) continue;
+                    movedAt >= olderThan) continue;
+                // The seal is checked against the entry as it is now, immediately before the unlink.
+                if (!TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) || !regular ||
+                    !string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)],
+                        StringComparison.Ordinal)) continue;
                 if (NativeMethods.UnlinkAt(directory, name, 0) == 0) purged++;
             }
 
@@ -380,32 +388,30 @@ public sealed partial class UnixFileInspector
         return NativeMethods.OpenAt(directory, QuarantineFolderName, DirectoryFlags, 0);
     }
 
-    /// <summary>The name a file gets in the quarantine: the time it was moved, a unique part, then its own name (shortened when too long).</summary>
-    private static string QuarantineEntryName(string name)
+    /// <summary>Length of the time-and-unique part every quarantine name starts with (<c>yyyyMMddTHHmmssZ-</c> and 12 hex digits).</summary>
+    private const int QuarantinePrefixLength = 29;
+
+    /// <summary>Length of a sealed name's prefix: the time-and-unique part, <c>=</c>, the 16-digit seal and <c>-</c>.</summary>
+    private const int SealedPrefixLength = QuarantinePrefixLength + 18;
+
+    /// <summary>
+    /// The name a file gets in the quarantine: the time it was moved, a unique part, then (only once the move is verified) <c>=</c>
+    /// and the seal of the verified file, then its own name (shortened when too long). <paramref name="pending"/> is the unsealed
+    /// name the move used, whose time and unique part the sealed name keeps.
+    /// </summary>
+    private static string QuarantineEntryName(string name, string? pending = null, string? seal = null)
     {
-        var prefix = DateTime.UtcNow.ToString(QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture) + "-" +
-            Guid.NewGuid().ToString("N")[..12] + "-";
+        var prefix = (pending?[..QuarantinePrefixLength] ??
+            DateTime.UtcNow.ToString(QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..12]) +
+            (seal is null ? "-" : "=" + seal + "-");
         var full = prefix + name;
         return System.Text.Encoding.UTF8.GetByteCount(full) <= 255 ? full
             : prefix + "file" + (Path.GetExtension(name) is { Length: <= 16 } extension ? extension : string.Empty);
     }
 
-    /// <summary>Whether a directory entry is a regular file, not following a link; null when it could not be read.</summary>
-    private static bool? IsRegularEntry(int directory, string name)
-    {
-        var buffer = Marshal.AllocHGlobal(256);
-        try
-        {
-            for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
-            if (NativeMethods.Statx(directory, name, AtSymlinkNoFollow, StatxBasicStats, buffer) != 0) return null;
-            if ((unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxType) == 0) return null;
-            return (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000;
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
-    }
+    /// <summary>The seal of a verified quarantined file: 16 hex digits of the SHA-256 of its identity and content stamp.</summary>
+    private static string QuarantineSeal(string identityAndContent) =>
+        Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identityAndContent)))[..16];
 
     /// <summary>
     /// The one move into a quarantine both removals use: the entry <paramref name="name"/> in <paramref name="from"/> must be a regular
@@ -443,12 +449,19 @@ public sealed partial class UnixFileInspector
             }
 
             for (var offset = 0; offset < 256; offset += sizeof(long)) Marshal.WriteInt64(buffer, offset, 0);
+            var verified = expectedWriteState[..expectedWriteState.LastIndexOf("|c", StringComparison.Ordinal)];
             var moved = NativeMethods.Statx(quarantine, target, AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) == 0 &&
                 (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000 &&
-                string.Equals(Identity(buffer) + "|" + ContentStamp(buffer), expectedWriteState[..expectedWriteState.LastIndexOf("|c", StringComparison.Ordinal)],
-                    StringComparison.Ordinal) &&
+                string.Equals(Identity(buffer) + "|" + ContentStamp(buffer), verified, StringComparison.Ordinal) &&
                 (sameContent?.Invoke(quarantine, target) ?? true);
-            if (moved) return PinnedUnlinkResult.Unlinked;
+            if (moved)
+            {
+                // Only a verified entry is sealed, and only a sealed entry is ever purged; when the seal cannot be added the file
+                // stays in the quarantine unsealed, kept until someone removes it.
+                NativeMethods.RenameAt2(quarantine, target, quarantine, QuarantineEntryName(name, target, QuarantineSeal(verified)), RenameNoReplace);
+                return PinnedUnlinkResult.Unlinked;
+            }
+
             return NativeMethods.RenameAt2(quarantine, target, from, name, RenameNoReplace) == 0
                 ? PinnedUnlinkResult.Replaced("A different file took the media file's name just before the move; it was moved back.")
                 : PinnedUnlinkResult.Failed($"A different file took the media file's name just before the move and stays in the quarantine as {target}; nothing was deleted.");

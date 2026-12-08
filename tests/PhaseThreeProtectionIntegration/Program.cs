@@ -2986,15 +2986,29 @@ static async Task VerifyPinnedExecutionAsync(
         File.Exists(neighbour) && Directory.Exists(emptyFolder) && Directory.Exists(season),
         $"The pinned move puts exactly the verified file into the quarantine, bytes intact, and leaves its neighbours: {moved.Detail}");
 
-    // The purge deletes only what the quarantine received before its cut-off, and only files it named itself.
+    Assert(Path.GetFileName(held[0])[29] == '=', $"A verified move seals its quarantine entry: {Path.GetFileName(held[0])}");
+
+    // The purge deletes only sealed entries past their cut-off whose file is still the one sealed (Codex round 3, P1 1): a file
+    // a rejected move could not put back keeps its unsealed name, and a sealed entry replaced since no longer matches its seal.
     var foreign = Path.Combine(quarantine, "not-ours.txt");
     await File.WriteAllTextAsync(foreign, "kept");
+    var unrestored = Path.Combine(quarantine, DateTime.UtcNow.AddDays(-30).ToString("yyyyMMdd'T'HHmmss'Z'") + "-0123456789ab-rejected.mkv");
+    await File.WriteAllBytesAsync(unrestored, new byte[64]);
+    var second = Path.Combine(season, "round3-sealed.mkv");
+    await File.WriteAllBytesAsync(second, new byte[777]);
+    Assert(inspector.TryInspect(second, out var secondCurrent), "The second move fixture has inode evidence");
+    Assert(inspector.QuarantinePinned(secondCurrent.CanonicalPath, libraryRoot, secondCurrent.WriteStamp).Removed, "The second file is quarantined");
+    var swappedSealed = Directory.GetFiles(quarantine, "*-round3-sealed.mkv").Single();
+    File.Delete(swappedSealed);
+    await File.WriteAllBytesAsync(swappedSealed, new byte[777]);
     Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(held[0]),
         "The purge keeps a file the quarantine received within the last week");
     // The retention runs above moved their reclaimed files into this quarantine too.
-    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) >= 1 && !File.Exists(held[0]) && File.Exists(foreign) &&
-        Directory.GetFiles(quarantine).SequenceEqual([foreign]),
-        "The purge deletes a quarantined file past its time and leaves a file the quarantine did not name");
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) >= 1 && !File.Exists(held[0]) &&
+        Directory.GetFiles(quarantine).Order(StringComparer.Ordinal).SequenceEqual(new[] { foreign, unrestored, swappedSealed }.Order(StringComparer.Ordinal)) &&
+        File.Exists(neighbour) && Directory.Exists(emptyFolder),
+        "The purge deletes a sealed file past its time and keeps an unsealed (unrestored) file, a replaced sealed entry, a name it did " +
+        "not make, and the real file and empty folder in the library");
     Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
