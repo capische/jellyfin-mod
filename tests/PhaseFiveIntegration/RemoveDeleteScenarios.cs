@@ -80,6 +80,19 @@ internal static partial class Phase5
             "The refused removal kept the torrent and both names");
         File.Delete(second);
 
+        // Codex round 3 delta: library items that are links to unrelated files (one there, one whose target is gone) do not block
+        // the delete; each is judged by its resolved target.
+        var unrelated = Path.Combine(world.Folder, "unrelated-links");
+        Directory.CreateDirectory(Path.Combine(unrelated, "archive"));
+        await File.WriteAllBytesAsync(Path.Combine(unrelated, "archive", "Archived Film (2019).mkv"), new byte[64]);
+        Directory.CreateDirectory(Path.Combine(unrelated, "Archived Film (2019)"));
+        Directory.CreateDirectory(Path.Combine(unrelated, "Gone Film (2018)"));
+        var linkedFilm = Path.Combine(unrelated, "Archived Film (2019)", "Archived Film (2019).mkv");
+        var danglingFilm = Path.Combine(unrelated, "Gone Film (2018)", "Gone Film (2018).mkv");
+        File.CreateSymbolicLink(linkedFilm, Path.Combine(unrelated, "archive", "Archived Film (2019).mkv"));
+        File.CreateSymbolicLink(danglingFilm, Path.Combine(unrelated, "archive", "missing.mkv"));
+        var unrelatedItems = new[] { world.Native.AddMovie(world.Movies, linkedFilm), world.Native.AddMovie(world.Movies, danglingFilm) };
+
         var deleteRequestsBefore = transmission.RemoveDeletedData.Count;
         var removedDel = await ReadAsync(await admin.SendAsync(Remove(waitingDel.Id, new { removeFromClient = true, blocklist = false, deleteFiles = true })),
             200, "Remove a download not yet imported and delete its files");
@@ -87,6 +100,8 @@ internal static partial class Phase5
             transmission.RemoveDeletedData.Skip(deleteRequestsBefore).SequenceEqual([true]) && LibraryFiles(world).SequenceEqual(libraryBefore),
             $"The client forgot the torrent and deleted its partial file, and the library is as it was: torrent {transmission.Torrents.ContainsKey(hashDel)}, " +
             $"file {File.Exists(partial)}, delete-data [{string.Join(",", transmission.RemoveDeletedData.Skip(deleteRequestsBefore))}]");
+        foreach (var item in unrelatedItems) world.Native.Forget(item);
+        Directory.Delete(unrelated, true);
         await using (var database = new ModDbContext(dbPath))
         {
             var history = await database.History.AsNoTracking().SingleAsync(value => value.EntryId == ids["movieDel"] && value.EventType == "queue_removed");

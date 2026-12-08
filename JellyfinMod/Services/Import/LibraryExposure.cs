@@ -90,19 +90,26 @@ public static class LibraryExposure
                      }))
             {
                 if (item.Path is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)) continue;
-                if (files.TryInspect(path, out var file))
+                // Resolved first, so an item that is itself a link (to a file anywhere) is judged by its target (Codex round 3 delta).
+                if (!files.TryCanonicalize(path, out var resolved))
+                {
+                    // A path, or a link's target, that is not there shows nothing now; one that cannot be read may.
+                    if (files.Probe(path) == PathPresence.Absent || IsDangling(path)) continue;
+                    return true;
+                }
+
+                if (files.TryInspect(resolved, out var file))
                 {
                     if (paths.Contains(file.CanonicalPath) || identities.Contains(file.PhysicalIdentity)) return true;
                     continue;
                 }
 
-                switch (files.Probe(path))
+                switch (files.Probe(resolved))
                 {
                     case PathPresence.Absent:
                         continue;
-                    case PathPresence.Present when Directory.Exists(path):
-                        if (!files.TryCanonicalize(path, out var folder)) return true;
-                        if (paths.Any(torrentFile => MediaStorageIdentity.Contains(folder, torrentFile))) return true;
+                    case PathPresence.Present when Directory.Exists(resolved):
+                        if (paths.Any(torrentFile => MediaStorageIdentity.Contains(resolved, torrentFile))) return true;
                         continue;
                     default:
                         return true;
@@ -114,6 +121,20 @@ public static class LibraryExposure
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             return true;
+        }
+    }
+
+    /// <summary>Whether a path is a link whose final target is not there (File.Exists is true for such a link on Linux).</summary>
+    private static bool IsDangling(string path)
+    {
+        try
+        {
+            var link = new FileInfo(path);
+            return link.LinkTarget is not null && link.ResolveLinkTarget(true) is { Exists: false };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
