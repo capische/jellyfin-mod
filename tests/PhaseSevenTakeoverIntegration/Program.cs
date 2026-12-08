@@ -251,23 +251,36 @@ try
     Check((await EditedEngine().ReconcileAsync(true, editedWeb, "startup", default)).Status == "inconsistent" &&
         File.ReadAllText(edited.Index) == foreign && Archives().Length == 1, "a second restart still keeps it and archives it once");
     // Prod safety fixes review, P2 8: the kept page loads the bundle it was patched with. An upgrade installs a newer bundle and
-    // prunes, but never the bundle the takeover's record names, however long ago it was superseded.
+    // prunes, but never the bundle the takeover's record names, however long ago it was superseded. Codex round 3, P2 6: nor the
+    // bundle the live page itself loads when that is another (an update interrupted after its record, then the page kept).
     var editedRecordFile = Path.Combine(editedState, "state.json");
     var keptRecord = JsonSerializer.Deserialize<TakeoverRecord>(File.ReadAllText(editedRecordFile))!;
-    Directory.CreateDirectory(Path.Combine(bundlesRoot, "00000000000b"));
-    File.WriteAllText(Path.Combine(bundlesRoot, "00000000000b", "jellyfinmod.html"), "bundle the kept page loads");
+    foreach (var id in new[] { "00000000000b", "00000000000c" })
+    {
+        Directory.CreateDirectory(Path.Combine(bundlesRoot, id));
+        File.WriteAllText(Path.Combine(bundlesRoot, id, "jellyfinmod.html"), "bundle the kept page loads");
+    }
+
     File.WriteAllText(Path.Combine(bundlesRoot, "retained.json"), JsonSerializer.Serialize(new Dictionary<string, DateTime>
     {
-        ["00000000000b"] = DateTime.UtcNow.AddDays(-90), [store.Current!.BundleId] = DateTime.UtcNow.AddDays(-1)
+        ["00000000000b"] = DateTime.UtcNow.AddDays(-90), ["00000000000c"] = DateTime.UtcNow.AddDays(-90),
+        [store.Current!.BundleId] = DateTime.UtcNow.AddDays(-1)
     }));
     File.WriteAllText(editedRecordFile, JsonSerializer.Serialize(keptRecord with { BundleId = "00000000000b" }));
+    Check(foreign.Contains($"/web-mod/{store.Current.BundleId}/", StringComparison.Ordinal), "the kept page loads a bundle by its URL");
+    File.WriteAllText(edited.Index, foreign.Replace($"/web-mod/{store.Current.BundleId}/", "/web-mod/00000000000c/", StringComparison.Ordinal));
     var keepingStore = new WebBundleStore(Path.Combine(root, "bundles"), Path.GetDirectoryName(package)!, NullLogger<WebBundleStore>.Instance);
-    await keepingStore.InstallAsync(14, CancellationToken.None, EditedEngine().RecordedBundleId);
+    await keepingStore.InstallAsync(14, CancellationToken.None, EditedEngine().KeptBundleIds(editedWeb));
     Check(Directory.Exists(Path.Combine(bundlesRoot, "00000000000b")) && keepingStore.RetainedBundleIds.Contains("00000000000b"),
-        "the bundle a kept page loads is never pruned (prod safety fixes P2 8): " + string.Join(",", keepingStore.RetainedBundleIds));
+        "the bundle a kept page's record names is never pruned (prod safety fixes P2 8): " + string.Join(",", keepingStore.RetainedBundleIds));
+    Check(Directory.Exists(Path.Combine(bundlesRoot, "00000000000c")) && keepingStore.RetainedBundleIds.Contains("00000000000c"),
+        "the bundle the live page loads is never pruned, though the record names another (Codex round 3, P2 6): " +
+        string.Join(",", keepingStore.RetainedBundleIds));
     var pruningStore = new WebBundleStore(Path.Combine(root, "bundles"), Path.GetDirectoryName(package)!, NullLogger<WebBundleStore>.Instance);
     await pruningStore.InstallAsync(14, CancellationToken.None);
-    Check(!Directory.Exists(Path.Combine(bundlesRoot, "00000000000b")), "control: with no recorded patch naming it, the expired bundle is pruned");
+    Check(!Directory.Exists(Path.Combine(bundlesRoot, "00000000000b")) && !Directory.Exists(Path.Combine(bundlesRoot, "00000000000c")),
+        "control: with no page or record naming them, the expired bundles are pruned");
+    File.WriteAllText(edited.Index, foreign);
     File.WriteAllText(editedRecordFile, JsonSerializer.Serialize(keptRecord));
     Check((await EditedEngine().ReconcileAsync(false, editedWeb, "restoreStock", default)).Status == "stock" &&
         File.ReadAllText(edited.Index) == edited.Stock && Archives().Length == 1, "Restore stock now restores the original bytes, the edit stays archived");

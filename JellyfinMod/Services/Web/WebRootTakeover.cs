@@ -64,8 +64,30 @@ public sealed class WebRootTakeover
         _baseUrl = string.IsNullOrEmpty(baseUrl.Trim('/')) ? string.Empty : "/" + baseUrl.Trim('/');
     }
 
-    /// <summary>The bundle the recorded patch of the live page loads, or null when no patch is recorded.</summary>
-    public string? RecordedBundleId => ReadState()?.BundleId;
+    /// <summary>
+    /// The bundles that must stay on disk for the page: every bundle the live <c>index.html</c> in <paramref name="webRoot"/> loads
+    /// (read from the page itself, which another writer may keep, or an interrupted update may leave on an older bundle; Codex
+    /// round 3, P2 6) and the one the recorded patch names. Null when the live page exists but cannot be read.
+    /// </summary>
+    public IReadOnlyCollection<string>? KeptBundleIds(string? webRoot)
+    {
+        var kept = new HashSet<string>(StringComparer.Ordinal);
+        if (ReadState()?.BundleId is { } recorded) kept.Add(recorded);
+        if (string.IsNullOrEmpty(webRoot)) return kept;
+        try
+        {
+            var indexPath = Path.Combine(webRoot, IndexName);
+            if (!File.Exists(indexPath)) return kept;
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(indexPath),
+                         "/web-mod/([A-Za-z0-9]{1,64})/"))
+                kept.Add(match.Groups[1].Value);
+            return kept;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>Gets the last observed state.</summary>
     public TakeoverState State { get; private set; } = new();

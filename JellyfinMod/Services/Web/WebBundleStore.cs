@@ -64,11 +64,14 @@ public sealed class WebBundleStore
     /// <summary>Extracts and verifies the packaged bundle if it is not already installed, then prunes old ones.</summary>
     /// <param name="graceDays">How long a superseded bundle stays reachable for clients that already loaded it.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
-    /// <param name="keepBundleId">
-    /// The bundle the live web page was patched with (the takeover's record), never pruned while it is recorded: a page another
-    /// writer changed is kept as it is and still loads that bundle (prod safety fixes review, P2 8).
+    /// <param name="keepBundleIds">
+    /// The bundles the live web page loads and the one the takeover's record names (<see cref="WebRootTakeover.KeptBundleIds"/>),
+    /// never pruned: a page another writer changed, or one an interrupted update left, is kept as it is and still loads its bundle
+    /// (prod safety fixes review, P2 8; Codex round 3, P2 6).
     /// </param>
-    public async Task InstallAsync(int graceDays, CancellationToken cancellationToken, string? keepBundleId = null)
+    /// <param name="prune">False when the live page could not be read: then no bundle is pruned.</param>
+    public async Task InstallAsync(int graceDays, CancellationToken cancellationToken, IReadOnlyCollection<string>? keepBundleIds = null,
+        bool prune = true)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -89,7 +92,7 @@ public sealed class WebBundleStore
 
             Current = installed;
             Blocker = null;
-            Retain(installed.BundleId, graceDays, keepBundleId);
+            Retain(installed.BundleId, graceDays, prune ? keepBundleIds ?? [] : null);
             _logger.LogInformation(
                 "JellyfinMod is serving web bundle {BundleId} built from {WebCommit}", installed.BundleId, installed.Manifest.WebCommit);
         }
@@ -283,7 +286,8 @@ public sealed class WebBundleStore
         _logger.LogError("JellyfinMod will not serve its web bundle ({Blocker}): {Reason}", blocker, reason);
     }
 
-    private void Retain(string currentId, int graceDays, string? keepId)
+    /// <summary>Records the current bundle and prunes expired ones, never one in <paramref name="keepIds"/>; null keeps every one.</summary>
+    private void Retain(string currentId, int graceDays, IReadOnlyCollection<string>? keepIds)
     {
         var record = ReadRetained();
         var now = DateTime.UtcNow;
@@ -312,7 +316,7 @@ public sealed class WebBundleStore
             .Take(MaxRetained - 1).Select(pair => pair.Key).ToHashSet(StringComparer.Ordinal);
         foreach (var (id, installedAt) in record.ToList())
         {
-            if (id == currentId || id == keepId || (installedAt >= cutoff && newest.Contains(id))) continue;
+            if (id == currentId || keepIds is null || keepIds.Contains(id) || (installedAt >= cutoff && newest.Contains(id))) continue;
             record.Remove(id);
             // The record is a file on disk that a restore or a hand edit can change: only a key that names a bundle directory
             // directly inside the bundle root is ever deleted, never one that climbs out or is a link (prod safety review 2, 7).

@@ -37,8 +37,11 @@ public sealed class WebBundleInstaller(
         try
         {
             var configuration = Plugin.Instance?.Configuration;
-            // The bundle the live page was patched with stays until the takeover moves the page on (prod safety fixes review, P2 8).
-            await store.InstallAsync(configuration?.WebBundleGraceDays ?? 14, cancellationToken, takeover.RecordedBundleId).ConfigureAwait(false);
+            // The bundles the live page loads, and the one its recorded patch names, stay (prod safety fixes review, P2 8; Codex
+            // round 3, P2 6). An interrupted update is finished by the reconcile below, which re-renders the plugin's own page.
+            var webPath = (paths as IServerApplicationPaths)?.WebPath;
+            var kept = takeover.KeptBundleIds(webPath);
+            await store.InstallAsync(configuration?.WebBundleGraceDays ?? 14, cancellationToken, kept, prune: kept is not null).ConfigureAwait(false);
 
             // Reconciled at every startup, not only when something changed: a host upgrade replaces index.html
             // behind our back, and a container recreate resets the whole web directory.
