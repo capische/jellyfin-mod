@@ -63,8 +63,7 @@ public static class PlaceholderUserData
     /// </summary>
     /// <returns>Whether every user's data is on <paramref name="remaining"/>.</returns>
     public static bool CopyTo(IUserDataManager userData, IReadOnlyCollection<Jellyfin.Database.Implementations.Entities.User> users,
-        ILibraryManager library, BaseItem source,
-        BaseItem remaining, bool sameContent, ILogger logger)
+        ILibraryManager library, BaseItem source, BaseItem remaining, bool sameContent, ILogger logger)
     {
         var kept = true;
         foreach (var user in users)
@@ -74,35 +73,30 @@ public static class PlaceholderUserData
                 var old = userData.GetUserData(user, source)
                     ?? throw new InvalidOperationException("Jellyfin returned no source user data record.");
                 var served = library.GetItemById(remaining.Id);
-                // RetrieveItem bypasses Jellyfin's item cache and loads this user's current stored rows.
+                // The survivor's stored rows are read last, right before the save, and the merge is applied to that record itself
+                // (Codex round 3, P1 3; user, 2026-12-08: the newest watch event and its data win): the removed version's last-played
+                // date and resume point only when it was played strictly later (resume only where it fits this file), watched,
+                // the higher play count, favourite, and a rating only where none is set. Nothing is cleared, a merge never makes
+                // an item unwatched, and every other field (likes, streams) is saved as it was just read. RetrieveItem bypasses
+                // Jellyfin's item cache.
                 var fresh = library.RetrieveItem(remaining.Id)
                     ?? throw new InvalidOperationException("The survivor is no longer available.");
                 var current = userData.GetUserData(user, fresh)
                     ?? throw new InvalidOperationException("Jellyfin returned no survivor user data record.");
-                // No timestamp exists for a rating: keep an existing survivor rating rather than replacing it.
-                var position = current.PlaybackPositionTicks;
+                var changed = false;
                 if ((current.LastPlayedDate is null && (old.LastPlayedDate.HasValue || current.PlaybackPositionTicks == 0) ||
                         old.LastPlayedDate > current.LastPlayedDate) &&
-                    (old.PlaybackPositionTicks == 0 || sameContent ||
-                        fresh.RunTimeTicks is > 0 && old.PlaybackPositionTicks <= fresh.RunTimeTicks))
-                    position = old.PlaybackPositionTicks;
-                var merged = new UserItemData
-                {
-                    Key = current.Key,
-                    Played = old.Played || current.Played,
-                    PlayCount = Math.Max(old.PlayCount, current.PlayCount),
-                    LastPlayedDate = current.LastPlayedDate is null || old.LastPlayedDate > current.LastPlayedDate
-                        ? old.LastPlayedDate : current.LastPlayedDate,
-                    IsFavorite = old.IsFavorite || current.IsFavorite,
-                    Rating = current.Rating ?? old.Rating,
-                    PlaybackPositionTicks = position,
-                    AudioStreamIndex = current.AudioStreamIndex,
-                    SubtitleStreamIndex = current.SubtitleStreamIndex
-                };
-                if (merged.Played == current.Played && merged.PlayCount == current.PlayCount &&
-                    merged.LastPlayedDate == current.LastPlayedDate && merged.IsFavorite == current.IsFavorite &&
-                    merged.Rating == current.Rating && merged.PlaybackPositionTicks == current.PlaybackPositionTicks) continue;
-                SaveQuietly(userData, user, served ?? fresh, merged, CancellationToken.None);
+                    (old.PlaybackPositionTicks == 0 || sameContent || fresh.RunTimeTicks is > 0 && old.PlaybackPositionTicks <= fresh.RunTimeTicks) &&
+                    old.PlaybackPositionTicks != current.PlaybackPositionTicks)
+                    (current.PlaybackPositionTicks, changed) = (old.PlaybackPositionTicks, true);
+                if (old.LastPlayedDate is { } lastPlayed && (current.LastPlayedDate is null || lastPlayed > current.LastPlayedDate))
+                    (current.LastPlayedDate, changed) = (lastPlayed, true);
+                if (old.Played && !current.Played) (current.Played, changed) = (true, true);
+                if (old.PlayCount > current.PlayCount) (current.PlayCount, changed) = (old.PlayCount, true);
+                if (old.IsFavorite && !current.IsFavorite) (current.IsFavorite, changed) = (true, true);
+                if (current.Rating is null && old.Rating is not null) (current.Rating, changed) = (old.Rating, true);
+                if (!changed) continue;
+                SaveQuietly(userData, user, served ?? fresh, current, CancellationToken.None);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
