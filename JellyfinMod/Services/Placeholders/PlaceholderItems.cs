@@ -480,6 +480,11 @@ public static class PlaceholderItems
         return removed;
     }
 
+    /// <summary>How many of the plugin's episodes and movies all libraries hold now.</summary>
+    public static int CountEverywhere(ILibraryManager library) =>
+        (library.GetVirtualFolders() ?? []).Sum(folder => Guid.TryParse(folder.ItemId, out var libraryId)
+            ? List(library, libraryId, BaseItemKind.Episode, BaseItemKind.Movie).Count : 0);
+
     /// <summary>Removes every item of the plugin's in one library; returns how many episodes and movies went.</summary>
     public static int RemoveAllIn(ILibraryManager library, Guid libraryId, ILogger logger)
     {

@@ -68,10 +68,67 @@ internal static class PlaceholderItemsScenarios
 
             var wrong = new StandInTrakt(new MediaBrowser.Model.Plugins.BasePluginConfiguration());
             var enforced = GuardFor(wrong).Enforce();
-            Assert(!enforced && library.GetItemById(placeholder.Id) is null && library.GetItemById(real.Id) is not null &&
+            Assert(enforced && library.GetItemById(placeholder.Id) is null && library.GetItemById(real.Id) is not null &&
                 wrong.Saves == 0 && wrong.Updates == 0,
-                "Settings of another shape fail closed: the placeholders are removed, real items kept, the Trakt plugin's settings untouched " +
+                "Settings of another shape fail closed: the placeholders are removed (none is left, so the Trakt plugin is safe), real items " +
+                "kept, the Trakt plugin's settings untouched " +
                 $"[enforced {enforced}, placeholder kept {library.GetItemById(placeholder.Id) is not null}, real kept {library.GetItemById(real.Id) is not null}]");
+
+            // Codex round 3, P2 5: settings an administrator installs while the exclusion's save runs (BasePlugin's save reads the
+            // object before its lock, so it writes the older one) are saved again, with the exclusion, and end up on disk.
+            var replacedUser = new StandInTraktUser { LocationsExcluded = ["/media/b"] };
+            var replacement = new StandInTraktSettings { TraktUsers = [replacedUser] };
+            var racing = new StandInTrakt(new StandInTraktSettings { TraktUsers = [new StandInTraktUser()] });
+            racing.DuringSave = () => { if (racing.Saves == 1) racing.Replace(replacement); };
+            Assert(GuardFor(racing).Enforce() && racing.Saves == 2 && ReferenceEquals(racing.Configuration, replacement) &&
+                ReferenceEquals(racing.LastWritten, replacement) && replacedUser.LocationsExcluded.SequenceEqual(["/media/b", PlaceholderItems.Scheme]),
+                $"Settings replaced during the exclusion's save are saved again and are what is written last: saves {racing.Saves}, " +
+                $"last written is the replacement {ReferenceEquals(racing.LastWritten, replacement)}");
+
+            // Codex round 3, P1 4: when the exclusion fails and a placeholder cannot be removed, what is left is counted and the
+            // Trakt plugin's tasks are cancelled before they start; another task runs; once it is removed, the tasks run again.
+            var stuck = new MediaBrowser.Controller.Entities.TV.Episode
+            {
+                Id = Guid.NewGuid(), Name = "Guard Stuck", Path = PlaceholderItems.EpisodePath(real.Id, 1, 2), IsPlaceHolder = true,
+                SeriesId = real.Id, ParentIndexNumber = 1, IndexNumber = 2
+            };
+            world.Native.Add(world.Tv, stuck);
+            world.Native.Undeletable.Add(stuck.Id);
+            EventHandler<Jellyfin.Data.Events.GenericEventArgs<MediaBrowser.Model.Tasks.IScheduledTaskWorker>>? executing = null;
+            var cancelled = new List<string>();
+            var taskManager = Stub<MediaBrowser.Model.Tasks.ITaskManager>.Create((method, arguments) =>
+            {
+                var handler = arguments is { Length: 1 } ? arguments[0] as EventHandler<Jellyfin.Data.Events.GenericEventArgs<MediaBrowser.Model.Tasks.IScheduledTaskWorker>> : null;
+                if (method.Name == "add_TaskExecuting") executing += handler;
+                else if (method.Name == "remove_TaskExecuting") executing -= handler;
+                else if (method.Name == "Cancel") cancelled.Add(((MediaBrowser.Model.Tasks.IScheduledTaskWorker)arguments![0]!).Name);
+                return null;
+            });
+            var failing = GuardFor(new StandInTrakt(new MediaBrowser.Model.Plugins.BasePluginConfiguration()), taskManager);
+            failing.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+            try
+            {
+                Assert(!failing.Enforce() && library.GetItemById(stuck.Id) is not null,
+                    "A placeholder that cannot be removed is counted: the guard does not report the Trakt plugin safe");
+                foreach (var key in new[] { TraktStockPlugin.ExportTaskKey, TraktStockPlugin.SyncTaskKey, "RefreshLibrary" })
+                    executing!(taskManager, new(Worker(key)));
+                Assert(cancelled.SequenceEqual([TraktStockPlugin.ExportTaskKey, TraktStockPlugin.SyncTaskKey]),
+                    $"Both Trakt tasks are cancelled before they start while a placeholder is left, another task is not: [{string.Join(", ", cancelled)}]");
+                world.Native.Undeletable.Remove(stuck.Id);
+                executing!(taskManager, new(Worker(TraktStockPlugin.ExportTaskKey)));
+                Assert(cancelled.Count == 2 && library.GetItemById(stuck.Id) is null,
+                    "Once the placeholder can be removed it is, and the Trakt task runs");
+            }
+            finally
+            {
+                failing.StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+                world.Native.Undeletable.Remove(stuck.Id);
+                if (library.GetItemById(stuck.Id) is not null) world.Native.Forget(stuck);
+                // The guard set the placeholder gate to its own check; a guard with no Trakt plugin puts back one that always allows.
+                var restore = GuardFor(null);
+                restore.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+                restore.StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+            }
         }
         finally
         {
@@ -79,15 +136,25 @@ internal static class PlaceholderItemsScenarios
             world.Native.Forget(real);
         }
 
-        TraktPlaceholderGuard GuardFor(StandInTrakt stock)
+        static MediaBrowser.Model.Tasks.IScheduledTaskWorker Worker(string key)
+        {
+            var task = Stub<MediaBrowser.Model.Tasks.IScheduledTask>.Create((method, _) => method.Name == "get_Key" ? key : null);
+            return Stub<MediaBrowser.Model.Tasks.IScheduledTaskWorker>.Create((method, _) => method.Name switch
+            {
+                "get_ScheduledTask" => task, "get_Name" => key, _ => null
+            });
+        }
+
+        TraktPlaceholderGuard GuardFor(StandInTrakt? stock, MediaBrowser.Model.Tasks.ITaskManager? tasks = null)
         {
             var local = new MediaBrowser.Common.Plugins.LocalPlugin(world.Folder, true, new MediaBrowser.Common.Plugins.PluginManifest
             {
                 Id = TraktStockPlugin.PluginId, Name = "Trakt", Version = "33.0.0.0", Status = MediaBrowser.Model.Plugins.PluginStatus.Active
             }) { Instance = stock };
-            var plugins = Stub<MediaBrowser.Common.Plugins.IPluginManager>.Create((method, _) => method.Name == "get_Plugins" ? new[] { local } : null);
+            var plugins = Stub<MediaBrowser.Common.Plugins.IPluginManager>.Create((method, _) =>
+                method.Name == "get_Plugins" ? (stock is null ? Array.Empty<MediaBrowser.Common.Plugins.LocalPlugin>() : new[] { local }) : null);
             return new TraktPlaceholderGuard(new TraktStockPlugin(plugins, Microsoft.Extensions.Logging.Abstractions.NullLogger<TraktStockPlugin>.Instance),
-                Stub<MediaBrowser.Model.Tasks.ITaskManager>.Create((_, _) => null), library, host.Service<ReconciliationLibraryLock>(),
+                tasks ?? Stub<MediaBrowser.Model.Tasks.ITaskManager>.Create((_, _) => null), library, host.Service<ReconciliationLibraryLock>(),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<TraktPlaceholderGuard>.Instance);
         }
     }
@@ -96,6 +163,15 @@ internal static class PlaceholderItemsScenarios
     private sealed class StandInTrakt(MediaBrowser.Model.Plugins.BasePluginConfiguration configuration)
         : MediaBrowser.Common.Plugins.IPlugin, MediaBrowser.Common.Plugins.IHasPluginConfiguration
     {
+        /// <summary>Gets or sets what happens between the save reading its settings and writing them (another save, a replacement).</summary>
+        public Action? DuringSave { get; set; }
+
+        /// <summary>Gets the settings object the last save wrote.</summary>
+        public MediaBrowser.Model.Plugins.BasePluginConfiguration? LastWritten { get; private set; }
+
+        /// <summary>Replaces the settings in memory, as BasePlugin's UpdateConfiguration does before its own save.</summary>
+        public void Replace(MediaBrowser.Model.Plugins.BasePluginConfiguration replacement) => configuration = replacement;
+
         public int Saves { get; private set; }
 
         public int Updates { get; private set; }
@@ -126,7 +202,14 @@ internal static class PlaceholderItemsScenarios
 
         public void UpdateConfiguration(MediaBrowser.Model.Plugins.BasePluginConfiguration replacement) => Updates++;
 
-        public void SaveConfiguration() => Saves++;
+        public void SaveConfiguration()
+        {
+            // BasePlugin.SaveConfiguration(): reads the object, then takes its lock and writes what it read.
+            var read = configuration;
+            Saves++;
+            DuringSave?.Invoke();
+            LastWritten = read;
+        }
     }
 
     private sealed class StandInTraktSettings : MediaBrowser.Model.Plugins.BasePluginConfiguration

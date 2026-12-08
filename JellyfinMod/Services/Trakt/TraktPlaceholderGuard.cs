@@ -22,7 +22,8 @@ namespace JellyfinMod.Services.Trakt;
 /// <see cref="StartAsync"/>). It is checked again before either Trakt task runs and before every placeholder is made.</para>
 /// <para>Fail closed: when the plugin is loaded and its settings cannot take the exclusion (another shape than v31 to v33), no
 /// placeholder is made and the existing ones are removed (with their user data parked, as <i>Remove All Virtual Items</i> does),
-/// so the plugin finds none to send. Left: removing them raises Jellyfin's item-removed event, which the Trakt plugin turns
+/// so the plugin finds none to send; what is left is counted, and while any is, its two tasks are cancelled before they start
+/// (Codex round 3, P1 4). Left: removing them raises Jellyfin's item-removed event, which the Trakt plugin turns
 /// into collection removals for a user who syncs collections; history is never touched by it.</para>
 /// <para>What it loses: the stock plugin's import no longer marks missing episodes and movies watched; the real file is marked by
 /// the import after it arrives.</para>
@@ -49,8 +50,9 @@ public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager t
     }
 
     /// <summary>
-    /// Puts the exclusion in place, or, when it cannot be, removes every placeholder; never call it holding a library lease. Returns
-    /// whether the exclusion is in place.
+    /// Puts the exclusion in place, or, when it cannot be, removes every placeholder and counts what is left; never call it holding
+    /// a library lease. Returns whether the Trakt plugin can find no placeholder to send: the exclusion is in place, or none is
+    /// left (Codex round 3, P1 4: the removal of one can fail, and is then counted, not assumed).
     /// </summary>
     public bool Enforce()
     {
@@ -58,22 +60,36 @@ public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager t
         try
         {
             var removed = PlaceholderItems.RemoveEverywhereAsync(library, libraryLock, logger, CancellationToken.None).GetAwaiter().GetResult();
-            if (removed > 0)
+            var left = PlaceholderItems.CountEverywhere(library);
+            if (removed > 0 && left == 0)
                 logger.LogError("JellyfinMod removed its {Count} placeholders so the Trakt plugin, whose settings it cannot read, finds none to send", removed);
+            if (left == 0) return true;
+            logger.LogError("JellyfinMod could not remove {Count} of its placeholders while the Trakt plugin's settings cannot leave them out", left);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            // Never stops Jellyfin's start, a task or a request; no new placeholder is made meanwhile, and the next check tries again.
+            // Never stops Jellyfin's start or a request; no new placeholder is made meanwhile, and the next check tries again.
             logger.LogError(error, "JellyfinMod could not remove its placeholders while the Trakt plugin's settings cannot leave them out");
         }
 
         return false;
     }
 
-    // Raised before the task's own code reads its settings, on the task's thread, so the task waits for this.
+    // Raised on the task's thread after Jellyfin made the task's cancellation token and before the task's own code runs, so the task
+    // waits for this. While a placeholder could reach it, the task is cancelled before it starts: it runs with a cancelled token.
     private void OnTaskExecuting(object? sender, GenericEventArgs<IScheduledTaskWorker> eventArgs)
     {
-        if (eventArgs.Argument.ScheduledTask?.Key is TraktStockPlugin.ExportTaskKey or TraktStockPlugin.SyncTaskKey) Enforce();
+        if (eventArgs.Argument.ScheduledTask?.Key is not (TraktStockPlugin.ExportTaskKey or TraktStockPlugin.SyncTaskKey) || Enforce()) return;
+        try
+        {
+            tasks.Cancel(eventArgs.Argument);
+            logger.LogError("JellyfinMod cancelled the Trakt plugin's task {Task}: its settings cannot leave the placeholders out and not all of them could be removed",
+                eventArgs.Argument.Name);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogError(error, "JellyfinMod could not cancel the Trakt plugin's task {Task}", eventArgs.Argument.Name);
+        }
     }
 
     private bool Check()

@@ -83,9 +83,21 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
                     _exclusionUnsaved = true;
                     try
                     {
-                        // BasePlugin's own save of the object it holds now, as the Trakt plugin saves after a sign-in.
-                        configured.GetType().GetMethod("SaveConfiguration", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)!
-                            .Invoke(configured, null);
+                        // BasePlugin's own save of the object it holds now, as the Trakt plugin saves after a sign-in. That save reads
+                        // the object before it takes its lock (Codex round 3, P2 5), so settings an administrator installed meanwhile
+                        // can be overwritten on disk by the older ones: while the object held afterwards is not the one held before
+                        // the save, the one held now gets the exclusion and is saved again, at most three times, else the save is
+                        // tried again at the next call.
+                        var save = configured.GetType().GetMethod("SaveConfiguration", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)!;
+                        for (var attempt = 1; ; attempt++)
+                        {
+                            var held = configured.Configuration;
+                            save.Invoke(configured, null);
+                            if (ReferenceEquals(configured.Configuration, held)) break;
+                            if (AddExclusion(configured.Configuration) is null) return false;
+                            if (attempt == 3) throw new IOException("The Trakt plugin's settings kept being replaced during the save.");
+                        }
+
                         _exclusionUnsaved = false;
                         logger.LogInformation("JellyfinMod excluded its placeholders from the Trakt plugin for {Count} user(s)", changed);
                     }

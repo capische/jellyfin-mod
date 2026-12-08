@@ -364,6 +364,9 @@ internal sealed partial class NativeWorld
         _added?.Invoke(this, new ItemChangeEventArgs { Item = episode });
     }
 
+    /// <summary>Items whose removal fails, as a database or clean-up failure in Jellyfin's DeleteItem would (Codex round 3, P1 4).</summary>
+    public HashSet<Guid> Undeletable { get; } = [];
+
     public void Add(TestLibrary library, BaseItem item)
     {
         lock (library.Items) library.Items.Add(item);
@@ -532,7 +535,10 @@ internal sealed partial class NativeWorld
                 return Libraries.Where(folder => folder == owner || owner is not null && folder.Location == owner.Location)
                     .Cast<Folder>().ToList();
             }
-            case "DeleteItem": Delete((BaseItem)arguments![0]!); return null;
+            case "DeleteItem":
+                if (Undeletable.Contains(((BaseItem)arguments![0]!).Id)) throw new IOException("Injected item removal failure");
+                Delete((BaseItem)arguments![0]!);
+                return null;
             // Jellyfin saving an item (the placeholder sync stamps a stub's date and runtime, P1.FU24): the fixtures keep the
             // one instance, so there is nothing more to store.
             case "UpdateItemAsync": return Task.CompletedTask;
