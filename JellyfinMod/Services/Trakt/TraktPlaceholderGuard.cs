@@ -17,9 +17,10 @@ namespace JellyfinMod.Services.Trakt;
 /// <remarks>
 /// <para>The settings change in three ways, each covered where it happens: an administrator's save
 /// (<c>POST /Plugins/{id}/Configuration</c>) has the scheme added to its body before Jellyfin reads it; a newly connected user
-/// (the plugin's own <c>/Trakt</c> endpoints) gets it in place right after the request, before the user has a token to send
-/// with; and the settings file read at startup gets it at startup (<c>Api/Filters/TraktExclusionFilter</c> and
-/// <see cref="StartAsync"/>). It is checked again before either Trakt task runs and before every placeholder is made.</para>
+/// (the plugin's own <c>/Trakt</c> endpoints) gets it in memory right after the request, before the user has a token to send
+/// with; and the settings file read at startup gets it at startup, the only time JellyfinMod saves that file
+/// (<c>Api/Filters/TraktExclusionFilter</c> and <see cref="StartAsync"/>; Codex round 3 delta, #5). It is checked again, in memory,
+/// before either Trakt task runs and before every placeholder is made.</para>
 /// <para>Fail closed: when the plugin is loaded and its settings cannot take the exclusion (another shape than v31 to v33), no
 /// placeholder is made and the existing ones are removed (with their user data parked, as <i>Remove All Virtual Items</i> does),
 /// so the plugin finds none to send; what is left is counted, and while any is, its two tasks are cancelled before they start
@@ -36,7 +37,8 @@ public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager t
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        Enforce();
+        // The one point the exclusion is saved to the Trakt plugin's settings file: Jellyfin is starting, no task runs yet.
+        Enforce(persist: true);
         PlaceholderItems.MayCreate = Check;
         tasks.TaskExecuting += OnTaskExecuting;
         return Task.CompletedTask;
@@ -54,9 +56,10 @@ public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager t
     /// a library lease. Returns whether the Trakt plugin can find no placeholder to send: the exclusion is in place, or none is
     /// left (Codex round 3, P1 4: the removal of one can fail, and is then counted, not assumed).
     /// </summary>
-    public bool Enforce()
+    /// <param name="persist">Whether a changed exclusion is also saved to the Trakt plugin's settings file (Jellyfin's start only).</param>
+    public bool Enforce(bool persist = false)
     {
-        if (Check()) return true;
+        if (Check(persist)) return true;
         try
         {
             var removed = PlaceholderItems.RemoveEverywhereAsync(library, libraryLock, logger, CancellationToken.None).GetAwaiter().GetResult();
@@ -92,9 +95,11 @@ public sealed class TraktPlaceholderGuard(TraktStockPlugin trakt, ITaskManager t
         }
     }
 
-    private bool Check()
+    private bool Check() => Check(false);
+
+    private bool Check(bool persist)
     {
-        var ok = trakt.ExcludePlaceholders();
+        var ok = trakt.ExcludePlaceholders(persist);
         if (!ok && !failed)
             logger.LogError("JellyfinMod could not exclude its placeholders from the Trakt plugin; no placeholder is made until it can");
         failed = !ok;

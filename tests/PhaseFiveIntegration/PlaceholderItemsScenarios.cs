@@ -59,12 +59,20 @@ internal static class PlaceholderItemsScenarios
             var settings = new StandInTraktSettings { TraktUsers = [user] };
             var stock = new StandInTrakt(settings);
             var guard = GuardFor(stock);
+            // Codex round 3 delta, #5: while the server runs the exclusion goes onto the settings object in memory only, which the
+            // Trakt plugin reads at each send; its settings file is saved only at Jellyfin's start.
             Assert(guard.Enforce() && ReferenceEquals(stock.Configuration, settings) &&
                 user.LocationsExcluded.SequenceEqual(["/media/other", PlaceholderItems.Scheme]) && user.PostUnwatchedHistory &&
-                stock.Saves == 1 && stock.Updates == 0 && library.GetItemById(placeholder.Id) is not null,
-                $"The exclusion is added to the settings the Trakt plugin runs with and saved by its own save, no copy put back: saves {stock.Saves}, " +
+                stock.Saves == 0 && stock.Updates == 0 && library.GetItemById(placeholder.Id) is not null,
+                $"The exclusion is added in place to the settings the Trakt plugin runs with, nothing saved and no copy put back: saves {stock.Saves}, " +
                 $"replacements {stock.Updates}, excluded [{string.Join(", ", user.LocationsExcluded)}]");
-            Assert(guard.Enforce() && stock.Saves == 1, "With the exclusion in place nothing is saved again");
+            var fresh = new StandInTraktUser { LocationsExcluded = ["/media/other"] };
+            var started = new StandInTrakt(new StandInTraktSettings { TraktUsers = [fresh] });
+            var startGuard = GuardFor(started);
+            startGuard.StartAsync(CancellationToken.None).GetAwaiter().GetResult();
+            startGuard.StopAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(started.Saves == 1 && fresh.LocationsExcluded.Contains(PlaceholderItems.Scheme) && startGuard.Enforce() && started.Saves == 1,
+                $"At Jellyfin's start the exclusion is added and saved once by the plugin's own save; a later check saves nothing: saves {started.Saves}");
 
             var wrong = new StandInTrakt(new MediaBrowser.Model.Plugins.BasePluginConfiguration());
             var enforced = GuardFor(wrong).Enforce();
@@ -73,17 +81,6 @@ internal static class PlaceholderItemsScenarios
                 "Settings of another shape fail closed: the placeholders are removed (none is left, so the Trakt plugin is safe), real items " +
                 "kept, the Trakt plugin's settings untouched " +
                 $"[enforced {enforced}, placeholder kept {library.GetItemById(placeholder.Id) is not null}, real kept {library.GetItemById(real.Id) is not null}]");
-
-            // Codex round 3, P2 5: settings an administrator installs while the exclusion's save runs (BasePlugin's save reads the
-            // object before its lock, so it writes the older one) are saved again, with the exclusion, and end up on disk.
-            var replacedUser = new StandInTraktUser { LocationsExcluded = ["/media/b"] };
-            var replacement = new StandInTraktSettings { TraktUsers = [replacedUser] };
-            var racing = new StandInTrakt(new StandInTraktSettings { TraktUsers = [new StandInTraktUser()] });
-            racing.DuringSave = () => { if (racing.Saves == 1) racing.Replace(replacement); };
-            Assert(GuardFor(racing).Enforce() && racing.Saves == 2 && ReferenceEquals(racing.Configuration, replacement) &&
-                ReferenceEquals(racing.LastWritten, replacement) && replacedUser.LocationsExcluded.SequenceEqual(["/media/b", PlaceholderItems.Scheme]),
-                $"Settings replaced during the exclusion's save are saved again and are what is written last: saves {racing.Saves}, " +
-                $"last written is the replacement {ReferenceEquals(racing.LastWritten, replacement)}");
 
             // Codex round 3, P1 4: when the exclusion fails and a placeholder cannot be removed, what is left is counted and the
             // Trakt plugin's tasks are cancelled before they start; another task runs; once it is removed, the tasks run again.
@@ -163,14 +160,6 @@ internal static class PlaceholderItemsScenarios
     private sealed class StandInTrakt(MediaBrowser.Model.Plugins.BasePluginConfiguration configuration)
         : MediaBrowser.Common.Plugins.IPlugin, MediaBrowser.Common.Plugins.IHasPluginConfiguration
     {
-        /// <summary>Gets or sets what happens between the save reading its settings and writing them (another save, a replacement).</summary>
-        public Action? DuringSave { get; set; }
-
-        /// <summary>Gets the settings object the last save wrote.</summary>
-        public MediaBrowser.Model.Plugins.BasePluginConfiguration? LastWritten { get; private set; }
-
-        /// <summary>Replaces the settings in memory, as BasePlugin's UpdateConfiguration does before its own save.</summary>
-        public void Replace(MediaBrowser.Model.Plugins.BasePluginConfiguration replacement) => configuration = replacement;
 
         public int Saves { get; private set; }
 
@@ -202,14 +191,7 @@ internal static class PlaceholderItemsScenarios
 
         public void UpdateConfiguration(MediaBrowser.Model.Plugins.BasePluginConfiguration replacement) => Updates++;
 
-        public void SaveConfiguration()
-        {
-            // BasePlugin.SaveConfiguration(): reads the object, then takes its lock and writes what it read.
-            var read = configuration;
-            Saves++;
-            DuringSave?.Invoke();
-            LastWritten = read;
-        }
+        public void SaveConfiguration() => Saves++;
     }
 
     private sealed class StandInTraktSettings : MediaBrowser.Model.Plugins.BasePluginConfiguration

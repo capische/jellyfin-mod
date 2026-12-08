@@ -58,17 +58,18 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
     }
 
     private readonly object _exclusionGate = new();
-    private bool _exclusionUnsaved;
 
     /// <summary>
     /// Puts <see cref="Placeholders.PlaceholderItems.Scheme"/> in every Trakt user's excluded locations where it is missing, on the
-    /// settings object the plugin runs with, in place, and saves that object when that changed one (prod safety fixes review, P2 6:
-    /// never a captured copy, which would put back settings an administrator changed meanwhile). Every loaded copy counts, one
-    /// disabled until the next restart included, as it still sends. True when no loaded copy would send a placeholder: every
-    /// user's list in memory has the scheme, which the plugin reads at each send; a save that fails is tried again at the next
-    /// call. False when one's settings do not have the shape of v31 to v33.
+    /// settings object the plugin runs with, in place: the plugin reads that object at each send. Every loaded copy counts, one
+    /// disabled until the next restart included, as it still sends. Only with <paramref name="persist"/> (Jellyfin's start, before
+    /// any task runs and while nothing else saves) is a changed object saved, by the plugin's own save (Codex round 3 delta, #5):
+    /// that save reads the object before it takes its lock, so a save while the server runs could write older settings over ones
+    /// an administrator installed meanwhile. Settings saved without the scheme (a sign-in through the Trakt plugin, which saves its
+    /// own object before this adds it) get it in memory at once and on disk at the next start. True when no loaded copy would send a
+    /// placeholder; false when one's settings do not have the shape of v31 to v33.
     /// </summary>
-    public bool ExcludePlaceholders()
+    public bool ExcludePlaceholders(bool persist = false)
     {
         lock (_exclusionGate)
         {
@@ -79,26 +80,11 @@ public sealed class TraktStockPlugin(IPluginManager plugins, ILogger<TraktStockP
                     if (plugin.Instance is not IHasPluginConfiguration configured || configured.Configuration is not { } configuration ||
                         AddExclusion(configuration) is not { } changed)
                         return false;
-                    if (changed == 0 && !_exclusionUnsaved) continue;
-                    _exclusionUnsaved = true;
+                    if (changed == 0 || !persist) continue;
                     try
                     {
-                        // BasePlugin's own save of the object it holds now, as the Trakt plugin saves after a sign-in. That save reads
-                        // the object before it takes its lock (Codex round 3, P2 5), so settings an administrator installed meanwhile
-                        // can be overwritten on disk by the older ones: while the object held afterwards is not the one held before
-                        // the save, the one held now gets the exclusion and is saved again, at most three times, else the save is
-                        // tried again at the next call.
-                        var save = configured.GetType().GetMethod("SaveConfiguration", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)!;
-                        for (var attempt = 1; ; attempt++)
-                        {
-                            var held = configured.Configuration;
-                            save.Invoke(configured, null);
-                            if (ReferenceEquals(configured.Configuration, held)) break;
-                            if (AddExclusion(configured.Configuration) is null) return false;
-                            if (attempt == 3) throw new IOException("The Trakt plugin's settings kept being replaced during the save.");
-                        }
-
-                        _exclusionUnsaved = false;
+                        configured.GetType().GetMethod("SaveConfiguration", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)!
+                            .Invoke(configured, null);
                         logger.LogInformation("JellyfinMod excluded its placeholders from the Trakt plugin for {Count} user(s)", changed);
                     }
                     catch (Exception error) when (error is not OutOfMemoryException)
