@@ -3006,9 +3006,9 @@ static async Task VerifyPinnedExecutionAsync(
     // The retention runs above moved their reclaimed files into this quarantine too.
     Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) >= 1 && !File.Exists(held[0]) &&
         Directory.GetFiles(quarantine).Order(StringComparer.Ordinal).SequenceEqual(new[] { foreign, unrestored, swappedSealed }.Order(StringComparer.Ordinal)) &&
-        File.Exists(neighbour) && Directory.Exists(emptyFolder),
+        File.Exists(neighbour) && Directory.Exists(emptyFolder) && Directory.GetFileSystemEntries(Path.Combine(quarantine, ".purging")).Length == 0,
         "The purge deletes a sealed file past its time and keeps an unsealed (unrestored) file, a replaced sealed entry, a name it did " +
-        "not make, and the real file and empty folder in the library");
+        "not make, and the real file and empty folder in the library; its private purge folder is left empty");
     Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);

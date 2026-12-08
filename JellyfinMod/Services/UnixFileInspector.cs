@@ -349,6 +349,13 @@ public sealed partial class UnixFileInspector
                 if (directory < 0) return 0;
             }
 
+            // Each candidate is first moved into a private folder of the quarantine's own (Codex round 3 delta, #1): the seal is
+            // checked there and the unlink acts there, so nothing that takes the entry's name in the quarantine meanwhile (a restore,
+            // an organizer) can be deleted in its place. An entry that no longer matches is moved back, or kept there when its name
+            // was taken; nothing in that folder is ever deleted unchecked.
+            var staging = OpenQuarantine(directory, PurgeFolderName);
+            if (staging < 0) return 0;
+            using var stagingHandle = new SafeFileHandle(staging, true);
             var purged = 0;
             foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray())
             {
@@ -356,11 +363,15 @@ public sealed partial class UnixFileInspector
                     !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
                         System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt) ||
                     movedAt >= olderThan) continue;
-                // The seal is checked against the entry as it is now, immediately before the unlink.
-                if (!TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) || !regular ||
-                    !string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)],
-                        StringComparison.Ordinal)) continue;
-                if (NativeMethods.UnlinkAt(directory, name, 0) == 0) purged++;
+                if (!MatchesSeal(directory, name) || NativeMethods.RenameAt2(directory, name, staging, name, RenameNoReplace) != 0) continue;
+                if (MatchesSeal(staging, name))
+                {
+                    if (NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
+                }
+                else
+                {
+                    NativeMethods.RenameAt2(staging, name, directory, name, RenameNoReplace);
+                }
             }
 
             return purged;
@@ -380,13 +391,16 @@ public sealed partial class UnixFileInspector
     private const int ErrorCrossDevice = 18;
 
     /// <summary>Opens the quarantine folder in a folder held by descriptor, making it (0700) when missing, never through a link; -1 when it cannot.</summary>
-    private static int OpenQuarantine(int directory)
+    private static int OpenQuarantine(int directory, string name = QuarantineFolderName)
     {
-        var quarantine = NativeMethods.OpenAt(directory, QuarantineFolderName, DirectoryFlags, 0);
+        var quarantine = NativeMethods.OpenAt(directory, name, DirectoryFlags, 0);
         if (quarantine >= 0 || Marshal.GetLastPInvokeError() != ErrorNoEntry) return quarantine;
-        if (NativeMethods.MakeDirectoryAt(directory, QuarantineFolderName, 0x1c0) != 0 && Marshal.GetLastPInvokeError() != ErrorExists) return -1;
-        return NativeMethods.OpenAt(directory, QuarantineFolderName, DirectoryFlags, 0);
+        if (NativeMethods.MakeDirectoryAt(directory, name, 0x1c0) != 0 && Marshal.GetLastPInvokeError() != ErrorExists) return -1;
+        return NativeMethods.OpenAt(directory, name, DirectoryFlags, 0);
     }
+
+    /// <summary>The private folder inside a quarantine an entry is moved into before the purge checks and deletes it.</summary>
+    private const string PurgeFolderName = ".purging";
 
     /// <summary>Length of the time-and-unique part every quarantine name starts with (<c>yyyyMMddTHHmmssZ-</c> and 12 hex digits).</summary>
     private const int QuarantinePrefixLength = 29;
@@ -412,6 +426,11 @@ public sealed partial class UnixFileInspector
     /// <summary>The seal of a verified quarantined file: 16 hex digits of the SHA-256 of its identity and content stamp.</summary>
     private static string QuarantineSeal(string identityAndContent) =>
         Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identityAndContent)))[..16];
+
+    /// <summary>Whether a sealed quarantine entry is, as read now without following a link, a regular file that matches its seal.</summary>
+    private static bool MatchesSeal(int directory, string name) =>
+        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) && regular &&
+        string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)], StringComparison.Ordinal);
 
     /// <summary>
     /// The one move into a quarantine both removals use: the entry <paramref name="name"/> in <paramref name="from"/> must be a regular
