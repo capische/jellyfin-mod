@@ -1432,6 +1432,52 @@ internal static partial class Phase5
         }
 
         aliasLibraries.Remove(nestedLibrary);
+        // Codex round 3, P1 2: a library whose folder holds a symbolic link into the download folder ("Linked Legacy/Show" points at
+        // the torrent's movie folder) shows the torrent's file as a Jellyfin item though no location, mount or folder inode does;
+        // the queue refuses to delete it, and the file and the library's other real file and empty folder stay.
+        var linkedLocation = Path.Combine(world.Folder, "linked-legacy");
+        Directory.CreateDirectory(Path.Combine(linkedLocation, "Empty"));
+        await File.WriteAllBytesAsync(Path.Combine(linkedLocation, "real.mkv"), new byte[64]);
+        Directory.CreateSymbolicLink(Path.Combine(linkedLocation, "Show"), Path.GetDirectoryName(aliasFile)!);
+        var linkedLibrary = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Linked Legacy", CollectionType = Jellyfin.Data.Enums.CollectionType.movies, Location = linkedLocation
+        };
+        aliasLibraries.Add(linkedLibrary);
+        var linkedItem = world.Native.AddMovie(linkedLibrary, Path.Combine(linkedLocation, "Show", Path.GetFileName(aliasFile)));
+        using (var linkedDelete = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{blockedK.Id}")
+               { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true, blocklist = false }) }))
+        {
+            var linkedBody = await linkedDelete.Content.ReadAsStringAsync();
+            Assert(linkedDelete.StatusCode == HttpStatusCode.Conflict && linkedBody.Contains("delete_not_allowed", StringComparison.Ordinal) &&
+                linkedBody.Contains("through a link", StringComparison.Ordinal) && File.Exists(aliasFile) && transmission.Torrents.ContainsKey(hashK) &&
+                transmission.RemoveDeletedData.All(deleted => !deleted) && File.Exists(Path.Combine(linkedLocation, "real.mkv")) &&
+                Directory.Exists(Path.Combine(linkedLocation, "Empty")),
+                $"The queue never deletes a torrent's data a library shows through a symbolic link inside it (Codex round 3, P1 2): " +
+                $"{(int)linkedDelete.StatusCode} {linkedBody} file={File.Exists(aliasFile)}");
+        }
+
+        world.Native.Forget(linkedItem);
+        aliasLibraries.Remove(linkedLibrary);
+        Directory.Delete(linkedLocation, true);
+        // The setup half of the same rule (user, 2026-12-08): a library location that resolves into the download folder (here a
+        // link to the torrent's folder) is refused when the download folder is set up.
+        var linkedRoot = Path.Combine(world.Folder, "linked-root");
+        Directory.CreateSymbolicLink(linkedRoot, Path.GetDirectoryName(aliasFile)!);
+        var linkedRootLibrary = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Linked Root", CollectionType = Jellyfin.Data.Enums.CollectionType.movies, Location = linkedRoot
+        };
+        aliasLibraries.Add(linkedRootLibrary);
+        await ExpectAsync(admin.PostAsJsonAsync("/JellyfinMod/Settings/DownloadClients", new
+        {
+            name = "Download folder a library links into", kind = "transmission", baseUrl = transmission.Endpoint.ToString(),
+            username = transmission.Username, password = new { action = "replace", value = transmission.Password }, enabled = true,
+            label = "jellyfinmod-alias", downloadDirectory = "/data/alias/dl", localDirectory = Path.Combine(aliasB!, aliasRoot, "dl"),
+            openUrl = "http://127.0.0.1:9/"
+        }), 400, "library_inside_destination", "A download folder a library location resolves into is refused (user, 2026-12-08)");
+        aliasLibraries.Remove(linkedRootLibrary);
+        Directory.Delete(linkedRoot);
         // Prod safety review 2, finding 4: once a library shows the download folder under another mount ("Alias Downloads" is the
         // same folder through the first mount), the queue never lets the client delete the torrent's data, which is library media
         // there, and the folder is refused as a download folder. Before, both compared path strings and the client deleted it.

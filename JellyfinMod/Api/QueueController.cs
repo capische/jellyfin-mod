@@ -358,6 +358,11 @@ public sealed class QueueController(
                 if (request.DeleteFiles && verified.Any(file => !files.TryInspect(file.Path, out var current) || current.HardlinkCount > 1))
                     return Refuse(409, DeleteNotAllowed,
                         "A downloaded file is also linked elsewhere, so its files cannot be deleted; remove it without deleting them.");
+                // Nor one a Jellyfin item's file resolves to (a library folder that links into the download folder; Codex round 3,
+                // P1 2).
+                if (request.DeleteFiles && LibraryExposure.ItemReaches(library, files, verified))
+                    return Refuse(409, DeleteNotAllowed,
+                        "A library item uses this download's files through a link, so they cannot be deleted; remove it without deleting them.");
                 // Without deleteFiles the client only forgets the torrent and nothing is deleted: the checked files are recorded
                 // on the operation first, so a restart keeps them, and stay on disk for the administrator to remove (Codex delta
                 // reviews 1 and 5; user decisions 2026-10-02). With it, the same record names what the client was asked to delete.

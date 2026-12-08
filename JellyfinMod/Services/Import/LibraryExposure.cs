@@ -1,3 +1,4 @@
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 
 namespace JellyfinMod.Services.Import;
@@ -63,6 +64,52 @@ public static class LibraryExposure
         try
         {
             return Find(library, files, canonicalPath) is not { Count: 0 };
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether a Jellyfin item's file, resolved through every link, is one of <paramref name="torrentFiles"/> (Codex round 3, P1 2;
+    /// user, 2026-12-08): <c>/media/Legacy/Show -&gt; /downloads/…/Show</c> shows downloaded files that no location, mount or folder
+    /// inode does. A file counts by canonical path or by inode (another name for it, a bind mount); an item that is a folder (a
+    /// disc) counts when it holds one of them. True also when an item's file exists but cannot be read.
+    /// </summary>
+    public static bool ItemReaches(ILibraryManager library, UnixFileInspector files, IReadOnlyList<VerifiedTorrentFile> torrentFiles)
+    {
+        try
+        {
+            if (torrentFiles.Count == 0) return false;
+            var paths = torrentFiles.Select(file => file.Path).ToHashSet(StringComparer.Ordinal);
+            var identities = torrentFiles.Select(file => file.PhysicalIdentity).ToHashSet(StringComparer.Ordinal);
+            foreach (var item in library.GetItemList(new InternalItemsQuery
+                     {
+                         IsFolder = false, IsVirtualItem = false, Recursive = true, IncludeAlternateVersions = true, IncludeOwnedItems = true
+                     }))
+            {
+                if (item.Path is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)) continue;
+                if (files.TryInspect(path, out var file))
+                {
+                    if (paths.Contains(file.CanonicalPath) || identities.Contains(file.PhysicalIdentity)) return true;
+                    continue;
+                }
+
+                switch (files.Probe(path))
+                {
+                    case PathPresence.Absent:
+                        continue;
+                    case PathPresence.Present when Directory.Exists(path):
+                        if (!files.TryCanonicalize(path, out var folder)) return true;
+                        if (paths.Any(torrentFile => MediaStorageIdentity.Contains(folder, torrentFile))) return true;
+                        continue;
+                    default:
+                        return true;
+                }
+            }
+
+            return false;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
