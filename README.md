@@ -128,8 +128,9 @@ The one exception, by the user's decision: `0.1.0.0` has been republished in pla
 with the Trakt indicator and the import fixes (see the changelog in `build.yaml`), and on 2026-10-03,
 2026-10-07 and 2026-10-08 with the review and settings fixes, and on 2026-10-09 with the resolution fix and again with
 the Home hero and frosted top bar, on 2026-10-10 with the top bar on every page and fading in, on 2026-11-01 from the
-`main-stubs` line (Jellyfin 12.0.0, `sha256:f1f15d9443f8…bc0ec4`), and on 2026-12-01 for Jellyfin 12.4.0. The current index
-is `sha256:7baa0d956628…9a10a8`, built from this repository's `ab1ad0c` and the web fork's `434a4ec5b4`; each index is
+`main-stubs` line (Jellyfin 12.0.0, `sha256:f1f15d9443f8…bc0ec4`), on 2026-12-01 for Jellyfin 12.4.0 (`sha256:7baa0d956628…9a10a8`),
+and on 2026-12-08 with the production safety fixes. The current index is `sha256:9779324173b1…1de313`, built from this
+repository's `0c22504` and the web fork's `c0a7a31d77`; each index is
 recorded in the web fork's `docs/jellyfinmod/PHASE7.md` and `PLAN.md`.
 A volume that already ran an earlier `0.1.0.0` build picks the new one up on the next start (see
 *Plugin install* below).
