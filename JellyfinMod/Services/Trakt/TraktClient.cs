@@ -29,7 +29,9 @@ public sealed record TraktAnswer(int Status, JsonNode? Body)
 /// <summary>
 /// JellyfinMod's own Trakt client (Phase 14, D186): <c>https://api.trakt.tv</c> with JellyfinMod's app id and API version 2,
 /// one request at a time for the whole server (as the stock plugin, which keeps inside Trakt's limits). While the stock
-/// Trakt plugin's assembly is loaded only sign-in calls go out (<c>/oauth/*</c> and the profile read), D188. A sign-in call's
+/// Trakt plugin's assembly is loaded only sign-in calls go out (<c>/oauth/*</c> and the profile read), D188, plus what the
+/// placeholders' sync needs (user, 2026-12-08): reading the watched lists and adding to the history; never a removal, a scrobble
+/// or a collection change (<see cref="AllowedBesideStock"/>). A sign-in call's
 /// body is never logged (it carries tokens); other bodies only with the person's detailed logs on (T4).
 /// Retries (the stock rules, T2): 429 after <c>Retry-After</c> (else 1 s doubling); 502, 503, 504 and a connection failure
 /// after 30 s doubling with jitter; 500 only on a read (a write may have applied); three retries at most. A history or
@@ -96,9 +98,17 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
     /// <summary>In the test pace (<c>TraktExportTestMinutes</c> set) every wait is a thirtieth, so a run rides out a 502 in a second.</summary>
     private static TimeSpan Pace(TimeSpan wait) => (Plugin.Instance?.Configuration.TraktExportTestMinutes ?? 0) > 0 ? wait / 30 : wait;
 
+    /// <summary>
+    /// The calls the placeholders' sync makes while the stock plugin is loaded (it owns every real item): the activity stamps, the
+    /// watched lists (with their paging query) and history adds.
+    /// </summary>
+    private static bool AllowedBesideStock(HttpMethod method, string path) =>
+        (method == HttpMethod.Get && (path == "/sync/last_activities" || path.StartsWith("/sync/watched/", StringComparison.Ordinal))) ||
+        (method == HttpMethod.Post && path == "/sync/history");
+
     private async Task<TraktAnswer> SendOnceAsync(HttpMethod method, string path, object? body, string? accessToken, CancellationToken cancellationToken, bool logBody)
     {
-        if (!path.StartsWith("/oauth/", StringComparison.Ordinal) && path != "/users/settings" && stock.IsLoaded)
+        if (!path.StartsWith("/oauth/", StringComparison.Ordinal) && path != "/users/settings" && stock.IsLoaded && !AllowedBesideStock(method, path))
         {
             throw new InvalidOperationException("The Trakt plugin is loaded; JellyfinMod sends nothing to Trakt until it is off.");
         }

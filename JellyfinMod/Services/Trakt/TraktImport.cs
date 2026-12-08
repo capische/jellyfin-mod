@@ -25,7 +25,8 @@ public sealed record TraktImportResult(int Brought, string? Error);
 /// Trakt has watched (the higher play count, Trakt's time only when more than 10 minutes newer, a show's rewatch reset
 /// honoured); sets resume points from Trakt's paused list when Trakt's pause is newer. It never marks anything unwatched here
 /// (user, 2026-12-07: a watch on either side goes to the other, an unwatched state travels in neither direction). The plugin's
-/// placeholders take the watches only, never a resume point (user, 2026-12-06). Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
+/// placeholders take the watches only, never a resume point (user, 2026-12-06). While the stock Trakt plugin is loaded it runs
+/// for the placeholders only (<c>placeholdersOnly</c>, user 2026-12-08): the stock plugin keeps every real item. Saves with <see cref="UserDataSaveReason.Import"/> inside <see cref="Saving"/>:
 /// retention reads it as "watched on another device (Trakt)", nothing it saves is sent back, and the Trakt indicator's
 /// listener (Q16) records it.
 /// </summary>
@@ -50,8 +51,11 @@ public sealed class TraktImport(
         return new Scope();
     }
 
-    /// <summary>Runs the person's import; the export follows it in the same sync.</summary>
-    public async Task<TraktImportResult> RunAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs the person's import; the export follows it in the same sync. <paramref name="placeholdersOnly"/>: only the plugin's
+    /// placeholders take Trakt's watches (the stock Trakt plugin is loaded and owns every real item).
+    /// </summary>
+    public async Task<TraktImportResult> RunAsync(TraktAccount account, User user, string token, CancellationToken cancellationToken, bool placeholdersOnly = false)
     {
         var log = account.DetailedLogs;
         var activities = await trakt.SendAsync(HttpMethod.Get, "/sync/last_activities", null, token, cancellationToken, log).ConfigureAwait(false);
@@ -61,13 +65,13 @@ public sealed class TraktImport(
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
             Recursive = true,
             IsVirtualItem = false
-        }).Where(item => TraktItems.CanShareWatch(item, account, library)).ToList();
+        }).Where(item => TraktItems.CanShareWatch(item, account, library) && (!placeholdersOnly || TraktPlaceholders.IsPlaceholder(item))).ToList();
         // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is (count and
         // newest addition).
         var stamp = JsonSerializer.Serialize(new
         {
             trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
-            options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}",
+            options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}{(placeholdersOnly ? "/placeholders" : string.Empty)}",
             library = $"{items.Count}/{(items.Count > 0 ? items.Max(item => item.DateCreated).Ticks : 0)}"
         });
         if (stamp == account.ImportStamps) return new(0, null);
@@ -99,7 +103,7 @@ public sealed class TraktImport(
             }
         }
 
-        if (account.ImportProgress)
+        if (account.ImportProgress && !placeholdersOnly)
         {
             var paused = await trakt.GetAllAsync("/sync/playback/movies", token, cancellationToken, log).ConfigureAwait(false);
             var pausedEpisodes = paused is null ? null : await trakt.GetAllAsync("/sync/playback/episodes", token, cancellationToken, log).ConfigureAwait(false);

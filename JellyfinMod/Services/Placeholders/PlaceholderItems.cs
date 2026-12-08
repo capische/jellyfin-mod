@@ -138,6 +138,17 @@ public static class PlaceholderItems
         item?.ProviderIds.FirstOrDefault(pair => pair.Key.Equals("Tmdb", StringComparison.OrdinalIgnoreCase)).Value is { } raw &&
         int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 ? id : null;
 
+    private static long _madeAt;
+
+    /// <summary>
+    /// Gets when a placeholder pass last made items, as UTC ticks (0: none since start). The Trakt sync brings their watches right
+    /// after (user, 2026-12-08: a newly added show's episodes watched long ago show watched at once).
+    /// </summary>
+    public static long MadeAt => Interlocked.Read(ref _madeAt);
+
+    /// <summary>Notes that a placeholder pass made items; called once, at the end of the pass.</summary>
+    public static void NoteMade() => Interlocked.Exchange(ref _madeAt, DateTime.UtcNow.Ticks);
+
     // Real items that took a placeholder's marks in the last minutes: each later save of theirs reloads their rows.
     private static readonly ConcurrentDictionary<Guid, DateTime> Twins = new();
 

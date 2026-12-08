@@ -13,11 +13,12 @@ namespace JellyfinMod.Services.Trakt;
 
 /// <summary>
 /// Sending as it happens (Phase 14, T2), for each person with "Send my watches to Trakt" on, while the stock plugin is not
-/// loaded. Scrobbling (the stock rules): start on playback start; on progress only when the pause state changes or a skip
+/// loaded (while it is, only a placeholder's watched mark). Scrobbling (the stock rules): start on playback start; on progress only when the pause state changes or a skip
 /// (more than 10 s off real time) sends pause or start; on stop, stop at 100 when Jellyfin says played to completion, else
 /// pause at the percent. Instant marks: a person marking by hand (<c>TogglePlayed</c>) is batched for 5 s, then sent to
 /// <c>sync/history</c> with the last-played time or to <c>sync/history/remove</c> (the stock bug — a watched mark sending a
-/// removal — fixed). A placeholder sends only a watched mark (a history add, user 2026-12-07); quiet re-saves, switched-off
+/// removal — fixed). A placeholder sends only a watched mark (a history add, user 2026-12-07), and that also while the stock plugin
+/// is loaded, which sends every real item (user, 2026-12-08); quiet re-saves, switched-off
 /// libraries and titles Trakt cannot match send nothing. Every
 /// result is written to Activity from Trakt's own answer; a send that fails leaves the title waiting for the sync 10 minutes
 /// later. A title is held from its playback start or its mark until its send is done, and the stop and the batch write under
@@ -76,7 +77,10 @@ public sealed class TraktSendService(
     /// </summary>
     private async Task<TraktAccount?> ReadyAsync(Guid userId, BaseItem item, bool watch = false)
     {
-        if (stock.IsLoaded || item is not (Movie or Episode)) return null;
+        if (item is not (Movie or Episode)) return null;
+        // While the stock plugin is loaded it sends every real item; JellyfinMod sends only a placeholder's watched mark (user,
+        // 2026-12-08: one sender per item).
+        if (stock.IsLoaded && !(watch && TraktPlaceholders.IsPlaceholder(item))) return null;
         var account = await accounts.GetAsync(userId, CancellationToken.None).ConfigureAwait(false);
         if (account is not { State: "linked", SendWatches: true }) return null;
         return (watch ? TraktItems.CanShareWatch(item, account, library) : TraktItems.CanSync(item, account, library)) ? account : null;
@@ -284,11 +288,14 @@ public sealed class TraktSendService(
     private async Task SendMarksAsync(Guid userId, List<(BaseItem Item, bool Watched, DateTime At)> marks)
     {
         var account = await accounts.GetAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        if (account is not { State: "linked", SendWatches: true } || stock.IsLoaded) return;
+        if (account is not { State: "linked", SendWatches: true }) return;
+        // While the stock plugin is loaded: placeholders' history adds only (one sender per item, user 2026-12-08).
+        var stockSends = stock.IsLoaded;
         var token = await accounts.AccessTokenAsync(userId, CancellationToken.None).ConfigureAwait(false);
-        var adds = marks.Where(mark => mark.Watched && account.MarkWatched && TraktItems.CanShareWatch(mark.Item, account, library))
+        var adds = marks.Where(mark => mark.Watched && account.MarkWatched && TraktItems.CanShareWatch(mark.Item, account, library) &&
+                (!stockSends || TraktPlaceholders.IsPlaceholder(mark.Item)))
             .Select(mark => (mark.Item, (DateTime?)mark.At)).ToList();
-        var removes = marks.Where(mark => !mark.Watched && account.MarkUnwatched && TraktItems.CanSync(mark.Item, account, library))
+        var removes = marks.Where(mark => !stockSends && !mark.Watched && account.MarkUnwatched && TraktItems.CanSync(mark.Item, account, library))
             .Select(mark => (mark.Item, (DateTime?)null)).ToList();
         foreach (var chunk in adds.Chunk(PerRequest))
         {

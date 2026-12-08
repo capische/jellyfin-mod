@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using Jellyfin.Data.Enums;
 using JellyfinMod.Data;
+using JellyfinMod.Services.Placeholders;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Hosting;
@@ -21,7 +22,11 @@ namespace JellyfinMod.Services.Trakt;
 /// person's first Sync Now only watches made since connecting go (D188: older watches only on the first Sync Now).
 /// Every history write of a person goes through one gate (<see cref="History"/>): the export's read, diff and write, the 5 s
 /// mark batch and the scrobble stop. A title an instant send holds (<see cref="Hold"/>: from its playback start, or its mark,
-/// until that send is done) is left out of the export, so no title is added by both.
+/// until that send is done) is left out of the export, so no title is added by both. While the stock Trakt plugin is loaded the
+/// sync runs for the plugin's placeholders only (user, 2026-12-08: one sender per item): the import brings Trakt's watches to
+/// them, the export adds the ones watched here that Trakt lacks, and nothing else runs (no resume points, no removal, no
+/// collection); the sign-in is the stock plugin's pair, never renewed here (<see cref="TraktAccounts.AccessTokenAsync"/>). A
+/// placeholder pass that made items starts every linked person's sync at once (<see cref="PlaceholderItems.MadeAt"/>).
 /// </summary>
 public sealed class TraktSyncService(
     TraktAccounts accounts,
@@ -141,6 +146,7 @@ public sealed class TraktSyncService(
     {
         var borrowAt = DateTime.MinValue;
         var stockNoted = false;
+        var madeSeen = PlaceholderItems.MadeAt;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -164,6 +170,10 @@ public sealed class TraktSyncService(
                     if (await accounts.BorrowStockSignInsAsync(id => users.GetUserById(id) is not null, cancellationToken).ConfigureAwait(false)) borrowAt = DateTime.MaxValue;
                 }
 
+                // New placeholders (a show just added): every linked person's sync brings their Trakt watches now.
+                var made = PlaceholderItems.MadeAt;
+                var placeholdersMade = made != madeSeen;
+                madeSeen = made;
                 foreach (var account in await accounts.ListAsync(cancellationToken).ConfigureAwait(false))
                 {
                     // A Jellyfin user deleted since he/she connected loses the account row and the tokens.
@@ -173,7 +183,7 @@ public sealed class TraktSyncService(
                         continue;
                     }
 
-                    if (!stock.IsLoaded && account.State == "linked" && account.NextSyncAt is { } due && due <= now) _ = Start(account.UserId, manual: false);
+                    if (account.State == "linked" && (placeholdersMade || (account.NextSyncAt is { } due && due <= now))) _ = Start(account.UserId, manual: false);
                     // While the stock plugin runs, a borrowed pair's copy follows its renewals (D298).
                     if (stock.IsLoaded && account.State == "linked") await accounts.FollowStockAsync(account.UserId, cancellationToken).ConfigureAwait(false);
                 }
@@ -193,7 +203,8 @@ public sealed class TraktSyncService(
     {
         try
         {
-            if (stock.IsLoaded) return;
+            // The stock plugin loaded: placeholders only (it owns every real item).
+            var placeholdersOnly = stock.IsLoaded;
             var account = await accounts.GetAsync(userId, cancellationToken).ConfigureAwait(false);
             var user = users.GetUserById(userId);
             if (account is null || account.State != "linked" || user is null) return;
@@ -207,25 +218,27 @@ public sealed class TraktSyncService(
             // The import first (D109): what Trakt has is marked here before the export diff looks for what Trakt lacks.
             if (account.BringWatches)
             {
-                var result = await import.RunAsync(account, user, token, cancellationToken).ConfigureAwait(false);
+                var result = await import.RunAsync(account, user, token, cancellationToken, placeholdersOnly).ConfigureAwait(false);
                 brought = result.Brought;
                 error = result.Error;
             }
 
-            if (account.SendWatches && (account.SendMissing || account.RemoveUnwatched) && error is null)
+            if (account.SendWatches && (account.SendMissing || (account.RemoveUnwatched && !placeholdersOnly)) && error is null)
             {
-                var result = await ExportAsync(account, user, token, manual || account.FirstSyncDone, started, log, cancellationToken).ConfigureAwait(false);
+                var result = await ExportAsync(account, user, token, manual || account.FirstSyncDone, started, log, placeholdersOnly, cancellationToken).ConfigureAwait(false);
                 sent = result.Sent;
                 error ??= result.Error;
             }
 
-            if (account.SendWatches && account.Collection && error is null)
+            if (account.SendWatches && account.Collection && !placeholdersOnly && error is null)
             {
                 error = await collection.SyncAsync(account, user, token, cancellationToken).ConfigureAwait(false);
             }
 
-            // Titles still waiting bring the sync back after the quiet time only when it sends them.
-            var waiting = account.SendWatches && account.SendMissing && await activity.HasWaitingAsync(userId).ConfigureAwait(false);
+            // Titles still waiting bring the sync back after the quiet time only when it sends them. Not in the placeholders-only
+            // mode: a real title's waiting row (from before the stock plugin was on) is the stock plugin's, and would bring it back
+            // every quiet time; a placeholder's failed send schedules its own sync.
+            var waiting = !placeholdersOnly && account.SendWatches && account.SendMissing && await activity.HasWaitingAsync(userId).ConfigureAwait(false);
             await accounts.UpdateAsync(userId, row =>
             {
                 row.LastSyncError = error;
@@ -266,17 +279,18 @@ public sealed class TraktSyncService(
     /// The titles of this person the export diff sends (<paramref name="played"/>) or removes. A placeholder watched here is sent
     /// like any title (a history add, user 2026-12-07); a placeholder is never removed.
     /// </summary>
-    private List<BaseItem> Items(Jellyfin.Database.Implementations.Entities.User user, TraktAccount account, bool played) =>
+    private List<BaseItem> Items(Jellyfin.Database.Implementations.Entities.User user, TraktAccount account, bool played, bool placeholdersOnly = false) =>
         library.GetItemList(new InternalItemsQuery(user)
         {
             IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode],
             IsPlayed = played,
             Recursive = true,
             IsVirtualItem = false
-        }).Where(item => played ? TraktItems.CanShareWatch(item, account, library) : TraktItems.CanSync(item, account, library)).ToList();
+        }).Where(item => played ? TraktItems.CanShareWatch(item, account, library) && (!placeholdersOnly || TraktPlaceholders.IsPlaceholder(item))
+            : !placeholdersOnly && TraktItems.CanSync(item, account, library)).ToList();
 
     private async Task<(int Sent, string? Error)> ExportAsync(TraktAccount account, Jellyfin.Database.Implementations.Entities.User user, string token, bool all,
-        DateTime started, bool log, CancellationToken cancellationToken)
+        DateTime started, bool log, bool placeholdersOnly, CancellationToken cancellationToken)
     {
         // The read, the diff and the write under the person's history gate: a mark batch or a scrobble stop goes before or after.
         var gate = History(account.UserId);
@@ -291,7 +305,7 @@ public sealed class TraktSyncService(
             var failed = new HashSet<Guid>();
             if (account.SendMissing)
             {
-                foreach (var item in Items(user, account, played: true))
+                foreach (var item in Items(user, account, played: true, placeholdersOnly))
                 {
                     if (IsHeld(account.UserId, item.Id)) continue;
                     var data = userData.GetUserData(user, item);
@@ -312,7 +326,7 @@ public sealed class TraktSyncService(
                 }
             }
 
-            if (account.RemoveUnwatched)
+            if (account.RemoveUnwatched && !placeholdersOnly)
             {
                 var remove = Items(user, account, played: false).Where(item => !IsHeld(account.UserId, item.Id) &&
                     Numbers(item).Any(number => HasPlay(item, number, movies, shows, honourReset: true))).Select(item => (item, (DateTime?)null)).ToList();
@@ -328,8 +342,10 @@ public sealed class TraktSyncService(
             // A title an instant send holds stays waiting: that send writes its row.
             if (account.SendMissing)
             {
+                // Placeholders only: a real title's waiting row (from before the stock plugin was on) is left as it is.
                 await activity.SyncedAsync(account.UserId, started, failed, send.Select(pair => (pair.Item, pair.At ?? started)).ToList(),
-                    held: id => IsHeld(account.UserId, id)).ConfigureAwait(false);
+                    held: id => IsHeld(account.UserId, id) || (placeholdersOnly && !(library.GetItemById(id) is { } item && TraktPlaceholders.IsPlaceholder(item))))
+                    .ConfigureAwait(false);
             }
             return (send.Count - failed.Count, null);
         }

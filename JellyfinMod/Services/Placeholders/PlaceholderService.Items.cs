@@ -253,6 +253,7 @@ public sealed partial class PlaceholderService
             if (done.Count > 0 || removals.Length > 0 || plan.Moves.Count > 0)
                 logger.LogInformation("JellyfinMod placeholder items in library {Library}: made {Made}, removed {Removed}, moved {Moved}, {Failed} failed, {Pending} left for the next run",
                     libraryId, done.Count, removals.Length, plan.Moves.Count, failures.Count, pending);
+            if (done.Count > 0) PlaceholderItems.NoteMade();
             if (added.Count > 0 || gone.Count > 0)
                 notifications?.Notify(new(libraryId, movies, added.Distinct().ToArray(), gone.Distinct().ToArray(), folders.Where(id => id != Guid.Empty).ToArray()));
             var waitingTitles = enabled
