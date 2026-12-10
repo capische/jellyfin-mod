@@ -1242,6 +1242,8 @@ public sealed class EntriesController(
             .ConfigureAwait(false);
         var versions = new JellyfinMod.Services.Automation.VersionReader(database, mediaSources, files ?? new UnixFileInspector(),
             library, userData);
+        await versions.PrepareEpisodesAsync(readableEpisodes.Where(episode => episode.State == FileState.OnDisk)
+            .Select(episode => episode.Id), cancellationToken).ConfigureAwait(false);
         var warnings = await RetentionWarningsAsync(entry, episodes, policy, evaluations, history, isAdmin, cancellationToken).ConfigureAwait(false);
         // The item that plays each file once Jellyfin can play it (P4.FU12), read from Jellyfin now, one pass over the bindings.
         var playable = await PlayableItemsAsync(entry, readableEpisodes, cancellationToken).ConfigureAwait(false);

@@ -16,6 +16,18 @@ namespace JellyfinMod.Services.Automation;
 public sealed class VersionReader(ModDbContext database, IMediaSourceManager? mediaSources, UnixFileInspector files,
     ILibraryManager? library = null, IUserDataManager? userData = null)
 {
+    private readonly Dictionary<Guid, List<EpisodeBinding>> _episodeBindings = new();
+
+    /// <summary>Reads the bindings for a series' visible episodes in one query before building its detail.</summary>
+    public async Task PrepareEpisodesAsync(IEnumerable<Guid> episodeIds, CancellationToken cancellationToken)
+    {
+        var ids = episodeIds.Distinct().ToArray();
+        if (ids.Length == 0) return;
+        var bindings = (await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.EpisodeId))
+            .ToListAsync(cancellationToken).ConfigureAwait(false)).ToLookup(binding => binding.EpisodeId);
+        foreach (var id in ids) _episodeBindings[id] = bindings[id].ToList();
+    }
+
     /// <summary>Reads the versions of a movie entry or one episode.</summary>
     /// <param name="entryId">The entry.</param>
     /// <param name="episodeId">The episode, or null for a movie.</param>
@@ -29,8 +41,9 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
         // A version is a media source: its own item carries the streams and is what Play must ask for, while the
         // item a client opens is the title that owns it (P6.M6).
         List<(Guid BindingId, Guid ItemId, Guid OwnerId, string? Path, bool IsDefault)> bindings = episodeId is { } id
-            ? (await database.EpisodeBindings.AsNoTracking().Where(binding => binding.EpisodeId == id).ToListAsync(cancellationToken)
-                .ConfigureAwait(false)).Select(binding => (binding.Id, binding.JellyfinItemId, binding.OwnerItemId ?? binding.JellyfinItemId,
+            ? (_episodeBindings.TryGetValue(id, out var prepared) ? prepared
+                : await database.EpisodeBindings.AsNoTracking().Where(binding => binding.EpisodeId == id).ToListAsync(cancellationToken)
+                    .ConfigureAwait(false)).Select(binding => (binding.Id, binding.JellyfinItemId, binding.OwnerItemId ?? binding.JellyfinItemId,
                     binding.MediaPath, binding.OwnerItemId is null)).ToList()
             : (await database.EntryBindings.AsNoTracking().Where(binding => binding.EntryId == entryId).ToListAsync(cancellationToken)
                 .ConfigureAwait(false)).Select(binding => (binding.Id, binding.JellyfinItemId,

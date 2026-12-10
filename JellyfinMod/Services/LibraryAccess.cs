@@ -313,6 +313,25 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         }).Select(item => userData.GetUserData(user, item)).OfType<UserItemData>().Where(data => data.Played).Select(data => data.LastPlayedDate).DefaultIfEmpty().Max();
     }
 
+    /// <summary>Gets latest played dates for visible series together, using the viewer's played descendants and presentation keys.</summary>
+    public Dictionary<string, DateTime?> GetSeriesDatesPlayed(User user, IEnumerable<BaseItem> series, IUserDataManager userData)
+    {
+        var dates = series.Select(item => item.PresentationUniqueKey).Where(key => !string.IsNullOrEmpty(key))
+            .Distinct(StringComparer.Ordinal).ToDictionary(key => key, _ => (DateTime?)null, StringComparer.Ordinal);
+        if (dates.Count == 0) return dates;
+        foreach (var item in library.GetItemList(new InternalItemsQuery(user)
+                 { IncludeItemTypes = [BaseItemKind.Episode, BaseItemKind.Season], IsPlayed = true, GroupByPresentationUniqueKey = false }))
+        {
+            if (item is not IHasSeries member || string.IsNullOrEmpty(member.SeriesPresentationUniqueKey) ||
+                !dates.TryGetValue(member.SeriesPresentationUniqueKey, out var previous)) continue;
+            var data = userData.GetUserData(user, item);
+            if (data is { Played: true, LastPlayedDate: { } date } && (!previous.HasValue || date > previous.Value))
+                dates[member.SeriesPresentationUniqueKey] = date;
+        }
+
+        return dates;
+    }
+
     /// <summary>
     /// The furthest episode a user has played of a native series, specials left out (next-up priority, P4.FU3): the highest
     /// season, then episode, the last number of a multi-episode file included. Read from Jellyfin's own played state with the

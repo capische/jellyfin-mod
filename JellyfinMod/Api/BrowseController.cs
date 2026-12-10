@@ -105,9 +105,11 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         // A row's user data decides only a status filter and the DatePlayed and PlayCount sorts; the rows returned get theirs from
         // their DTO. Without those, it is not read for every title of the library before paging.
         var needsUserData = rowStatus.Length > 0 || request.SortBy.Any(field => field is "DatePlayed" or "PlayCount");
+        var seriesDates = request.MediaType == "series" && request.SortBy.Contains("SeriesDatePlayed")
+            ? access.GetSeriesDatesPlayed(user, native, userData) : null;
         var candidates = native.Select(item => new Candidate(item, boundEntries.GetValueOrDefault(item.Id) ?? placeholderEntries.GetValueOrDefault(item.Id), null,
                 item.SortName, needsUserData ? userData.GetUserData(user, item) : null,
-                request.MediaType == "series" && request.SortBy.Contains("SeriesDatePlayed") ? access.GetSeriesDatePlayed(user, item, userData) : null))
+                seriesDates?.GetValueOrDefault(item.PresentationUniqueKey ?? string.Empty)))
             .Concat(entries.Where(entry => (!entry.JellyfinItemId.HasValue || !nativeIds.Contains(entry.JellyfinItemId.Value)) && !attached.Contains(entry.Id))
                 .Select(entry => new Candidate(null, entry, entry.MetadataJson is null ? null : JsonSerializer.Deserialize<TmdbMetadata>(entry.MetadataJson), sortNames.GetKey(entry.Title), null, null)));
         candidates = candidates.Where(row => row.Native is null ? MatchesMetadata(row, filters) : nativeMatches.Contains(row.Native.Id) && MatchesStatus(row.UserData, rowStatus));
@@ -153,13 +155,14 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         var pageRows = page.ToArray();
         page = pageRows;
         var cardRatings = await CardRatingsAsync(request.RatingSource, pageRows, cancellationToken).ConfigureAwait(false);
+        var evaluationsByEntry = evaluations.ToLookup(evaluation => evaluation.EntryId);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
             row.Native is null ? null : dto.GetBaseItemDto(row.Native, options, user), row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id))
             {
                 PlaceholderItemId = row.IsPlaceholder ? row.Native!.Id : null
             },
             row.Entry is null ? null : RetentionSummaries.ForViewer(
-                RetentionSummaries.ForEntry(row.Entry, retentionPolicy, evaluations), isAdmin))
+                RetentionSummaries.ForEntry(row.Entry, retentionPolicy, evaluationsByEntry[row.Entry.Id]), isAdmin))
         {
             Rating = cardRatings?.GetValueOrDefault(row.Identity)
         }).ToArray();
