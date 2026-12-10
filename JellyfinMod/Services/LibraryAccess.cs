@@ -319,6 +319,15 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         var dates = series.Select(item => item.PresentationUniqueKey).Where(key => !string.IsNullOrEmpty(key))
             .Distinct(StringComparer.Ordinal).ToDictionary(key => key, _ => (DateTime?)null, StringComparer.Ordinal);
         if (dates.Count == 0) return dates;
+        if (dates.Count == 1)
+        {
+            var key = dates.Keys.Single();
+            dates[key] = library.GetItemList(new InternalItemsQuery(user)
+                { SeriesPresentationUniqueKey = key, IsPlayed = true, GroupByPresentationUniqueKey = false })
+                .Select(item => userData.GetUserData(user, item)).OfType<UserItemData>()
+                .Where(data => data.Played).Select(data => data.LastPlayedDate).DefaultIfEmpty().Max();
+            return dates;
+        }
         foreach (var item in library.GetItemList(new InternalItemsQuery(user)
                  { IncludeItemTypes = [BaseItemKind.Episode, BaseItemKind.Season], IsPlayed = true, GroupByPresentationUniqueKey = false }))
         {
