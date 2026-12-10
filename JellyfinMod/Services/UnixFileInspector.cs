@@ -357,12 +357,19 @@ public sealed partial class UnixFileInspector
             if (staging < 0) return 0;
             using var stagingHandle = new SafeFileHandle(staging, true);
             var purged = 0;
-            foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray())
+            // Retry sealed files left in staging by an interrupted purge before accepting new candidates.
+            foreach (var source in new[] { staging, directory })
+            foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{source}").Select(Path.GetFileName).OfType<string>().ToArray())
             {
                 if (name.Length < SealedPrefixLength || name[QuarantinePrefixLength] != '=' || name[SealedPrefixLength - 1] != '-' ||
                     !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
                         System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt) ||
                     movedAt >= olderThan) continue;
+                if (source == staging)
+                {
+                    if (MatchesSeal(staging, name) && NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
+                    continue;
+                }
                 if (!MatchesSeal(directory, name) || NativeMethods.RenameAt2(directory, name, staging, name, RenameNoReplace) != 0) continue;
                 if (MatchesSeal(staging, name))
                 {

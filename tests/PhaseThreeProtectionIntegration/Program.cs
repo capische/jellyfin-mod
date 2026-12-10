@@ -3009,6 +3009,25 @@ static async Task VerifyPinnedExecutionAsync(
         File.Exists(neighbour) && Directory.Exists(emptyFolder) && Directory.GetFileSystemEntries(Path.Combine(quarantine, ".purging")).Length == 0,
         "The purge deletes a sealed file past its time and keeps an unsealed (unrestored) file, a replaced sealed entry, a name it did " +
         "not make, and the real file and empty folder in the library; its private purge folder is left empty");
+    // A crash after the private staging rename must not strand a verified file. The same seals and age limit still
+    // protect a staged replacement and a recent file; a second run is harmless.
+    var recoveryFile = Path.Combine(season, "purge-recovery.mkv");
+    await File.WriteAllBytesAsync(recoveryFile, new byte[921]);
+    Assert(inspector.TryInspect(recoveryFile, out var recoverySnapshot), "The purge recovery fixture has inode evidence");
+    Assert(inspector.QuarantinePinned(recoverySnapshot.CanonicalPath, libraryRoot, recoverySnapshot.WriteStamp).Removed,
+        "The purge recovery fixture is sealed");
+    var recoverySealed = Directory.GetFiles(quarantine, "*-purge-recovery.mkv").Single();
+    var stagedRecovery = Path.Combine(quarantine, ".purging", Path.GetFileName(recoverySealed));
+    var stagedReplacement = Path.Combine(quarantine, ".purging", Path.GetFileName(swappedSealed));
+    File.Move(recoverySealed, stagedRecovery);
+    File.Move(swappedSealed, stagedReplacement);
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(stagedRecovery),
+        "A recent staged file stays until its cutoff");
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) == 1 && !File.Exists(stagedRecovery) &&
+        File.Exists(stagedReplacement) && File.Exists(foreign) && File.Exists(unrestored) && File.Exists(neighbour),
+        "A later purge recovers the sealed staged file and preserves replacements and unrelated files");
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) == 0 && File.Exists(stagedReplacement),
+        "Staging recovery is idempotent");
     Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
