@@ -109,6 +109,7 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
             // cannot be read now cannot be shown to be visible, so it is left out too (re-review P-3); Remove and Keep answer
             // 404 for it through LibraryAccess.CanSeeVersion.
             if (viewer is not null && (!read || !LibraryAccess.CanSeeVersion(viewer, native))) continue;
+            var progress = UserProgress(viewer, native);
             result.Add(new VersionDto(binding.OwnerId, binding.ItemId.ToString("N", CultureInfo.InvariantCulture), binding.BindingId,
                 label ?? Label(binding.Path),
                 quality, resolution ?? ResolutionOf(video),
@@ -121,7 +122,8 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
                 Removable = administrator && tracked && !kept && untrackedCount == 0 &&
                     native is not Video { AdditionalParts.Length: > 0 },
                 IsLast = tracked && trackedCount == 1 && untrackedCount == 0,
-                InProgress = InProgress(viewer, native),
+                InProgress = progress?.PlaybackPositionTicks > 0,
+                LastPlayedDate = progress?.LastPlayedDate,
                 EpisodeRange = EpisodeRange(native)
             });
         }
@@ -204,16 +206,16 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
         }
     }
 
-    /// <summary>Whether the viewer is part-way through this version, so no device default may replace it (decision 4).</summary>
-    private bool InProgress(Jellyfin.Database.Implementations.Entities.User? viewer, BaseItem? native)
+    /// <summary>The viewer's own source history, before the host projects alternate history onto the primary DTO.</summary>
+    private UserItemData? UserProgress(Jellyfin.Database.Implementations.Entities.User? viewer, BaseItem? native)
     {
         try
         {
-            return viewer is not null && native is not null && userData?.GetUserData(viewer, native)?.PlaybackPositionTicks > 0;
+            return viewer is not null && native is not null ? userData?.GetUserData(viewer, native) : null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return false;
+            return null;
         }
     }
 
