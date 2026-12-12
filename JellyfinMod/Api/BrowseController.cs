@@ -159,6 +159,9 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         // One host call for the page's native rows (TVR15): it reads their user data, and a series' played and total episode
         // counts, in grouped queries, where a call per row read them one title at a time (about 4 ms a series row). The same
         // DTOs: the per-row call checked no visibility either, and GetNativeItems has already applied the user's access.
+        // One known difference (review 2026-12-12, P3-8): after a save, and while the host's user-data cache keeps that row,
+        // a series row's UserData.Key is the key the save wrote last, where the per-row call returned the item's first key.
+        // No client reads it. scripts/browse-parity.py compares the two builds through a real host for restricted users.
         var nativeDtos = dto.GetBaseItemDtos(pageRows.Where(row => row.Native is not null).Select(row => row.Native!).DistinctBy(item => item.Id).ToList(),
             options, user, skipVisibilityCheck: true).ToDictionary(item => item.Id);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
