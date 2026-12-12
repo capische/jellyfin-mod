@@ -222,8 +222,12 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs)
     {
         services.AddSingleton(hostLibrary);
         // Browse's host services, as the Phase 1 suite stubs them.
-        services.AddSingleton(Stub<MediaBrowser.Controller.Dto.IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
-            ? new MediaBrowser.Model.Dto.BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));
+        services.AddSingleton(Stub<MediaBrowser.Controller.Dto.IDtoService>.Create((method, args) => method.Name switch
+        {
+            "GetBaseItemDto" => new MediaBrowser.Model.Dto.BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },
+            "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => new MediaBrowser.Model.Dto.BaseItemDto { Id = item.Id, Name = item.Name }).ToList(),
+            _ => null
+        }));
         services.AddSingleton(Stub<IUserDataManager>.Create((method, _) => method.Name == "GetUserData" ? new UserItemData { Key = "ratings" } : null));
         services.AddSingleton(Stub<IMediaSourceManager>.Create((method, _) => method.Name == "GetMediaStreams"
             ? new List<MediaBrowser.Model.Entities.MediaStream>() : null));

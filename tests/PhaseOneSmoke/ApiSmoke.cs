@@ -125,8 +125,13 @@ internal static class ApiSmoke
         File.WriteAllText(Path.Combine(packageFolder, "JellyfinMod.dll"), "a real file to package, not a real assembly");
         builder.Services.AddSingleton(_ => new PluginRepository(
             packageFolder, Path.Combine(folder, "repo-data"), NullLogger<PluginRepository>.Instance));
-        builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name == "GetBaseItemDto"
-            ? new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name } : null));
+        // Browse builds its page's native rows with the host's batch call (TVR15).
+        builder.Services.AddSingleton(Stub<IDtoService>.Create((method, args) => method.Name switch
+        {
+            "GetBaseItemDto" => new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },
+            "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => new BaseItemDto { Id = item.Id, Name = item.Name }).ToList(),
+            _ => null
+        }));
         builder.Services.AddSingleton(Stub<IUserDataManager>.Create((method, args) => method.Name == "GetUserData" ? new UserItemData { Key = "smoke" } : null));
         builder.Services.AddSingleton(Stub<IMediaSourceManager>.Create((method, args) => method.Name == "GetMediaStreams"
             ? streamsByItem.GetValueOrDefault((Guid)args![0]!) ?? [] : null));

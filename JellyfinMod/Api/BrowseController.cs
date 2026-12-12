@@ -156,8 +156,13 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         page = pageRows;
         var cardRatings = await CardRatingsAsync(request.RatingSource, pageRows, cancellationToken).ConfigureAwait(false);
         var evaluationsByEntry = evaluations.ToLookup(evaluation => evaluation.EntryId);
+        // One host call for the page's native rows (TVR15): it reads their user data, and a series' played and total episode
+        // counts, in grouped queries, where a call per row read them one title at a time (about 4 ms a series row). The same
+        // DTOs: the per-row call checked no visibility either, and GetNativeItems has already applied the user's access.
+        var nativeDtos = dto.GetBaseItemDtos(pageRows.Where(row => row.Native is not null).Select(row => row.Native!).DistinctBy(item => item.Id).ToList(),
+            options, user, skipVisibilityCheck: true).ToDictionary(item => item.Id);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
-            row.Native is null ? null : dto.GetBaseItemDto(row.Native, options, user), row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id))
+            row.Native is null ? null : nativeDtos[row.Native.Id], row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id))
             {
                 PlaceholderItemId = row.IsPlaceholder ? row.Native!.Id : null
             },
