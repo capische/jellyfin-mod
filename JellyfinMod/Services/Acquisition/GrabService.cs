@@ -539,10 +539,8 @@ public sealed class GrabService(
         ReleaseCandidate candidate, string? requested, Func<Entry, Episode?, bool> canAccess,
         bool automatic, CancellationToken cancellationToken)
     {
-        var seasons = candidate.Parsed.PackSeasons();
-        var complete = candidate.Parsed.SeriesPack && seasons.Count == 0;
-        var ids = target.Covered.Where(covered => complete || seasons.Contains(covered.SeasonNumber)).Select(covered => covered.Id)
-            .ToArray();
+        // A partial pack claims only the episodes it holds (prefer-packs answer 2, 2026-11-29; Get a Release, 2026-12-13).
+        var ids = ReleaseTargets.Holds(target, candidate.Parsed).Select(covered => covered.Id).ToArray();
         var episodes = await database.Episodes.AsNoTracking().Where(value => value.EntryId == entry.Id && ids.Contains(value.Id))
             .OrderBy(value => value.SeasonNumber).ThenBy(value => value.EpisodeNumber).ToListAsync(cancellationToken).ConfigureAwait(false);
         // Automation fills only what it wants (monitored, without a file), or adds a copy for phones beside episodes that hold

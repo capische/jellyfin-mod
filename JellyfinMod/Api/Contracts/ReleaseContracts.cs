@@ -16,7 +16,16 @@ public sealed record ReleaseTargetDto(
     [property: JsonPropertyName("seasonNumber"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? SeasonNumber,
     [property: JsonPropertyName("episodeNumber"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? EpisodeNumber,
     [property: JsonPropertyName("scope")] string Scope = ReleaseScopes.Episode,
-    [property: JsonPropertyName("covered")] IReadOnlyList<CoveredEpisodeDto>? Covered = null);
+    [property: JsonPropertyName("covered")] IReadOnlyList<CoveredEpisodeDto>? Covered = null)
+{
+    /// <summary>
+    /// Gets how many episodes TMDB lists for a season search's season, aired or not (the M of "N of M", Get a Release
+    /// 2026-12-13); absent outside a season search.
+    /// </summary>
+    [JsonPropertyName("seasonEpisodes")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? SeasonEpisodes { get; init; }
+}
 
 /// <summary>One episode a season or series search covers, and whether it already holds a file.</summary>
 public sealed record CoveredEpisodeDto(
@@ -27,7 +36,8 @@ public sealed record CoveredEpisodeDto(
 
 /// <summary>
 /// What a pack row covers, for the picker (season and series packs, 2026-10-08): its seasons (empty for a complete pack that
-/// names none), whether it is complete, and how many of the searched episodes it covers are missing or already held.
+/// names none), whether it is complete, and how many of the searched episodes it covers are missing or already held. Missing
+/// plus held is the N of a season search's "N of M"; a partial pack counts only the episodes it holds (Get a Release, 2026-12-13).
 /// </summary>
 public sealed record PackCoverageDto(
     [property: JsonPropertyName("seasons")] IReadOnlyList<int> Seasons,
@@ -38,10 +48,11 @@ public sealed record PackCoverageDto(
     /// <summary>The coverage of one parsed row against a pack target, or null for a row that is no pack.</summary>
     public static PackCoverageDto? For(ReleaseTarget target, ParsedRelease parsed)
     {
-        if (!ReleaseScopes.IsPack(target.Scope) || !parsed.SeasonPack) return null;
+        if (!ReleaseScopes.IsPack(target.Scope) || !parsed.SeasonPack && parsed.PackSeasons().Count == 0) return null;
         var seasons = parsed.PackSeasons();
         var complete = parsed.SeriesPack && seasons.Count == 0;
-        var covered = target.Covered.Where(episode => complete || seasons.Contains(episode.SeasonNumber)).ToArray();
+        var covered = ReleaseTargets.Holds(target, parsed);
+        if (!parsed.SeasonPack && covered.Count < 2) return null;
         return new PackCoverageDto(seasons, complete, covered.Count(episode => !episode.Held), covered.Count(episode => episode.Held));
     }
 }
@@ -182,7 +193,7 @@ public sealed record ReleaseSearchDto(
             new ReleaseTargetDto(target.EntryId, target.EpisodeId, target.MediaType, target.Title, target.Year, target.SeasonNumber,
                 target.EpisodeNumber, target.Scope,
                 target.Covered.Select(episode => new CoveredEpisodeDto(episode.Id, episode.SeasonNumber, episode.EpisodeNumber,
-                    episode.Held)).ToArray()),
+                    episode.Held)).ToArray()) { SeasonEpisodes = target.SeasonEpisodes },
             new ReleaseProfileDto(snapshot.Profile.Id, snapshot.Profile.Name, snapshot.Profile.Revision, snapshot.ProfileInherited),
             grab,
             snapshot.Candidates.Select(candidate => new ReleaseCandidateDto(candidate.ReleaseId, candidate.IndexerId,

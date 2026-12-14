@@ -91,11 +91,13 @@ internal static class TrackerTitleScenarios
             FeedItem Row(string title, int category) => new(title, title, new Uri(torznab.Address, "/dl/none").ToString(), 20_000_000_000, 25, new(),
                 Categories: [category]);
 
+            JsonElement lastSearch = default;
             async Task<Dictionary<string, JsonElement>> SearchAsync(string step, string query, List<FeedItem> items, params (string Title, int Category)[] rows)
             {
                 items.Clear();
                 items.AddRange(rows.Select(row => Row(row.Title, row.Category)));
                 var search = await ReadAsync(await admin.GetAsync("/JellyfinMod/Releases?" + query), 200, step);
+                lastSearch = search;
                 var candidates = search.GetProperty("candidates").EnumerateArray().ToDictionary(row => row.GetProperty("rawTitle").GetString()!);
                 Assert(candidates.Count == rows.Length, step + ": every row is evaluated: " + candidates.Count);
                 return candidates;
@@ -205,10 +207,24 @@ internal static class TrackerTitleScenarios
                     $"{title} is a pack of season 1: {parsed.GetRawText()}");
             }
 
-            Rejected(rows, kzEpisodes, "not_a_pack");
-            Rejected(rows, ruOwnPart, "not_a_pack");
+            // A run of two or more of the season's episodes is a partial pack (Get a Release, 2026-12-13): listed, never rejected as
+            // "not a pack", with its own count against the season's episodes (the picker's "3 of 4").
+            Eligible(rows, kzEpisodes, "webdl-1080p", "title_without_year");
+            Eligible(rows, ruOwnPart, "webdl-1080p", "title_without_year");
             Assert(rows[ruOwnPart].GetProperty("parsed").GetProperty("episodeNumbers").EnumerateArray().Select(value => value.GetInt32()).SequenceEqual([1, 2, 3]),
                 "Серии: 1-3 из 4 names three episodes");
+            static int Holds(JsonElement row) => row.GetProperty("coverage").GetProperty("missing").GetInt32() + row.GetProperty("coverage").GetProperty("held").GetInt32();
+            Assert(Holds(rows[ruOwnPart]) == 3 && Holds(rows[kzEpisodes]) == 4 && Holds(rows[ruOwnSeason]) == 4 &&
+                rows[ruOwnPart].GetProperty("coverage").GetProperty("seasons").EnumerateArray().Single().GetInt32() == 1,
+                $"A partial pack counts the episodes it holds, a whole season all four: {rows[ruOwnPart].GetProperty("coverage").GetRawText()} " +
+                $"{rows[kzEpisodes].GetProperty("coverage").GetRawText()}");
+            Assert(lastSearch.GetProperty("target").GetProperty("seasonEpisodes").GetInt32() == 4,
+                "A season search says how many episodes the season has: " + lastSearch.GetProperty("target").GetRawText());
+            // Quality first, then coverage: the three 1080p WEB-DL whole-season packs come before the partial 1-3 of 4.
+            var order = lastSearch.GetProperty("candidates").EnumerateArray().Select(row => row.GetProperty("rawTitle").GetString()).ToList();
+            Assert(order.IndexOf(ruSeason) < order.IndexOf(ruOwnPart) && order.IndexOf(ruOwnSeason) < order.IndexOf(ruOwnPart) &&
+                order.IndexOf(kzEpisodes) < order.IndexOf(ruOwnPart) && order.IndexOf(ruOwnPart) < order.IndexOf(enSeason),
+                "Within one quality the release that fills more episodes comes first; a lower quality comes after: " + string.Join(" | ", order));
             Assert(!rows[otherSeries].GetProperty("eligible").GetBoolean(), "Big Time Adolescence is not Adolescence: " + Codes(rows[otherSeries]));
 
             // A pack of season 1 out of a run of seasons: the right season matches; another season, a partial one and an
@@ -217,14 +233,22 @@ internal static class TrackerTitleScenarios
             const string psSeasonTwo = "Пип Шоу / Peep Show / S2E1-6 (6) (Tristram Shapeero) [2004, Великобритания, Комедия, SATRip]";
             const string psPartial = "Пип шоу / Peep Show / S1E1-4 (6) / [2003-2009, Великобритания, комедия, DVDRip]";
             const string psEpisode = "Пип шоу / Peep show / S3 / Серия: 3 из 6 (Tristram Shapeero) [2005, Великобритания, Ситком, HDTV-AVC] Original + rus )";
+            const string psRun = "Peep.Show.S01E01-E05.1080p.WEB-DL.DDP5.1.H.264-GRP";
             rows = await SearchAsync("Peep Show season 1", $"entryId={peepShow}&scope=season&seasonNumber=1", feed.TvItems, (psSeasonOne, 5020),
-                (psSeasonTwo, 5020), (psPartial, 5020), (psEpisode, 5020));
+                (psSeasonTwo, 5020), (psPartial, 5020), (psEpisode, 5020), (psRun, 5020));
+            Assert(Holds(rows[psRun]) == 5 &&
+                rows[psRun].GetProperty("parsed").GetProperty("episodeNumbers").GetArrayLength() == 5,
+                "S01E01-E05 is the run of episodes 1 to 5, a partial pack of 5 of season 1's 6: " + rows[psRun].GetRawText());
             // The title, the season and the pack all match; only SATRip (a satellite copy of no stated resolution) is unknown.
             Assert(Codes(rows[psSeasonOne]) == "quality_unknown" && rows[psSeasonOne].GetProperty("parsed").GetProperty("seasonPack").GetBoolean(),
                 "Peep Show S1E1-6 (6) is the season 1 pack, refused only for its unknown quality: " + Codes(rows[psSeasonOne]));
             Rejected(rows, psSeasonTwo, "season_mismatch");
-            Rejected(rows, psPartial, "not_a_pack");
+            Assert(Codes(rows[psPartial]) == "quality_unknown" && Holds(rows[psPartial]) == 4,
+                "Peep Show S1E1-4 (6) is a partial pack of season 1, 4 of its 6 episodes, refused only for its unknown quality: " + Codes(rows[psPartial]));
             Rejected(rows, psEpisode, "not_a_pack");
+            Assert(rows[psEpisode].GetProperty("rejections").EnumerateArray().Any(item => item.GetProperty("code").GetString() == "not_a_pack" &&
+                    item.GetProperty("message").GetString() == "One episode (S3:E3), not a pack."),
+                "One episode names itself as the reason it is not a pack: " + rows[psEpisode].GetProperty("rejections").GetRawText());
             Assert(rows[psEpisode].GetProperty("parsed").GetProperty("seasonNumber").GetInt32() == 3 &&
                 rows[psEpisode].GetProperty("parsed").GetProperty("episodeNumbers").EnumerateArray().Single().GetInt32() == 3,
                 "S3 / Серия: 3 из 6 is episode 3 of season 3");
