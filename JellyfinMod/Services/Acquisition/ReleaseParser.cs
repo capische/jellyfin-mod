@@ -77,11 +77,14 @@ public sealed record ParsedRelease(
 {
     /// <summary>
     /// The seasons a pack names: a single season, a range <c>first..last</c>, or empty for a complete-series pack that names
-    /// none (season and series packs, 2026-10-08).
+    /// none (season and series packs, 2026-10-08). A run of episodes of one season (<c>S04E01-E09</c>) names that season: a
+    /// season search lists it as a partial pack (Get a Release, 2026-12-13).
     /// </summary>
-    public IReadOnlyList<int> PackSeasons() => !SeasonPack || SeasonNumber is not { } first
-        ? []
-        : Enumerable.Range(first, Math.Max(1, (SeasonLast ?? first) - first + 1)).ToArray();
+    public IReadOnlyList<int> PackSeasons()
+    {
+        if (!SeasonPack) return EpisodeNumbers.Count > 1 && SeasonNumber is { } season ? [season] : [];
+        return SeasonNumber is not { } first ? [] : Enumerable.Range(first, Math.Max(1, (SeasonLast ?? first) - first + 1)).ToArray();
+    }
 }
 
 /// <summary>
@@ -249,12 +252,12 @@ public static partial class ReleaseParser
         var rip = source == "bluray" && RipPattern().Match(tail) is { Success: true } ripMatch
             ? ripMatch.Groups["kind"].Value.ToUpperInvariant() + "Rip"
             : null;
+        var (audio, audioAt) = Audio(tail);
         return new ParsedRelease(
             name.Length == 0 ? null : name, year, season, episodes, seasonPack, absolute, daily, resolution, source,
-            Codec(tail), Audio(tail), Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
+            Codec(tail), audio, Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
             source == "disc" ? null : QualityCatalog.Identify(source, resolution), seasonLast, seriesPack, TitleLanguages(tail),
-            TitleSubtitles(tail), ChannelsPattern().Match(tail) is { Success: true } channels ? channels.Groups["count"].Value : null,
-            rip);
+            TitleSubtitles(tail), Channels(tail, audioAt), rip);
     }
 
     /// <summary>
@@ -522,20 +525,46 @@ public static partial class ReleaseParser
         };
     }
 
-    private static string? Audio(string title)
+    /// <summary>
+    /// The release's one audio format, its best track as the name tells it, with <c>Atmos</c> after it when the name says Atmos,
+    /// and where that format stands in the name (-1 when none does). Atmos rides on a Dolby track, so a name that gives DTS as
+    /// well as an Atmos Dolby track keeps the Dolby one (the user, 2026-12-13: "Atmos wins over DTS").
+    /// </summary>
+    private static (string? Audio, int Index) Audio(string title)
     {
+        Match? Found(Regex pattern) => pattern.Match(title) is { Success: true } match ? match : null;
+        var formats = new (Regex Pattern, string Name)[]
+        {
+            (TrueHdPattern(), "TrueHD"), (DtsHdPattern(), "DTS-HD MA"), (DtsXPattern(), "DTS:X"), (DtsPattern(), "DTS"),
+            (DdpPattern(), "DD+"), (DdPattern(), "DD"), (AacPattern(), "AAC"), (FlacPattern(), "FLAC"), (OpusPattern(), "Opus")
+        };
+        var atmos = AtmosPattern().IsMatch(title);
+        string? name = null;
+        Match? at = null;
+        foreach (var (pattern, format) in formats)
+        {
+            if (Found(pattern) is not { } match) continue;
+            (name, at) = (format, match);
+            break;
+        }
+
+        if (atmos && name?.StartsWith("DTS", StringComparison.Ordinal) == true)
+        {
+            var dolby = Found(DdpPattern()) is { } plus ? ("DD+", plus) : Found(DdPattern()) is { } dd ? ("DD", dd) : ((string, Match)?)null;
+            if (dolby is { } kept) (name, at) = kept;
+        }
         var parts = new List<string>();
-        if (TrueHdPattern().IsMatch(title)) parts.Add("TrueHD");
-        else if (DtsHdPattern().IsMatch(title)) parts.Add("DTS-HD MA");
-        else if (DtsXPattern().IsMatch(title)) parts.Add("DTS:X");
-        else if (DtsPattern().IsMatch(title)) parts.Add("DTS");
-        else if (DdpPattern().IsMatch(title)) parts.Add("DD+");
-        else if (DdPattern().IsMatch(title)) parts.Add("DD");
-        else if (AacPattern().IsMatch(title)) parts.Add("AAC");
-        else if (FlacPattern().IsMatch(title)) parts.Add("FLAC");
-        else if (OpusPattern().IsMatch(title)) parts.Add("Opus");
-        if (AtmosPattern().IsMatch(title)) parts.Add("Atmos");
-        return parts.Count == 0 ? null : string.Join(' ', parts);
+        if (name is not null) parts.Add(name);
+        if (atmos) parts.Add("Atmos");
+        return (parts.Count == 0 ? null : string.Join(' ', parts), at?.Index ?? -1);
+    }
+
+    /// <summary>The channel count of the audio format kept: the first one from that format on, else the name's first.</summary>
+    private static string? Channels(string title, int audioIndex)
+    {
+        var all = ChannelsPattern().Matches(title);
+        var chosen = all.FirstOrDefault(match => audioIndex >= 0 && match.Index >= audioIndex) ?? all.FirstOrDefault();
+        return chosen?.Groups["count"].Value;
     }
 
     private static string? Hdr(string title)
@@ -556,7 +585,8 @@ public static partial class ReleaseParser
 
     [GeneratedRegex(@"\.(mkv|mp4|avi|m4v|ts)$", RegexOptions.IgnoreCase)]
     private static partial Regex ExtensionPattern();
-    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<more>[ ._-]?E\d{1,4})|(?<range>(?<more>-E?\d{1,4})))*" + E, RegexOptions.IgnoreCase)]
+    // The range comes first, so S01E01-E09 is the run 1–9 (as the expansion below says), not episodes 1 and 9.
+    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<range>(?<more>-E?\d{1,4}))|(?<more>[ ._]?E\d{1,4}))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex EpisodePattern();
     [GeneratedRegex(B + @"(?<season>\d{1,2})x(?<episode>\d{2,3})(?:(?<more>x\d{2,3})|(?<range>(?<more>-\d{2,3})))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex CrossPattern();
