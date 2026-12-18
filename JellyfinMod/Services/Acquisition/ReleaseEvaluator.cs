@@ -26,6 +26,12 @@ public sealed record ReleaseTarget(
     /// <summary>Gets the episodes a pack scope covers; empty for a title or an episode.</summary>
     public IReadOnlyList<CoveredEpisode> Covered { get; init; } = [];
 
+    /// <summary>
+    /// Gets how many episodes TMDB lists for the searched season, aired or not: the M of a season search's "N of M"
+    /// (Get a Release, 2026-12-13). Null outside a season search.
+    /// </summary>
+    public int? SeasonEpisodes { get; init; }
+
     /// <summary>Gets the seasons the covered episodes belong to, in order.</summary>
     public IReadOnlyList<int> CoveredSeasons() => Covered.Select(episode => episode.SeasonNumber).Distinct().Order().ToArray();
 }
@@ -148,11 +154,11 @@ public static class ReleaseEvaluator
         {
             if (facts.Size is not > 0)
                 rejections.Add(new("size_unknown", "The profile limits size, but the indexer did not report one."));
-            else if (target.RuntimeMinutes is not > 0)
+            else if (RuntimeOf(target, parsed) is not { } runtime)
                 rejections.Add(new("runtime_unknown", "The profile limits size per hour, but the runtime is unknown."));
             else
             {
-                var perHour = (long)(facts.Size.Value / (target.RuntimeMinutes.Value / 60.0));
+                var perHour = (long)(facts.Size.Value / (runtime / 60.0));
                 if (profile.MinimumBytesPerHour is { } minimum && perHour < minimum)
                     rejections.Add(new("size_below_minimum", "The release is smaller than the profile allows."));
                 if (profile.MaximumBytesPerHour is { } maximum && perHour > maximum)
@@ -172,6 +178,18 @@ public static class ReleaseEvaluator
         if (sound > 0) contributions.Add(new("prefer_sound", sound));
         return new ReleaseEvaluation(rejections.Count == 0, contributions.Sum(item => item.Points), contributions,
             rejections, identity);
+    }
+
+    /// <summary>
+    /// The runtime a release's size is judged against: a pack's own episodes (a partial pack holds fewer than the season),
+    /// else the target's.
+    /// </summary>
+    private static int? RuntimeOf(ReleaseTarget target, ParsedRelease parsed)
+    {
+        var runtime = ReleaseScopes.IsPack(target.Scope) && ReleaseTargets.Holds(target, parsed) is { Count: > 0 } held
+            ? ReleaseTargets.Runtime(held)
+            : target.RuntimeMinutes;
+        return runtime is > 0 ? runtime : null;
     }
 
     private static string IdentityRejections(ReleaseTarget target, ReleaseFacts facts, List<ReleaseRejection> rejections)
@@ -321,18 +339,25 @@ public static class ReleaseEvaluator
     }
 
     /// <summary>
-    /// A season search takes only a pack of exactly that season; an All Seasons search takes a complete pack or a range covering
-    /// every season with covered episodes (season and series packs, 2026-10-08). An indexer's episode attribute on a pack row
-    /// is ignored; its season attribute must name the searched season.
+    /// A season search takes a pack of exactly that season, or a run of two or more of its aired episodes (a partial pack, Get
+    /// a Release 2026-12-13); an All Seasons search takes a complete pack or a range covering every season with covered episodes
+    /// (season and series packs, 2026-10-08). One episode is never a pack. An indexer's episode attribute on a pack row is
+    /// ignored; its season attribute must name the searched season.
     /// </summary>
     private static void PackRejections(ReleaseTarget target, ReleaseFacts facts, List<ReleaseRejection> rejections)
     {
         var parsed = facts.Parsed;
         if (!parsed.SeasonPack)
         {
-            rejections.Add(parsed.EpisodeNumbers.Count > 0 || parsed.DailyNumbering || parsed.AbsoluteNumbering
-                ? new("not_a_pack", "The release is one or a few episodes, not a pack.")
-                : new("ambiguous_numbering", "No season could be read from the release title."));
+            if (parsed.EpisodeNumbers.Count == 1 && parsed.SeasonNumber is { } one && !parsed.DailyNumbering)
+                rejections.Add(new("not_a_pack", $"One episode (S{one}:E{parsed.EpisodeNumbers[0]}), not a pack."));
+            else if (target.Scope == ReleaseScopes.Season && parsed.EpisodeNumbers.Count > 1 && parsed.SeasonNumber is { } run &&
+                     !parsed.DailyNumbering)
+                RunRejections(target, facts, run, rejections);
+            else
+                rejections.Add(parsed.EpisodeNumbers.Count > 0 || parsed.DailyNumbering || parsed.AbsoluteNumbering
+                    ? new("not_a_pack", "The release is one or a few episodes, not a pack.")
+                    : new("ambiguous_numbering", "No season could be read from the release title."));
             return;
         }
 
@@ -359,6 +384,18 @@ public static class ReleaseEvaluator
         var missing = complete ? [] : target.CoveredSeasons().Except(seasons).ToArray();
         if (missing.Length > 0)
             rejections.Add(new("pack_incomplete", $"The release covers {Seasons(seasons)}, not {Seasons(missing)}."));
+    }
+
+    /// <summary>A run of episodes in a season search: of that season, and two or more of its aired episodes.</summary>
+    private static void RunRejections(ReleaseTarget target, ReleaseFacts facts, int run, List<ReleaseRejection> rejections)
+    {
+        var season = target.SeasonNumber!.Value;
+        if (run != season)
+            rejections.Add(new("season_mismatch", $"The release holds episodes of season {run}, not season {season}."));
+        else if (ReleaseTargets.Holds(target, facts.Parsed).Count < 2)
+            rejections.Add(new("not_a_pack", $"The release holds fewer than two aired episodes of season {season}, not a pack."));
+        if (facts.SeasonAttribute is { } attribute && attribute != season)
+            rejections.Add(new("season_mismatch", "The indexer reports a different season."));
     }
 
     private static string Seasons(IReadOnlyList<int> seasons) => seasons.Count switch

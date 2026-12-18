@@ -175,6 +175,10 @@ public sealed class ReleaseSearchService(
                     }
                     : candidate)
             .OrderByDescending(candidate => candidate.Evaluation.Eligible)
+            // Quality first, then, in a pack search, the release that fills more missing episodes (the user, 2026-12-13: "quality
+            // first, then coverage"). Everything else in the score stays under one quality step, so other searches keep their order.
+            .ThenByDescending(candidate => candidate.Evaluation.Contributions.FirstOrDefault(item => item.Code == "quality_rank")?.Points ?? 0)
+            .ThenByDescending(candidate => ReleaseTargets.Holds(target, candidate.Parsed).Count(episode => !episode.Held))
             .ThenByDescending(candidate => candidate.Evaluation.Score)
             .ThenBy(candidate => candidate.Seeders is null)
             .ThenByDescending(candidate => candidate.Seeders ?? 0)

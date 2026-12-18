@@ -258,6 +258,9 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
     var seasonPackTorrent = TorrentFixture.Create("Example.Show.S01.1080p.WEB-DL-PACK.mkv", 6_000_000_000, announce);
     torznab.Torrents["s1pack"] = seasonPackTorrent.Bytes;
     transmission.MetainfoHashes[Convert.ToBase64String(seasonPackTorrent.Bytes)] = seasonPackTorrent.InfoHash;
+    var partPackTorrent = TorrentFixture.Create("Example.Show.S01E02-E03.1080p.WEB-DL-PART.mkv", 4_000_000_000, announce);
+    torznab.Torrents["s1part"] = partPackTorrent.Bytes;
+    transmission.MetainfoHashes[Convert.ToBase64String(partPackTorrent.Bytes)] = partPackTorrent.InfoHash;
     var packs = new IndexerScript { ApiKey = "packs-key", Caps = TorznabBoundary.Caps("q", "q,tvdbid,season") };
     packs.TvItems.AddRange([
         new("Example.Show.S01.1080p.WEB-DL-PACK", "pack-1", dl("s1pack"), 6_000_000_000, 40, Attributes(("tvdbid", "300"))),
@@ -266,7 +269,9 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         new("Example.Show.S02.1080p.WEB-DL-OTHER", "pack-4", dl("missing"), 6_000_000_000, 30, []),
         new("Example.Show.S02-S03.1080p.WEB-DL-NARROW", "pack-5", dl("missing"), 6_000_000_000, 30, []),
         new("Example.Show.S01E02.1080p.WEB-DL-SINGLE", "pack-6", dl("missing"), 1_500_000_000, 30, []),
-        new("Example.Show.Season.1.1080p.WEB-DL-WORDS", "pack-7", dl("missing"), 6_000_000_000, 20, [])
+        new("Example.Show.Season.1.1080p.WEB-DL-WORDS", "pack-7", dl("missing"), 6_000_000_000, 20, []),
+        // A partial pack (Get a Release, 2026-12-13): two of season 1's three episodes.
+        new("Example.Show.S01E02-E03.1080p.WEB-DL-PART", "pack-8", dl("s1part"), 4_000_000_000, 50, [])
     ]);
     torznab.Indexers["packs"] = packs;
     // A season id search on this indexer answers with single episodes only; its text search lists the season pack.
@@ -1622,6 +1627,37 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
             "A pack of exactly that season is eligible and carries its coverage: " + packRow.GetRawText());
         Assert(byTitle["Example.Show.Season.1.1080p.WEB-DL-WORDS"].GetProperty("eligible").GetBoolean(), "\"Season 1\" names a season pack too");
         Rejected("Example.Show.S01E02.1080p.WEB-DL-SINGLE", "not_a_pack");
+        Assert(byTitle["Example.Show.S01E02.1080p.WEB-DL-SINGLE"].GetProperty("rejections").EnumerateArray()
+                .Any(item => item.GetProperty("message").GetString() == "One episode (S1:E2), not a pack."),
+            "A single episode in a season search names itself: " + byTitle["Example.Show.S01E02.1080p.WEB-DL-SINGLE"].GetProperty("rejections").GetRawText());
+        // A partial pack is listed with what it holds, against the season's episode count, and ranks after the whole packs of
+        // its quality although it has more seeders (quality first, then coverage).
+        var partRow = byTitle["Example.Show.S01E02-E03.1080p.WEB-DL-PART"];
+        Assert(partRow.GetProperty("eligible").GetBoolean() && !partRow.GetProperty("parsed").GetProperty("seasonPack").GetBoolean() &&
+            partRow.GetProperty("coverage").GetProperty("seasons").EnumerateArray().Select(value => value.GetInt32()).SequenceEqual([1]) &&
+            partRow.GetProperty("coverage").GetProperty("missing").GetInt32() == 2 && partRow.GetProperty("coverage").GetProperty("held").GetInt32() == 0 &&
+            seasonTarget.GetProperty("seasonEpisodes").GetInt32() == 3,
+            "A run of two of the season's episodes passes a season search as 2 of 3: " + partRow.GetRawText() + " " + seasonTarget.GetRawText());
+        var seasonOrder = seasonSearch.GetProperty("candidates").EnumerateArray().Select(row => row.GetProperty("rawTitle").GetString()).ToList();
+        Assert(seasonOrder.IndexOf("Example.Show.S01.1080p.WEB-DL-PACK") < seasonOrder.IndexOf("Example.Show.S01E02-E03.1080p.WEB-DL-PART") &&
+            seasonOrder.IndexOf("Example.Show.Season.1.1080p.WEB-DL-WORDS") < seasonOrder.IndexOf("Example.Show.S01E02-E03.1080p.WEB-DL-PART"),
+            "Within one quality the whole packs come before the partial one: " + string.Join(" | ", seasonOrder));
+        // Its grab claims only the two episodes it holds, then is cancelled during its hold.
+        var partGrab = await ReadAsync(await restarted.PostAsJsonAsync("/JellyfinMod/Releases/Grab", new
+        {
+            searchId = seasonSearch.GetProperty("searchId").AsGuid(), releaseId = Release(seasonSearch, "Example.Show.S01E02-E03.1080p.WEB-DL-PART"),
+            idempotencyKey = "pack-part-fill-01", mode = "fill"
+        }), 202, "Fill grab of a partial pack");
+        var partGrabId = partGrab.GetProperty("id").AsGuid();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var claims = await database.GrabClaims.AsNoTracking().Where(claim => claim.GrabId == partGrabId).ToListAsync();
+            Assert(partGrab.GetProperty("scope").GetString() == "season" && claims.Count == 2 &&
+                claims.Select(claim => claim.EpisodeId).ToHashSet().SetEquals(episodeIds.Skip(1).Take(2)),
+                "A partial pack claims only its own episodes: " + partGrab.GetRawText());
+        }
+
+        await ReadAsync(await restarted.PostAsync($"/JellyfinMod/Grabs/{partGrabId}/Cancel", null), 200, "Cancel the partial pack");
         Rejected("Example.Show.S01-S02.1080p.WEB-DL-RANGE", "pack_range");
         Rejected("Example.Show.Complete.Series.1080p.WEB-DL-CMPL", "pack_range");
         Rejected("Example.Show.S02.1080p.WEB-DL-OTHER", "season_mismatch");
@@ -1644,6 +1680,7 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         Rejected("Example.Show.S01.1080p.WEB-DL-PACK", "not_complete");
         Rejected("Example.Show.S02-S03.1080p.WEB-DL-NARROW", "pack_incomplete");
         Rejected("Example.Show.S01E02.1080p.WEB-DL-SINGLE", "not_a_pack");
+        Rejected("Example.Show.S01E02-E03.1080p.WEB-DL-PART", "not_a_pack");
 
         // Claims: the season pack would fill S01E01, which the accepted single-episode grab still holds.
         var packRelease = Release(seasonSearch, "Example.Show.S01.1080p.WEB-DL-PACK");

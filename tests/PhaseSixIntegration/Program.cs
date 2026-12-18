@@ -2188,6 +2188,47 @@ internal static class Phase6
                 "Only the qualifying season is searched as a pack");
         }
 
+        // A run of episodes is listed as a partial pack in a season search (Get a Release, 2026-12-13), but automation keeps taking
+        // a whole-season pack only: with nothing but S01E01-E02 out there, it grabs no pack and the episodes' own searches follow.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            foreach (var row in await database.AutomationTargets.ToListAsync()) row.NextSearchAt = packNow.AddDays(30);
+            var tvLibraryId = (await database.Entries.AsNoTracking().SingleAsync(value => value.Id == ids["series"])).TargetLibraryId;
+            var entry = new Entry
+            {
+                MediaType = "series", TmdbId = 512, Title = "Part Auto Show", Year = 2022, TargetLibraryId = tvLibraryId, Monitored = true,
+                MetadataJson = Metadata("series", 512, "Part Auto Show", 2022, null, 712)
+            };
+            database.Entries.Add(entry);
+            ids["partAuto"] = entry.Id;
+            for (var number = 1; number <= 3; number++)
+                database.Episodes.Add(new Episode
+                {
+                    EntryId = entry.Id, TmdbId = 5120 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "partAuto" + number,
+                    AirDate = packNow.AddDays(-20 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
+                });
+            await database.SaveChangesAsync();
+        }
+
+        release(torznab, "partAutoE1E2", "Part.Auto.Show.S01E01-E02.1080p.WEB-DL-GRP", null, "712");
+        var partQueries = torznab.Queries.Count;
+        await Run();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var partGrabs = await database.GrabOperations.AsNoTracking().Where(grab => grab.EntryId == ids["partAuto"]).ToListAsync();
+            Assert(torznab.Queries.Skip(partQueries).Any(query => query.Contains("tvdbid=712", StringComparison.Ordinal) &&
+                    query.Contains("season=1", StringComparison.Ordinal) && !query.Contains("ep=", StringComparison.Ordinal)) &&
+                partGrabs.Count == 0,
+                "Automation searches the season as a pack but never takes a partial pack: " +
+                string.Join(" | ", partGrabs.Select(grab => $"{grab.Scope} {grab.RawTitle}")));
+            // Leave the show out of the runs that follow.
+            var part = await database.Entries.SingleAsync(value => value.Id == ids["partAuto"]);
+            part.Monitored = false;
+            foreach (var row in await database.AutomationTargets.Where(value => value.EntryId == ids["partAuto"]).ToListAsync())
+                row.NextSearchAt = packNow.AddDays(365);
+            await database.SaveChangesAsync();
+        }
+
         // ---- Codex re-review of the movie Replace: a grab's dispatch, a version removal and turning Replace off at the same time
         // all finish. Each lock is taken in one order (settings gate, retention execution gate, library locks); with the dispatch
         // taking the library first, the three waited on one another for ever. The movies library is held while they line up:

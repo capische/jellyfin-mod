@@ -85,8 +85,42 @@ public static class ReleaseTargets
             metadata?.TvdbId)
         {
             Scope = scope,
+            // Each covered episode keeps the runtime the sum above counted, so a partial pack is sized by its own episodes.
             Covered = covered.Select(episode => new CoveredEpisode(episode.Id, episode.SeasonNumber, episode.EpisodeNumber,
-                episode.State == FileState.OnDisk, episode.RuntimeMinutes)).ToArray()
+                episode.State == FileState.OnDisk, episode.RuntimeMinutes is > 0 ? episode.RuntimeMinutes : typical)).ToArray(),
+            SeasonEpisodes = scope == ReleaseScopes.Season ? allEpisodes.Count(episode => episode.SeasonNumber == seasonNumber) : null
         };
+    }
+
+    /// <summary>
+    /// The covered episodes a release holds in a pack search: those of the seasons a pack names (all of them for a complete
+    /// pack), or, in a season search, the episodes of that season a run such as <c>S04E01-E09</c> names (Get a Release,
+    /// 2026-12-13: a partial pack is listed as "9 of 10", not rejected). A season-titled pack is taken to hold every covered
+    /// episode of its season. The one answer the evaluator, the coverage, the order and a grab's claims share.
+    /// </summary>
+    public static IReadOnlyList<CoveredEpisode> Holds(ReleaseTarget target, ParsedRelease parsed)
+    {
+        if (!ReleaseScopes.IsPack(target.Scope)) return [];
+        if (!parsed.SeasonPack)
+            return target.Scope == ReleaseScopes.Season && parsed.EpisodeNumbers.Count > 1 && parsed.SeasonNumber == target.SeasonNumber
+                ? target.Covered.Where(episode => episode.SeasonNumber == parsed.SeasonNumber && parsed.EpisodeNumbers.Contains(episode.EpisodeNumber)).ToArray()
+                : [];
+        var seasons = parsed.PackSeasons();
+        var complete = parsed.SeriesPack && seasons.Count == 0;
+        return target.Covered.Where(episode => complete || seasons.Contains(episode.SeasonNumber)).ToArray();
+    }
+
+    /// <summary>The summed runtime of some covered episodes, or null when one is unknown or there are none.</summary>
+    public static int? Runtime(IReadOnlyList<CoveredEpisode> episodes)
+    {
+        if (episodes.Count == 0) return null;
+        var total = 0;
+        foreach (var episode in episodes)
+        {
+            if (episode.RuntimeMinutes is not > 0) return null;
+            total += episode.RuntimeMinutes.Value;
+        }
+
+        return total;
     }
 }

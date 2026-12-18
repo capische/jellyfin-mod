@@ -569,7 +569,9 @@ public sealed class AutomationRunner(
         var titleMatchIndexers = await database.AcquisitionIndexers.AsNoTracking()
             .Where(indexer => indexer.AutomateTitleMatches).Select(indexer => indexer.Id)
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
-        var best = snapshot.Candidates.FirstOrDefault(candidate => candidate.Evaluation.Eligible &&
+        // Automation takes a whole-season pack only: a run of episodes that a season search lists as a partial pack is picked by
+        // hand (Get a Release, 2026-12-13); taking one automatically is the default-off "Prefer season packs" switch's question.
+        var best = snapshot.Candidates.FirstOrDefault(candidate => candidate.Evaluation.Eligible && candidate.Parsed.SeasonPack &&
             (candidate.Evaluation.Identity == "verified" ||
              candidate.Evaluation.Identity == "title" && titleMatchIndexers.Contains(candidate.IndexerId)) &&
             (target.Profile.MinimumAutoScore is not { } score || candidate.Evaluation.Score >= score) &&
