@@ -87,3 +87,6 @@ public sealed record IntroDbStatusDto(
 
 /// <summary>Look Again Now: how many answers without times were forgotten.</summary>
 public sealed record IntroDbLookAgainDto([property: JsonPropertyName("forgotten")] int Forgotten);
+
+/// <summary>The player's recap name (idb.r1): true when the subtitles say "Previously on" around the Recap segment.</summary>
+public sealed record IntroDbRecapDto([property: JsonPropertyName("previouslyOn")] bool PreviouslyOn);

@@ -278,7 +278,12 @@ Skip times from TheIntroDB (IDB1): JellyfinMod's own media segment provider, nam
 Jellyfin's rows of that name (Intro, Recap, Outro, Preview) stay and keep playing. It asks `GET /v4/media` during Jellyfin's
 own Media Segment Scan and when a movie or episode arrives, never on playback; what TheIntroDB answered is kept per item in
 SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
-item's rows; every other non-answer keeps them. While the stock TheIntroDB plugin is loaded, JellyfinMod stands aside.
+item's rows; every other non-answer keeps them. When TheIntroDB sends two or more intros, no recap, and the first intro starts
+within the opening minute, that first one is a "Previously on" typed as an intro and is saved as a Recap (idb.r1); rows saved
+before the rule are retyped the same way at the next scan, without a request. `GET /JellyfinMod/IntroDb/Items/{id}/Recap`
+(any signed-in user, for an item they can see) answers `previouslyOn` when the item's English or untagged text subtitles say
+"Previously on" from 15 s before its Recap segment to its end, read on demand through Jellyfin's own subtitle reader; the
+player then says *Previously On* instead of *Recap*. While the stock TheIntroDB plugin is loaded, JellyfinMod stands aside.
 Settings › TheIntroDB (`/JellyfinMod/Settings/IntroDb`, `/JellyfinMod/IntroDb/*`) holds the switch, the segment kinds, the
 optional write-only key and the refresh days. On a start without a key of its own and before any borrow, JellyfinMod
 borrows the stock plugin's API key from `plugins/configurations/TheIntroDB.xml` (IDB4), once: after that it never borrows
