@@ -42,6 +42,9 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// </summary>
     public static readonly TimeSpan NotFoundWait = TimeSpan.FromDays(14);
 
+    /// <summary>The first of two intros that starts within this many milliseconds is a recap (idb.r1).</summary>
+    private const long RecapWithinMs = 60_000;
+
     private readonly ConcurrentDictionary<Guid, byte> _loggedSeries = new();
 
     // The key reference a refused key was last logged for, so a scan logs it once, not once per title.
@@ -87,10 +90,10 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
                 Segments = existing.Count
             });
             await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return existing;
+            return RecapFirstOfTwoIntros(existing, settings);
         }
 
-        if (record is not null && !Due(record, existing.Count, now)) return existing;
+        if (record is not null && !Due(record, existing.Count, now)) return RecapFirstOfTwoIntros(existing, settings);
 
         var query = BuildQuery(item);
         if (query is null) return existing;
@@ -179,6 +182,11 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         var result = new List<MediaSegmentDto>();
         var dropped = new HashSet<MediaSegmentType>();
         usable = false;
+        // Two intros and no recap, the first in the opening minute: TheIntroDB's submitters typed a "Previously on" as an
+        // intro (Tulsa King S4E6: 11.8-65 s and 350-415 s), so the first one is the recap (idb.r1, the user 2026-12-18).
+        var intros = ranges.Where(range => range.Kind == "intro").OrderBy(range => range.StartMs ?? 0).ToList();
+        if (intros.Count >= 2 && ranges.All(range => range.Kind != "recap") && (intros[0].StartMs ?? 0) < RecapWithinMs)
+            ranges = ranges.Select(range => ReferenceEquals(range, intros[0]) ? range with { Kind = "recap" } : range).ToList();
         foreach (var range in ranges)
         {
             MediaSegmentType? type = range.Kind switch
@@ -205,6 +213,21 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         dropped.ExceptWith(result.Select(segment => segment.Type));
         result.AddRange(existing.Where(segment => dropped.Contains(segment.Type)));
         return result;
+    }
+
+    /// <summary>
+    /// The same rule for rows already saved (idb.r1): two or more Intro rows, no Recap, the first starting within the opening
+    /// minute, and Recap switched on — the first becomes a Recap, so items imported before the rule pick it up at the next scan
+    /// with no request. Jellyfin rewrites the rows because a type differs; the count stays, so <see cref="Due"/> is unchanged.
+    /// </summary>
+    private static IReadOnlyList<MediaSegmentDto> RecapFirstOfTwoIntros(IReadOnlyList<MediaSegmentDto> segments, PluginConfiguration settings)
+    {
+        var intros = segments.Where(segment => segment.Type == MediaSegmentType.Intro).OrderBy(segment => segment.StartTicks).ToList();
+        if (!settings.IntroDbRecap || intros.Count < 2 || segments.Any(segment => segment.Type == MediaSegmentType.Recap) ||
+            intros[0].StartTicks >= RecapWithinMs * TimeSpan.TicksPerMillisecond) return segments;
+        return segments.Select(segment => ReferenceEquals(segment, intros[0])
+            ? new MediaSegmentDto { Id = segment.Id, ItemId = segment.ItemId, Type = MediaSegmentType.Recap, StartTicks = segment.StartTicks, EndTicks = segment.EndTicks }
+            : segment).ToList();
     }
 
     /// <summary>

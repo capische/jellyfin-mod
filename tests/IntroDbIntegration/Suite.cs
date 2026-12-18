@@ -274,6 +274,59 @@ internal static partial class Suite
                 await jellyfin.UpdateItemAsync(items.Series, item => item["DisplayOrder"] = order);
             }
 
+            // R. Two intros and no recap, the first in the opening minute: TheIntroDB's submitters typed the recap as an intro, so
+            // the first is saved as a Recap (idb.r1, the user 2026-12-18). Times only, no words; each answer is made due by a change
+            // of kinds, as the steps above do.
+            await SetRefreshSecondsAsync(jellyfin, 0);
+            var outro = $"Outro 1400000-{items.Episode1Runtime / 10000}";
+            foreach (var (answer, change, expected, what) in new[]
+            {
+                (TwoIntros(70000, 100000, null), "preview", $"Intro 300000-360000, Intro 70000-100000, {outro}", "Two intros, the first after the opening minute: both stay intros"),
+                (TwoIntros(10000, 40000, "0,9000"), "preview", $"Intro 10000-40000, Intro 300000-360000, {outro}, Recap 0-9000", "Two intros and a recap range: the intros stay intros"),
+                (TwoIntros(10000, 40000, null), "recap", $"Intro 300000-360000, {outro}", "With Recap switched off, the first of two intros in the opening minute is left out, not skipped as an intro"),
+                (TwoIntros(10000, 40000, null), "recap", $"Intro 300000-360000, {outro}, Recap 10000-40000", "Two intros, the first in the opening minute: the first is saved as a Recap")
+            })
+            {
+                fake.Answers[Scripts.Episode1] = answer;
+                var settingsNow = await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb");
+                var on = (bool?)settingsNow![change] == true;
+                await PatchAsync(jellyfin, new JsonObject { [change] = !on });
+                if (change == "preview") await PatchAsync(jellyfin, new JsonObject { [change] = on });
+                calls = await ScanAsync(jellyfin, fake);
+                Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, $"The change of kinds makes the episode due ({what})", Targets(calls));
+                await ExpectSegmentsAsync(jellyfin, items.Episode1, expected, what);
+            }
+
+            Assert((bool?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["recap"] == true, "Recap is switched on again");
+
+            // S. The recap's name for the player: "Previously on" in the episode's English text subtitles around its Recap segment
+            // (idb.r1). A real subtitle file goes in through Jellyfin's own upload, saved in the item's metadata folder (the media
+            // is read-only), and comes out through its own delete.
+            var recapPath = $"JellyfinMod/IntroDb/Items/{items.Episode1}/Recap";
+            Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == false, "With only image (DVD) subtitles, the recap is a Recap");
+            Assert((bool?)(await jellyfin.GetAsync($"JellyfinMod/IntroDb/Items/{items.Movie}/Recap"))!["previouslyOn"] == false,
+                "A title without a Recap segment is a Recap");
+            var shows = (await jellyfin.GetAsync("Library/VirtualFolders"))!.AsArray().Single(folder => (string?)folder!["Name"] == "Shows")!;
+            var withMedia = (bool?)shows["LibraryOptions"]!["SaveSubtitlesWithMedia"] == true;
+            if (withMedia) await SetSaveSubtitlesWithMediaAsync(jellyfin, shows, false);
+            try
+            {
+                await UploadSubtitleAsync(jellyfin, items.Episode1, "1\n00:00:12,000 --> 00:00:14,000\nYou sound like a lunatic.\n\n" +
+                    "2\n00:01:40,000 --> 00:01:42,000\nPreviously on the radio, a word from our sponsor.\n");
+                Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == false,
+                    "\"Previously on\" well after the recap (1:40) leaves it a Recap");
+                await DeleteExternalSubtitlesAsync(jellyfin, items.Episode1);
+                await UploadSubtitleAsync(jellyfin, items.Episode1, "1\n00:00:12,000 --> 00:00:14,500\n<i>Previously on</i>\nPeep Show...\n\n" +
+                    "2\n00:00:15,000 --> 00:00:17,000\nYou sound like a lunatic.\n");
+                Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == true,
+                    "\"Previously on\" inside the recap (0:12) names it Previously On");
+            }
+            finally
+            {
+                await DeleteExternalSubtitlesAsync(jellyfin, items.Episode1);
+                if (withMedia) await SetSaveSubtitlesWithMediaAsync(jellyfin, shows, true);
+            }
+
             // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.
             await CleanSlateAsync(jellyfin, fake, items);
             await SetRefreshSecondsAsync(jellyfin, 0);
@@ -284,7 +337,9 @@ internal static partial class Suite
             fake.Override = Times(10000, 40000, 1400000);
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.Count == 0, "While the stock plugin is loaded, JellyfinMod asks nothing", Targets(calls));
-            foreach (var item in new[] { items.Episode1, items.Episode2, items.Movie })
+            // The stand-in writes a second intro for E01 (300-360 s), as the stock plugin wrote Tulsa King's recap.
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 2000-7000, Intro 300000-360000", "The stock plugin's two intros are written and JellyfinMod leaves them");
+            foreach (var item in new[] { items.Episode2, items.Movie })
                 await ExpectSegmentsAsync(jellyfin, item, "Intro 2000-7000", "The stock plugin's rows are written and JellyfinMod leaves them");
             status = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/StockPlugin");
             Assert((string?)status!["stock"] == "turned_off", "Turn Off disables it; it still runs until Jellyfin restarts", status);
@@ -295,14 +350,17 @@ internal static partial class Suite
             Assert((string?)status!["stock"] == "none", "After the restart, the stock plugin is gone from the running server", status);
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.Count == 0, "The takeover scan asks nothing: every title with rows is remembered as found", Targets(calls));
-            foreach (var item in new[] { items.Episode1, items.Episode2, items.Movie })
+            foreach (var item in new[] { items.Episode2, items.Movie })
                 await ExpectSegmentsAsync(jellyfin, item, "Intro 2000-7000", "JellyfinMod serves the same rows");
+            // Rows saved before the recap rule (idb.r1) take it on without a request: the first of the two intros is the recap.
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 300000-360000, Recap 2000-7000", "The taken-over first of two intros is served as a Recap");
             status = await jellyfin.GetAsync("JellyfinMod/IntroDb/Status");
             Assert((int?)status!["withTimes"] == 3, "The status counts the taken-over titles", status);
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.Count == 0, "and the next scan asks nothing either", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 300000-360000, Recap 2000-7000", "and the Recap stays");
 
-            Console.WriteLine($"PASS: IntroDbIntegration — found, remembered across a restart, kept on every non-answer, refresh, daily limit, segment kinds, switch, Look Again Now, key, display order, stock plugin stand-aside and takeover ({watch.Elapsed.TotalSeconds:F0}s)");
+            Console.WriteLine($"PASS: IntroDbIntegration — found, remembered across a restart, kept on every non-answer, refresh, daily limit, segment kinds, switch, Look Again Now, key, display order, stock plugin stand-aside and takeover, recap from two intros and its subtitle name ({watch.Elapsed.TotalSeconds:F0}s)");
             return 0;
         }
         finally
@@ -334,6 +392,48 @@ internal static partial class Suite
             }
         }
     }
+
+    /// <summary>Two intros (the second at 300-360 s), credits from 1400 s, and a recap when <paramref name="recap"/> is "start,end".</summary>
+    private static FakeAnswer TwoIntros(long firstStart, long firstEnd, string? recap)
+    {
+        var recapJson = recap is null ? "" : $"\"recap\":[{{\"start_ms\":{recap.Split(',')[0]},\"end_ms\":{recap.Split(',')[1]}}}],";
+        return FakeAnswer.Times("{\"tvdb_id\":71656,\"type\":\"tv\",\"season\":1,\"episode\":1," +
+            $"\"intro\":[{{\"start_ms\":{firstStart},\"end_ms\":{firstEnd}}},{{\"start_ms\":300000,\"end_ms\":360000}}]," +
+            recapJson + "\"credits\":[{\"start_ms\":1400000,\"end_ms\":null}]}");
+    }
+
+    /// <summary>Turns the Shows library's "save subtitles with media" on or off, as Library › Edit does.</summary>
+    private static async Task SetSaveSubtitlesWithMediaAsync(Jellyfin jellyfin, JsonNode folder, bool value)
+    {
+        var options = (await jellyfin.GetAsync("Library/VirtualFolders"))!.AsArray()
+            .Single(candidate => (string?)candidate!["ItemId"] == (string?)folder["ItemId"])!["LibraryOptions"]!.DeepClone().AsObject();
+        options["SaveSubtitlesWithMedia"] = value;
+        await jellyfin.SendAsync(HttpMethod.Post, "Library/VirtualFolders/LibraryOptions", new JsonObject { ["Id"] = (string?)folder["ItemId"], ["LibraryOptions"] = options });
+    }
+
+    /// <summary>Uploads an English .srt through <c>POST /Videos/{id}/Subtitles</c> and waits until the item lists it.</summary>
+    private static async Task UploadSubtitleAsync(Jellyfin jellyfin, string itemId, string srt)
+    {
+        await jellyfin.SendAsync(HttpMethod.Post, $"Videos/{itemId}/Subtitles", new JsonObject
+        {
+            ["Language"] = "eng", ["Format"] = "srt", ["IsForced"] = false, ["IsHearingImpaired"] = false,
+            ["Data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(srt))
+        });
+        await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count == 1, TimeSpan.FromSeconds(60), "the uploaded subtitle to be listed");
+        Console.WriteLine("ok - the subtitle is uploaded and listed as an external stream");
+    }
+
+    /// <summary>Removes every external subtitle of the item through <c>DELETE /Videos/{id}/Subtitles/{index}</c>.</summary>
+    private static async Task DeleteExternalSubtitlesAsync(Jellyfin jellyfin, string itemId)
+    {
+        foreach (var index in await ExternalSubtitlesAsync(jellyfin, itemId))
+            await jellyfin.SendAsync(HttpMethod.Delete, $"Videos/{itemId}/Subtitles/{index}");
+        await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count == 0, TimeSpan.FromSeconds(60), "the external subtitles to go");
+    }
+
+    private static async Task<List<int>> ExternalSubtitlesAsync(Jellyfin jellyfin, string itemId) =>
+        (await jellyfin.GetAsync($"Items/{itemId}?userId={jellyfin.UserId}&Fields=MediaStreams"))!["MediaStreams"]!.AsArray()
+            .Where(stream => (string?)stream!["Type"] == "Subtitle" && (bool?)stream["IsExternal"] == true).Select(stream => (int)stream!["Index"]!).ToList();
 
     private static FakeAnswer Times(long introStart, long introEnd, long creditsStart) => FakeAnswer.Times(
         $$"""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":{{introStart}},"end_ms":{{introEnd}}}],"credits":[{"start_ms":{{creditsStart}},"end_ms":null}]}""");
