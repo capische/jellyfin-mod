@@ -63,8 +63,10 @@ public sealed partial class IntroDbRecapController(
                 await using var text = await subtitles.GetSubtitles(item, source.Id, stream.Index, "json", Math.Max(0, recap.StartTicks - LeadTicks),
                     recap.EndTicks, true, cancellationToken);
                 using var cues = await JsonDocument.ParseAsync(text, cancellationToken: cancellationToken);
-                return new IntroDbRecapDto(cues.RootElement.GetProperty("TrackEvents").EnumerateArray()
-                    .Any(cue => PreviouslyOn().IsMatch(Tags().Replace(cue.GetProperty("Text").GetString() ?? string.Empty, " "))));
+                // Every stream counts until one says so: a forced or partial English track (Reacher S4E4's first) has no recap lines.
+                if (cues.RootElement.GetProperty("TrackEvents").EnumerateArray()
+                    .Any(cue => PreviouslyOn().IsMatch(Tags().Replace(cue.GetProperty("Text").GetString() ?? string.Empty, " "))))
+                    return new IntroDbRecapDto(true);
             }
             catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
             {

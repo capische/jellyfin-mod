@@ -320,11 +320,21 @@ internal static partial class Suite
                     "2\n00:00:15,000 --> 00:00:17,000\nYou sound like a lunatic.\n");
                 Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == true,
                     "\"Previously on\" inside the recap (0:12) names it Previously On");
+                // A second English track without the line (saved as .eng.0.srt, listed before the first) does not hide it.
+                await UploadSubtitleAsync(jellyfin, items.Episode1, "1\n00:00:12,000 --> 00:00:14,500\nPeep Show...\n", 2);
+                Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == true,
+                    "With a second English track that does not say it, the recap is still Previously On");
             }
             finally
             {
-                await DeleteExternalSubtitlesAsync(jellyfin, items.Episode1);
-                if (withMedia) await SetSaveSubtitlesWithMediaAsync(jellyfin, shows, true);
+                try
+                {
+                    await DeleteExternalSubtitlesAsync(jellyfin, items.Episode1);
+                }
+                finally
+                {
+                    if (withMedia) await SetSaveSubtitlesWithMediaAsync(jellyfin, shows, true);
+                }
             }
 
             // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.
@@ -412,23 +422,29 @@ internal static partial class Suite
     }
 
     /// <summary>Uploads an English .srt through <c>POST /Videos/{id}/Subtitles</c> and waits until the item lists it.</summary>
-    private static async Task UploadSubtitleAsync(Jellyfin jellyfin, string itemId, string srt)
+    private static async Task UploadSubtitleAsync(Jellyfin jellyfin, string itemId, string srt, int listed = 1)
     {
         await jellyfin.SendAsync(HttpMethod.Post, $"Videos/{itemId}/Subtitles", new JsonObject
         {
             ["Language"] = "eng", ["Format"] = "srt", ["IsForced"] = false, ["IsHearingImpaired"] = false,
             ["Data"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(srt))
         });
-        await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count == 1, TimeSpan.FromSeconds(60), "the uploaded subtitle to be listed");
-        Console.WriteLine("ok - the subtitle is uploaded and listed as an external stream");
+        await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count == listed, TimeSpan.FromSeconds(60), "the uploaded subtitle to be listed");
+        var files = (await jellyfin.GetAsync($"Items/{itemId}?userId={jellyfin.UserId}&Fields=MediaStreams"))!["MediaStreams"]!.AsArray()
+            .Where(stream => (bool?)stream!["IsExternal"] == true).Select(stream => Path.GetFileName((string?)stream!["Path"]) ?? "?");
+        Console.WriteLine($"ok - the subtitle is uploaded; external streams in order: {string.Join(", ", files)}");
     }
 
     /// <summary>Removes every external subtitle of the item through <c>DELETE /Videos/{id}/Subtitles/{index}</c>.</summary>
     private static async Task DeleteExternalSubtitlesAsync(Jellyfin jellyfin, string itemId)
     {
-        foreach (var index in await ExternalSubtitlesAsync(jellyfin, itemId))
-            await jellyfin.SendAsync(HttpMethod.Delete, $"Videos/{itemId}/Subtitles/{index}");
-        await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count == 0, TimeSpan.FromSeconds(60), "the external subtitles to go");
+        // One at a time: a delete refreshes the item and renumbers the streams left.
+        for (var left = await ExternalSubtitlesAsync(jellyfin, itemId); left.Count > 0; left = await ExternalSubtitlesAsync(jellyfin, itemId))
+        {
+            await jellyfin.SendAsync(HttpMethod.Delete, $"Videos/{itemId}/Subtitles/{left[0]}");
+            var count = left.Count;
+            await WaitUntilAsync(async () => (await ExternalSubtitlesAsync(jellyfin, itemId)).Count < count, TimeSpan.FromSeconds(60), "an external subtitle to go");
+        }
     }
 
     private static async Task<List<int>> ExternalSubtitlesAsync(Jellyfin jellyfin, string itemId) =>
