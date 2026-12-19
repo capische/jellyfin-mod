@@ -35,6 +35,9 @@ public sealed class QueueController(
     IAuthorizationService authorization,
     JellyfinMod.Services.Automation.AutomationStatusService? automation = null) : ControllerBase
 {
+    /// <summary>The episodes of each series this request has already listed, for <see cref="LibraryAccess.CanReadEpisode(User, Episode, Dictionary{Guid, HashSet{Guid}})"/>.</summary>
+    private readonly Dictionary<Guid, HashSet<Guid>> _seriesEpisodes = [];
+
     /// <summary>Lists open downloads, imports and seeding copies the caller may see.</summary>
     [HttpGet("Queue")]
     public async Task<ActionResult<QueueResultDto>> Queue([FromQuery(Name = "state")] string[]? states, [FromQuery] Guid? entryId,
@@ -493,7 +496,7 @@ public sealed class QueueController(
     {
         // A detached row (its entry was removed) is visible to administrators only.
         if (entry is null) return administrator;
-        return access.CanRead(user, entry) && (episode is null || access.CanReadEpisode(user, episode));
+        return access.CanRead(user, entry) && (episode is null || access.CanReadEpisode(user, episode, _seriesEpisodes));
     }
 
     private async Task<bool> CanSeeAsync(User user, bool administrator, ImportOperation operation, CancellationToken cancellationToken)
