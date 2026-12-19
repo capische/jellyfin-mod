@@ -337,6 +337,35 @@ internal static partial class Suite
                 }
             }
 
+            // T. An episode that aired within the last week is asked again daily, found or not (idb.r3); any other keeps the usual
+            // wait. Jellyfin's log says when, with what came and what was saved (idb.r2).
+            var aired = (string?)(await jellyfin.GetItemAsync(items.Episode1))["PremiereDate"];
+            try
+            {
+                foreach (var (premiere, answer, said, least, most) in new[]
+                {
+                    (DateTime.UtcNow.AddDays(-1).ToString("O"), Times(10000, 40000, 1400000), "TheIntroDB answered intro 10-40, credits 1400-end; saved Intro 10-40, Outro 1400-", 0.8, 0.9),
+                    (DateTime.UtcNow.AddDays(-1).ToString("O"), FakeAnswer.NoSubmissions, "TheIntroDB answered nothing for it; saved nothing", 0.8, 0.9),
+                    (aired, Times(10000, 40000, 1400000), "TheIntroDB answered intro 10-40, credits 1400-end; saved Intro 10-40, Outro 1400-", 20, 40)
+                })
+                {
+                    await jellyfin.UpdateItemAsync(items.Episode1, item => item["PremiereDate"] = premiere);
+                    fake.Answers[Scripts.Episode1] = answer;
+                    await PatchAsync(jellyfin, new JsonObject { ["preview"] = false });
+                    await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+                    await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
+                    var since = DateTime.UtcNow;
+                    await ScanAsync(jellyfin, fake);
+                    var line = Jellyfin.Log(name, since).LastOrDefault(text => text.Contains("Skip times for Peep Show S1E1 (", StringComparison.Ordinal)) ?? "";
+                    var due = DateTime.TryParse(line.Split("asked again after ").Last().Replace(" UTC", "", StringComparison.Ordinal), out var at) ? (at - since).TotalDays : -1;
+                    Assert(line.Contains(said, StringComparison.Ordinal) && due > least && due < most, $"Aired {premiere?[..10]}: the log says what came and what was saved, and it is asked again in {due:F1} days", line);
+                }
+            }
+            finally
+            {
+                await jellyfin.UpdateItemAsync(items.Episode1, item => item["PremiereDate"] = aired);
+            }
+
             // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.
             await CleanSlateAsync(jellyfin, fake, items);
             await SetRefreshSecondsAsync(jellyfin, 0);
@@ -669,6 +698,17 @@ internal sealed class Jellyfin(Uri address, string serverName) : IDisposable
         docker.StandardOutput.ReadToEnd();
         docker.WaitForExit();
         Suite.Assert(docker.ExitCode == 0, $"docker {verb} jellyfinmod-{name}");
+    }
+
+    /// <summary>The container's log lines since a moment.</summary>
+    public static string[] Log(string name, DateTime since)
+    {
+        using var docker = Process.Start(new ProcessStartInfo("docker", ["logs", "--since", since.ToString("yyyy-MM-ddTHH:mm:ss'Z'"), $"jellyfinmod-{name}"])
+            { RedirectStandardOutput = true, RedirectStandardError = true })!;
+        var errors = docker.StandardError.ReadToEndAsync();
+        var text = docker.StandardOutput.ReadToEnd();
+        docker.WaitForExit();
+        return (text + errors.Result).Split('\n', StringSplitOptions.TrimEntries);
     }
 
     /// <summary>Waits until Jellyfin and JellyfinMod answer again.</summary>

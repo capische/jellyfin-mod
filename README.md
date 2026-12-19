@@ -276,7 +276,8 @@ from an unchanged default. Personal display preferences are owned by the web and
 
 Skip times from TheIntroDB (IDB1): JellyfinMod's own media segment provider, named "TheIntroDB" like the stock plugin's, so
 Jellyfin's rows of that name (Intro, Recap, Outro, Preview) stay and keep playing. It asks `GET /v4/media` during Jellyfin's
-own Media Segment Scan and when a movie or episode arrives, never on playback; what TheIntroDB answered is kept per item in
+own Media Segment Scan and when a movie or episode arrives, once Jellyfin has read the file's length (idb.r2), never on playback; each answer writes one
+`Skip times for …` line to Jellyfin's log with what came, what was saved and when it is asked again. An episode that aired within the last week is asked daily (idb.r3). What TheIntroDB answered is kept per item in
 SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
 item's rows; every other non-answer keeps them. When TheIntroDB sends two or more intros, no recap, and the first intro starts
 within the opening minute, that first one is a "Previously on" typed as an intro and is saved as a Recap (idb.r1); rows saved
@@ -294,7 +295,8 @@ turns back on in Library › Edit stays on, and its rows stay in Jellyfin's data
 Jellyfin 12.4 in a local environment (`INTRODB_ENV=<name>`, under your lease, with no TheIntroDB plugin installed) and runs
 TheIntroDB as a Kestrel stand-in on the Mac; `dotnet run -- serve <port>` runs that stand-in alone, and `dotnet run -- first-install` starts JellyfinMod on a server that ran
 the real stock plugin (its folder copied from the environment's `removed-plugins/`, a fixture key, rows it wrote);
-`dotnet run -- other-provider` installs a fixture plugin with a second provider (`OtherSegments/`) and checks it is turned off.
+`dotnet run -- other-provider` installs a fixture plugin with a second provider (`OtherSegments/`) and checks it is turned off;
+`dotnet run -- arrival` drops a new video into the environment's Movies folder and checks its credits are saved.
 
 ## Database and local validation
 

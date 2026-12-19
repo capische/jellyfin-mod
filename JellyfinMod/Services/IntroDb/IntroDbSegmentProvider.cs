@@ -42,6 +42,8 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// </summary>
     public static readonly TimeSpan NotFoundWait = TimeSpan.FromDays(14);
 
+    private static readonly TimeSpan DailyWait = TimeSpan.FromHours(20);
+
     /// <summary>The first of two intros that starts within this many milliseconds is a recap (idb.r1).</summary>
     private const long RecapWithinMs = 60_000;
 
@@ -95,6 +97,14 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
         if (record is not null && !Due(record, existing.Count, now)) return RecapFirstOfTwoIntros(existing, settings);
 
+        // A file that just arrived is not read yet. Without its length, credits that run to the end have no end and were dropped,
+        // and the item then waited a month (idb.r2). Nothing is recorded, so the pass after its metadata asks (IntroDbTriggers).
+        if (item.RunTimeTicks is not > 0)
+        {
+            logger.LogInformation("Skip times for {Title}: not asked yet, Jellyfin has not read the video's length", Title(item));
+            return existing;
+        }
+
         var query = BuildQuery(item);
         if (query is null) return existing;
         var key = await services.GetRequiredService<AcquisitionSecretStore>().GetAsync(settings.IntroDbApiKeyRef, cancellationToken).ConfigureAwait(false);
@@ -109,25 +119,43 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
                 // rows of kinds switched off (all of them when every kind is off).
                 var anyKind = settings.IntroDbIntro || settings.IntroDbRecap || settings.IntroDbCredits || settings.IntroDbPreview;
                 var kept = anyKind && !usable;
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false),
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Wait(item, now, Spread(settings, seeding: false)),
                     kept ? existing.Count : segments.Count, cancellationToken).ConfigureAwait(false);
+                LogAnswer(item, string.Join(", ", answer.Ranges.Select(range => $"{range.Kind} {Seconds(range.StartMs) ?? "start"}-{Seconds(range.EndMs) ?? "end"}")),
+                    kept ? existing : segments, record);
                 return kept ? existing : segments;
             }
 
             case IntroDbAnswers.NotFound:
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + NotFoundWait, 0, cancellationToken).ConfigureAwait(false);
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + Wait(item, now, NotFoundWait), 0, cancellationToken).ConfigureAwait(false);
+                LogAnswer(item, "nothing for it", [], record);
                 return [];
             case IntroDbAnswers.Refused:
-                await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, now + NotFoundWait, existing.Count, cancellationToken).ConfigureAwait(false);
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, now + Wait(item, now, NotFoundWait), existing.Count, cancellationToken).ConfigureAwait(false);
+                LogAnswer(item, "that it does not know this number", existing, record);
                 return existing;
             case IntroDbAnswers.Unauthorized:
                 if (Interlocked.Exchange(ref _refusedKeyLogged, settings.IntroDbApiKeyRef ?? string.Empty) != (settings.IntroDbApiKeyRef ?? string.Empty))
                     logger.LogWarning("TheIntroDB refused JellyfinMod's API key; lookups keep the existing skip times until the key is changed in Settings › TheIntroDB");
                 return existing;
             default:
+                logger.LogInformation("Skip times for {Title}: no answer ({Answer}), asked again at the next scan", Title(item), answer.Kind);
                 return existing;
         }
     }
+
+    /// <summary>One line per answer: what TheIntroDB sent, what is saved from it, and when it is asked again (idb.r2).</summary>
+    private void LogAnswer(BaseItem item, string answer, IReadOnlyList<MediaSegmentDto> saved, IntroDbLookup record) =>
+        logger.LogInformation("Skip times for {Title} ({Length} s): TheIntroDB answered {Answer}; saved {Saved}; asked again after {Due:yyyy-MM-dd HH:mm} UTC",
+            Title(item), Seconds(item.RunTimeTicks / TimeSpan.TicksPerMillisecond), answer,
+            saved.Count == 0 ? "nothing" : string.Join(", ", saved.Select(segment =>
+                $"{segment.Type} {Seconds(segment.StartTicks / TimeSpan.TicksPerMillisecond)}-{Seconds(segment.EndTicks / TimeSpan.TicksPerMillisecond)}")),
+            record.DueAt);
+
+    private static string? Seconds(long? milliseconds) => milliseconds is { } value ? (value / 1000d).ToString("0.#", CultureInfo.InvariantCulture) : null;
+
+    private static string Title(BaseItem item) =>
+        item is Episode episode ? $"{episode.SeriesName} S{episode.ParentIndexNumber}E{episode.IndexNumber}" : item.Name;
 
     /// <summary>
     /// Whether a recorded item is asked now. A found item waits for its due time, unless its rows are no longer the ones it
@@ -153,7 +181,14 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         return TimeSpan.FromDays(days * factor);
     }
 
-    private static async Task RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due,
+    /// <summary>
+    /// An episode that aired within the last week is asked again daily, whatever the answer: its skip times are still being added
+    /// to TheIntroDB (idb.r3, the user 2026-12-19). Twenty hours, so the scan every twelve hours asks once a day.
+    /// </summary>
+    private static TimeSpan Wait(BaseItem item, DateTime now, TimeSpan usual) =>
+        item is Episode && item.PremiereDate is { } aired && aired > now.AddDays(-7) && usual > DailyWait ? DailyWait : usual;
+
+    private static async Task<IntroDbLookup> RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due,
         int segments, CancellationToken cancellationToken)
     {
         if (record is null)
@@ -167,6 +202,7 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         record.DueAt = due;
         record.Segments = segments;
         await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return record;
     }
 
     /// <summary>
