@@ -18,7 +18,7 @@ namespace JellyfinMod.Services.IntroDb;
 
 /// <summary>
 /// Looks a title up as soon as it arrives, besides Jellyfin's own Media Segment Scan every 12 hours (plan §3.3): a movie when it
-/// is added, an episode once its series has a TVDB or TMDB id, and either again when its metadata is downloaded. It runs
+/// is added, an episode once its series has a TVDB or TMDB id, and either again when its file is read or its metadata downloaded. It runs
 /// Jellyfin's own segment pass for the item in the background, outside the library's event callback. Nothing is asked on
 /// playback start. On its first start it also borrows the stock plugin's API key (IDB4) and turns other segment providers off
 /// for Movies and Shows (IDB5).
@@ -54,7 +54,8 @@ public sealed class IntroDbTriggers(ILibraryManager library, IMediaSegmentManage
 
     private void OnItemUpdated(object? sender, ItemChangeEventArgs e)
     {
-        if (e.UpdateReason.HasFlag(ItemUpdateType.MetadataDownload) && e.Item is Movie or Episode) Enqueue(e.Item);
+        // MetadataImport is the file itself read: its length, which a lookup waits for (idb.r2).
+        if ((e.UpdateReason & (ItemUpdateType.MetadataDownload | ItemUpdateType.MetadataImport)) != 0 && e.Item is Movie or Episode) Enqueue(e.Item);
     }
 
     private static bool HasSeriesIds(Series series) => series.HasProviderId(MetadataProvider.Tvdb) || series.HasProviderId(MetadataProvider.Tmdb);
