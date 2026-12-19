@@ -225,7 +225,7 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     }
 
     /// <summary>
-    /// The episodes of a set this user may read, with the rule of <see cref="CanReadEpisode(User, Episode)"/>, applied to every
+    /// The episodes of a set this user may read, with the rule of <see cref="CanReadEpisode(User, Episode, Dictionary{Guid, HashSet{Guid}})"/>, applied to every
     /// live item that stands for the episode: its selected item and each of its episode bindings (a further version's included),
     /// each only while Jellyfin still has it (review P2/P3, 2026-11-28). A further version is found among its series' episodes
     /// through its main episode, which is what the user's queries list, and its own tags and rating decide whether the user may
@@ -429,7 +429,7 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     }
 
     /// <summary>Checks a bound episode's own restrictions before returning its metadata.</summary>
-    public bool CanReadEpisode(User user, Episode episode)
+    public bool CanReadEpisode(User user, Episode episode, Dictionary<Guid, HashSet<Guid>>? seriesEpisodes = null)
     {
         if (episode.JellyfinItemId is not { } id) return true;
         // A binding to an item Jellyfin no longer has is stale, not a restriction: the episode follows its series, as an entry
@@ -438,6 +438,20 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         // An episode can point at a further version of another episode (S01E02 covered by S01E01-E02, grouped under
         // S01E01): Jellyfin's queries list only the main episode, so the version is readable through it (V1, review P2-6).
         var main = MainVersionOf(id);
+        var listed = main ?? id;
+        // Its own series first: listing every series of the library took the queue about a second per pack episode (P5.FU9).
+        // The whole listing still decides when the episode is not found there.
+        if (library.GetItemById(listed) is MediaBrowser.Controller.Entities.TV.Episode { SeriesId: var seriesId } && seriesId != Guid.Empty)
+        {
+            if (seriesEpisodes is null || !seriesEpisodes.TryGetValue(seriesId, out var own))
+            {
+                own = NativeItem(user, "series", null, seriesId) is { } series ? GetEpisodes(user, series).Select(item => item.Id).ToHashSet() : [];
+                seriesEpisodes?.Add(seriesId, own);
+            }
+
+            if (own.Contains(id) || own.Contains(listed)) return CanSeeVersion(user, id);
+        }
+
         return GetNativeItems(user, "series").SelectMany(series => GetEpisodes(user, series))
             .Any(native => native.Id == id || main is { } owner && native.Id == owner) && CanSeeVersion(user, id);
     }
