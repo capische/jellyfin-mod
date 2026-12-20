@@ -369,6 +369,8 @@ internal sealed partial class NativeWorld
 
     public void Add(TestLibrary library, BaseItem item)
     {
+        // Jellyfin stores every saved series' presentation key; a series made by a scenario gets its own here, as the host's do.
+        if (item is MediaBrowser.Controller.Entities.TV.Series { PresentationUniqueKey: null } series) series.PresentationUniqueKey = series.Id.ToString("N");
         lock (library.Items) library.Items.Add(item);
         _items[item.Id] = item;
         _added?.Invoke(this, new ItemChangeEventArgs { Item = item });
@@ -521,10 +523,19 @@ internal sealed partial class NativeWorld
             case "GetItemIds":
                 var idsQuery = (InternalItemsQuery)arguments![0]!;
                 var shelf = Libraries.FirstOrDefault(value => idsQuery.AncestorIds.Contains(value.Id) || idsQuery.TopParentIds.Contains(value.Id));
-                return (shelf is null ? Query(idsQuery) : shelf.GetItemList(new InternalItemsQuery(idsQuery.User)
+                if (shelf is null)
+                {
+                    // Jellyfin's GetItemIds applies the user's restrictions (AddUserToQuery): blocked tags hide an item, as the
+                    // series' own listing does (a series' episode ids, LibraryAccess.GetEpisodeIds).
+                    var hidden = idsQuery.User?.GetPreference(Jellyfin.Database.Implementations.Enums.PreferenceKind.BlockedTags) ?? [];
+                    return Query(idsQuery).Where(item => !(item.Tags ?? []).Intersect(hidden, StringComparer.OrdinalIgnoreCase).Any())
+                        .Select(item => item.Id).ToList();
+                }
+
+                return shelf.GetItemList(new InternalItemsQuery(idsQuery.User)
                 {
                     IncludeItemTypes = idsQuery.IncludeItemTypes, Recursive = true, IsVirtualItem = false
-                })).Select(item => item.Id).ToList();
+                }).Select(item => item.Id).ToList();
             case "GetCount": return Query((InternalItemsQuery)arguments![0]!).Count;
             case "GetCollectionFolders":
             {
