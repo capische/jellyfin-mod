@@ -15,6 +15,7 @@ public static class ImportServices
         services.AddTransient<ClientSnapshotReader>();
         services.AddTransient<SeedReleaseService>();
         services.AddTransient<ImportService>();
+        services.AddTransient<QueueReader>();
         services.AddSingleton<ImportMonitor>();
     }
 
