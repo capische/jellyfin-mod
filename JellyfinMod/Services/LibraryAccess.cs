@@ -342,6 +342,19 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         })
         : [];
 
+    /// <summary>
+    /// The ids of <see cref="GetEpisodes"/>, without building an item for each (P5.FU10): the query Jellyfin's
+    /// <c>Series.GetItemsInternal</c> makes for a recursive episode list (the series' presentation key, no virtual items) with the
+    /// user's own restrictions, which <see cref="ILibraryManager.GetItemIds"/> adds as <c>GetItemsResult</c> does.
+    /// </summary>
+    public HashSet<Guid> GetEpisodeIds(User user, BaseItem series) => series is MediaBrowser.Controller.Entities.TV.Series
+        ? library.GetItemIds(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Episode], Recursive = true, IsVirtualItem = false,
+            SeriesPresentationUniqueKey = series.GetPresentationUniqueKey()
+        }).ToHashSet()
+        : GetEpisodes(user, series).Select(item => item.Id).ToHashSet();
+
     /// <summary>Binds individual episode availability within a verified native series.</summary>
     public void BindEpisodes(User user, BaseItem? series, IReadOnlyList<Episode> episodes)
     {
@@ -445,7 +458,7 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         {
             if (seriesEpisodes is null || !seriesEpisodes.TryGetValue(seriesId, out var own))
             {
-                own = NativeItem(user, "series", null, seriesId) is { } series ? GetEpisodes(user, series).Select(item => item.Id).ToHashSet() : [];
+                own = NativeItem(user, "series", null, seriesId) is { } series ? GetEpisodeIds(user, series) : [];
                 seriesEpisodes?.Add(seriesId, own);
             }
 
