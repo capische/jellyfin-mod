@@ -165,6 +165,8 @@ public class HealthController : ControllerBase
         // add-version search that starts on the profile for phones while the phone copy is missing.
         "copies",
         "queue",
+        // The queue pushed over Jellyfin's websocket as a RefreshProgress message carrying JellyfinModQueue (P5.FU12).
+        "queue.push",
         "import",
         "seedRelease",
         "automation",

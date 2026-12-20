@@ -143,6 +143,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // The clients hear of a plugin change at once, through Jellyfin's own LibraryChanged message (P4.FU12).
         services.AddSingleton<LibraryNotifications>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<LibraryNotifications>());
+        services.AddSingleton<QueuePush>();
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<QueuePush>());
         // Jellyfin holds the files the import links at once, by its own folder validation (P4.FU12).
         services.AddSingleton<FolderRefresh>();
         services.AddSingleton<IMediaDiscovery>(provider => provider.GetRequiredService<FolderRefresh>());
