@@ -156,6 +156,15 @@ internal sealed partial class NativeWorld
     public Func<string, int?>? EpisodeLastNumber { get; set; }
 
     /// <summary>
+    /// The length Jellyfin's probe measures for a scanned video file (its <c>RunTimeTicks</c>), or null for one it never measured.
+    /// Unless a scenario says otherwise every file lasts <see cref="DefaultRuntime"/>, as copies of one title last alike.
+    /// </summary>
+    public Func<string, TimeSpan?> Runtime { get; set; } = DefaultRuntime;
+
+    /// <summary>The length every scanned file has unless a scenario sets another.</summary>
+    public static readonly Func<string, TimeSpan?> DefaultRuntime = _ => TimeSpan.FromMinutes(45);
+
+    /// <summary>
     /// Each user's played items, as Jellyfin's user data holds them, for item queries that ask for played items (the download
     /// order reads each viewer's furthest played episode). Item reads through the user data manager are unaffected.
     /// </summary>
@@ -290,7 +299,7 @@ internal sealed partial class NativeWorld
             Id = NewItemId(file, typeof(Movie)), Name = TitlePattern().Match(Path.GetFileName(folder)).Groups[1].Value.Trim(),
             Path = file, DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file),
             // A media stub (.disc) is a placeholder movie, as Jellyfin 12 resolves it (P1.FU26).
-            IsPlaceHolder = file.EndsWith(".disc", StringComparison.OrdinalIgnoreCase)
+            IsPlaceHolder = file.EndsWith(".disc", StringComparison.OrdinalIgnoreCase), RunTimeTicks = Runtime(file)?.Ticks
         };
         if (tmdb is not null) movie.ProviderIds["Tmdb"] = tmdb;
         Add(library, movie);
@@ -307,7 +316,8 @@ internal sealed partial class NativeWorld
         var source = new Movie
         {
             Id = NewItemId(file, owner.GetType()), Name = Path.GetFileNameWithoutExtension(file), Path = file,
-            DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file), OwnerId = owner.Id, PrimaryVersionId = owner.Id
+            DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file), OwnerId = owner.Id, PrimaryVersionId = owner.Id,
+            RunTimeTicks = Runtime(file)?.Ticks
         };
         // MovieResolver resolves the alternate as a file in a mixed folder and reads its own filename's id tag.
         if (TmdbPattern().Match(Path.GetFileName(file)) is { Success: true } match) source.ProviderIds["Tmdb"] = match.Groups[1].Value;
@@ -328,7 +338,7 @@ internal sealed partial class NativeWorld
         {
             Id = NewItemId(file, main.GetType()), Name = Path.GetFileNameWithoutExtension(file), Path = file, SeriesId = main.SeriesId,
             ParentIndexNumber = main.ParentIndexNumber, IndexNumber = main.IndexNumber, DateCreated = DateTime.UtcNow,
-            DateLastRefreshed = RefreshedAt(file), OwnerId = main.Id, PrimaryVersionId = main.Id
+            DateLastRefreshed = RefreshedAt(file), OwnerId = main.Id, PrimaryVersionId = main.Id, RunTimeTicks = Runtime(file)?.Ticks
         };
         main.LocalAlternateVersions = [.. main.LocalAlternateVersions, file];
         _items[version.Id] = version;
@@ -359,7 +369,7 @@ internal sealed partial class NativeWorld
             IsPlaceHolder = file.EndsWith(".disc", StringComparison.OrdinalIgnoreCase),
             SeriesPresentationUniqueKey = series.PresentationUniqueKey, ParentIndexNumber = numbering.Success ? int.Parse(numbering.Groups[1].Value, CultureInfo.InvariantCulture) : null,
             IndexNumber = numbering.Success ? int.Parse(numbering.Groups[2].Value, CultureInfo.InvariantCulture) : null,
-            DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file)
+            DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file), RunTimeTicks = Runtime(file)?.Ticks
         };
         if (EpisodeTmdbId?.Invoke(file) is { } tmdb) episode.ProviderIds["Tmdb"] = tmdb.ToString(CultureInfo.InvariantCulture);
         episode.IndexNumberEnd = EpisodeLastNumber?.Invoke(file);

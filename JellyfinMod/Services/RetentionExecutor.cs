@@ -269,7 +269,8 @@ public sealed class RetentionExecutor(
     /// storage or contents, a file another binding shares, a library path that is a download JellyfinMod keeps on disk, and a
     /// file bound to its episode by its number only, which may be another episode (RET2-R3). Nothing is removed unless the
     /// successor is, under the same locks and right before the unlink, still bound to the same episode, still the very file the
-    /// import linked and the file Jellyfin plays for its item, so the old file is never the last valid copy. An operation
+    /// import linked and the file Jellyfin plays for its item, and lasts at least half as long as the old file by their probed
+    /// lengths (Astra re-review 4, P1 1), so the old file is never the last valid copy. An operation
     /// interrupted before its unlink is never resumed: the next attempt checks everything again.
     /// Codex re-review of the pack plugin: Keep on the title or the episode is read again under the locks, after every other
     /// check and right before the unlink, as retention reads it (finding 1); and the binding must still be the very file the
@@ -314,6 +315,8 @@ public sealed class RetentionExecutor(
             await SuccessorIsTargetAsync(successorImportId, bindingId, observed, cancellationToken).ConfigureAwait(false) ||
             !await SuccessorPlayableAsync(successorImportId, cancellationToken).ConfigureAwait(false))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.SuccessorUnavailable);
+        if (await SuccessorLengthReasonAsync(successorImportId, target.ItemId, cancellationToken).ConfigureAwait(false) is { } lengthReason)
+            return RetentionExecutionResult.NotStarted(bindingId, lengthReason);
         if (await Import.RetainedDownloads.ProtectionAsync(database, files, observed.CanonicalPath, cancellationToken)
                 .ConfigureAwait(false) is not null)
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.RetainedDownload);
@@ -384,6 +387,36 @@ public sealed class RetentionExecutor(
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Whether the successor is as long as a version of the file it replaces can be (Astra re-review 4, P1 1): by the lengths
+    /// Jellyfin's probe measured for both files, never by their names, so a sample, a trailer or a cut-off download replaces
+    /// nothing whatever it is called. The new file must last at least half as long as the old one. Another cut of the same
+    /// episode or movie keeps most of it (a PAL speed-up, trimmed credits or a recap, a theatrical against an extended cut), so
+    /// under half the old file's length the new one cannot hold the same work, and the old file may be its only full copy.
+    /// A video's length is only ever the probe's (Jellyfin's metadata never writes it for a video), so it is the file's own.
+    /// An old file Jellyfin never measured cannot be compared, so it stays, as every other unknown here keeps the file; a new
+    /// file not measured yet is waited for, as an unprobed one is.
+    /// </summary>
+    private async Task<string?> SuccessorLengthReasonAsync(Guid successorImportId, Guid heldItemId, CancellationToken cancellationToken)
+    {
+        var itemId = await database.ImportOperations.AsNoTracking().Where(value => value.Id == successorImportId)
+            .Select(value => value.NativeItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        long? held, successor;
+        try
+        {
+            held = library.GetItemById(heldItemId)?.RunTimeTicks;
+            successor = itemId is { } id ? library.GetItemById(id)?.RunTimeTicks : null;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return RetentionExecutionReasons.SuccessorUnavailable;
+        }
+
+        if (held is not > 0) return RetentionExecutionReasons.LengthUnknown;
+        if (successor is not > 0) return RetentionExecutionReasons.SuccessorUnavailable;
+        return successor.Value < held.Value / 2 ? RetentionExecutionReasons.SuccessorShorter : null;
     }
 
     /// <summary>Whether the successor is the very file to be removed: its binding, or the same path.</summary>
@@ -1610,6 +1643,18 @@ internal static class RetentionExecutionReasons
     public const string OperationOpen = "operation_open";
     public const string MediaIdentityUnverified = "media_identity_unverified";
     public const string SuccessorUnavailable = "successor_unavailable";
+
+    /// <summary>
+    /// The new file is under half as long as the file it would replace, by their probed lengths: it cannot be a version of the
+    /// same work (a sample, a trailer, a cut-off download), so the old file stays (Astra re-review 4, P1 1).
+    /// </summary>
+    public const string SuccessorShorter = "successor_shorter";
+
+    /// <summary>
+    /// Jellyfin never measured the length of the file a replacement would remove, so the new file cannot be shown to be a version
+    /// of it; the old file stays (Astra re-review 4, P1 1).
+    /// </summary>
+    public const string LengthUnknown = "length_unknown";
 
     /// <summary>Not every user's data could be put on the copies that stay (D279); nothing was removed.</summary>
     public const string UserDataNotKept = "user_data_not_kept";

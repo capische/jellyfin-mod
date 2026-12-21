@@ -17,8 +17,12 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         var old = world.Native.Items.Single(item => item.Path == oldPath);
         var remaining = world.Native.Items.Single(item => item.Path == remainingPath);
         var scenario = new UserDataKeepScenario(world, host, old, remaining);
-        // Other versions involved in the Replace start empty, so they cannot supply the fixture's usual synthetic completion.
-        foreach (var item in world.Native.Items.Where(item => Path.GetDirectoryName(item.Path) == Path.GetDirectoryName(oldPath)))
+        // Other versions involved in the Replace start empty, so they cannot supply the fixture's usual synthetic completion. Every
+        // version of the movie lasts an hour by Jellyfin's probe, also one imported into its folder later, as a real probe measures
+        // it (a Replace compares the new file's length with the old one's, Astra re-review 4, P1 1).
+        var folder = Path.GetDirectoryName(oldPath);
+        world.Native.Runtime = file => Path.GetDirectoryName(file) == folder ? TimeSpan.FromHours(1) : NativeWorld.DefaultRuntime(file);
+        foreach (var item in world.Native.Items.Where(item => Path.GetDirectoryName(item.Path) == folder))
         {
             item.RunTimeTicks = TimeSpan.FromHours(1).Ticks;
             foreach (var user in world.Users)
