@@ -312,11 +312,10 @@ public sealed class RetentionExecutor(
         if (episodeId is not null && SpansEpisodes(target.ItemId, target.Path))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MultiEpisodeUnsupported);
         if (!await ImportedFilePresentAsync(successorImportId, entryId, episodeId, cancellationToken).ConfigureAwait(false) ||
-            await SuccessorIsTargetAsync(successorImportId, bindingId, observed, cancellationToken).ConfigureAwait(false) ||
-            !await SuccessorPlayableAsync(successorImportId, cancellationToken).ConfigureAwait(false))
+            await SuccessorIsTargetAsync(successorImportId, bindingId, observed, cancellationToken).ConfigureAwait(false))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.SuccessorUnavailable);
-        if (await SuccessorLengthReasonAsync(successorImportId, target.ItemId, cancellationToken).ConfigureAwait(false) is { } lengthReason)
-            return RetentionExecutionResult.NotStarted(bindingId, lengthReason);
+        if (await SuccessorReasonAsync(successorImportId, target.ItemId, cancellationToken).ConfigureAwait(false) is { } successorReason)
+            return RetentionExecutionResult.NotStarted(bindingId, successorReason);
         if (await Import.RetainedDownloads.ProtectionAsync(database, files, observed.CanonicalPath, cancellationToken)
                 .ConfigureAwait(false) is not null)
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.RetainedDownload);
@@ -369,45 +368,32 @@ public sealed class RetentionExecutor(
     }
 
     /// <summary>
-    /// Whether the successor plays (Codex review of the movie Replace, P1 4): its own item is refreshed, no placeholder, and its
-    /// probe found a video stream. The import's readiness lets a file without one through after a grace or a timeout; a
-    /// replacement does not, so a broken new file never costs the good ones. Unknown is not playable.
+    /// Why the successor cannot replace the old file, or null when it can, read with one lookup of its import and one of its item
+    /// (Astra re-review 5, P3 2).
+    /// It must play (Codex review of the movie Replace, P1 4): its own item is refreshed, no placeholder, and its probe found a
+    /// video stream. The import's readiness lets a file without one through after a grace or a timeout; a replacement does not,
+    /// so a broken new file never costs the good ones. Unknown is not playable.
+    /// It must be as long as a version of the file it replaces can be (Astra re-review 4, P1 1), by the lengths Jellyfin's probe
+    /// measured for both files: at least half as long as the old one. Another cut of the same episode or movie keeps most of it
+    /// (a PAL speed-up, trimmed credits or a recap, a theatrical against an extended cut), so under half the old file's length the
+    /// new one cannot hold the same work, and the old file may be its only full copy. A video's length is only ever the probe's
+    /// (Jellyfin's metadata never writes it for a video), so it is the file's own. An old file Jellyfin never measured cannot be
+    /// compared, so it stays, as every other unknown here keeps the file; a new file not measured yet is waited for, as an
+    /// unprobed one is.
     /// </summary>
-    private async Task<bool> SuccessorPlayableAsync(Guid successorImportId, CancellationToken cancellationToken)
+    private async Task<string?> SuccessorReasonAsync(Guid successorImportId, Guid heldItemId, CancellationToken cancellationToken)
     {
         var itemId = await database.ImportOperations.AsNoTracking().Where(value => value.Id == successorImportId)
             .Select(value => value.NativeItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (itemId is not { } id || mediaSources is null) return false;
-        try
-        {
-            return library.GetItemById(id) is Video { IsPlaceHolder: false } item && item.DateLastRefreshed != DateTime.MinValue &&
-                mediaSources.GetMediaStreams(id).Any(stream => stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Video);
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Whether the successor is as long as a version of the file it replaces can be (Astra re-review 4, P1 1): by the lengths
-    /// Jellyfin's probe measured for both files, never by their names, so a sample, a trailer or a cut-off download replaces
-    /// nothing whatever it is called. The new file must last at least half as long as the old one. Another cut of the same
-    /// episode or movie keeps most of it (a PAL speed-up, trimmed credits or a recap, a theatrical against an extended cut), so
-    /// under half the old file's length the new one cannot hold the same work, and the old file may be its only full copy.
-    /// A video's length is only ever the probe's (Jellyfin's metadata never writes it for a video), so it is the file's own.
-    /// An old file Jellyfin never measured cannot be compared, so it stays, as every other unknown here keeps the file; a new
-    /// file not measured yet is waited for, as an unprobed one is.
-    /// </summary>
-    private async Task<string?> SuccessorLengthReasonAsync(Guid successorImportId, Guid heldItemId, CancellationToken cancellationToken)
-    {
-        var itemId = await database.ImportOperations.AsNoTracking().Where(value => value.Id == successorImportId)
-            .Select(value => value.NativeItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (itemId is not { } id || mediaSources is null) return RetentionExecutionReasons.SuccessorUnavailable;
         long? held, successor;
         try
         {
+            if (library.GetItemById(id) is not Video { IsPlaceHolder: false } item || item.DateLastRefreshed == DateTime.MinValue ||
+                !mediaSources.GetMediaStreams(id).Any(stream => stream.Type == MediaBrowser.Model.Entities.MediaStreamType.Video))
+                return RetentionExecutionReasons.SuccessorUnavailable;
+            successor = item.RunTimeTicks;
             held = library.GetItemById(heldItemId)?.RunTimeTicks;
-            successor = itemId is { } id ? library.GetItemById(id)?.RunTimeTicks : null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
