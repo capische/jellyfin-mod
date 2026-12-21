@@ -114,21 +114,20 @@ public sealed class ReleasesController(
         var reason = !state.Ready ? state.Blockers[0]
             : active is not null ? "grab_active"
             : null;
-        // A movie's or an episode's Replace removes every file it holds (PackReplaceService.SnapshotTargetsAsync fixes the same set at
-        // the grab), so its confirmation names how many (user, 2026-10-28).
-        int? heldFiles = !addVersion || pack ? null
-            : target.EpisodeId is { } episodeId
-            ? await database.EpisodeBindings.AsNoTracking().CountAsync(binding => binding.EpisodeId == episodeId && binding.MediaPath != null,
-                cancellationToken)
-            : await database.EntryBindings.AsNoTracking().CountAsync(binding => binding.EntryId == target.EntryId && binding.MediaPath != null,
-                cancellationToken);
+        // A movie's or an episode's Replace removes every file it holds, read as the grab fixes them (PackReplaceService.
+        // SnapshotTargetsAsync), so its confirmation names how many (user, 2026-10-28) and the grab can tell that they are still
+        // the files the person confirmed (Astra re-review of the web, P1 2).
+        var held = !addVersion || pack ? null : JellyfinMod.Services.Import.PackReplaceService.ReadTargets(
+            await JellyfinMod.Services.Import.PackReplaceService.SnapshotTargetsAsync(database, target.EntryId, target.EpisodeId, Guid.Empty,
+                null, cancellationToken));
         // The missing phone copy is only ever added: there is no file for phones to replace (Phase 12 M31, M34).
         var forPhones = snapshot.Profile.Id == state.Settings.PhoneProfileId && (pack
             ? await PhonePackAsync(target.EntryId, target.Covered.Select(episode => episode.Id).ToArray(), null, cancellationToken)
             : addVersion && await JellyfinMod.Services.Automation.PhoneCopies.MissingAsync(database, target.EntryId, target.EpisodeId, library,
                 cancellationToken));
         return new GrabAvailabilityDto(reason is null, reason, (int)Math.Ceiling(hold.Hold.TotalSeconds), active?.Id,
-            forPhones ? [GrabModes.Add] : GrabService.ModesFor(pack, addVersion, state.Settings.EpisodeUpgradesEnabled), heldFiles)
+            forPhones ? [GrabModes.Add] : GrabService.ModesFor(pack, addVersion, state.Settings.EpisodeUpgradesEnabled), held?.Count,
+            held is null ? null : JellyfinMod.Services.Import.PackReplaceService.Token(held))
         {
             ForPhones = forPhones
         };
@@ -183,7 +182,13 @@ public sealed class ReleasesController(
         if (profile is null) return Error(400, "invalid_quality_profile", "The quality profile does not exist.");
         if (await NoIndexerAsync(indexerIds, cancellationToken) is { } none) return none;
 
-        var snapshot = await search.SearchAsync(user.Id, ReleaseTargets.ForPack(entry, scope, seasonNumber, covered, episodes),
+        // Every file of each covered episode, for a Replace row to name what it removes (Astra re-review of the web, P1 1).
+        var coveredIds = covered.Select(episode => episode.Id).ToArray();
+        var files = await database.EpisodeBindings.AsNoTracking()
+            .Where(binding => coveredIds.Contains(binding.EpisodeId) && binding.MediaPath != null)
+            .GroupBy(binding => binding.EpisodeId).Select(group => new { group.Key, Count = group.Count() })
+            .ToDictionaryAsync(group => group.Key, group => group.Count, cancellationToken);
+        var snapshot = await search.SearchAsync(user.Id, ReleaseTargets.ForPack(entry, scope, seasonNumber, covered, episodes, files),
             EvaluationProfile.From(profile, state.Settings),
             inherited, state.Settings.Revision, cancellationToken, new ReleaseSearchOptions(ProgressKey: progressKey, IndexerIds: indexerIds));
         return ReleaseSearchDto.From(snapshot, await AvailabilityAsync(snapshot, cancellationToken));
@@ -223,7 +228,7 @@ public sealed class ReleasesController(
         {
             var (operation, created) = await grabs.CreateAsync(user.Id,
                 new GrabRequest(request.SearchId, request.ReleaseId, request.IdempotencyKey, Mode: request.Mode,
-                    AcceptRejected: request.AcceptRejected),
+                    AcceptRejected: request.AcceptRejected, ReplaceTargets: request.ReplaceTargets),
                 (entry, episode) => CanAccess(user, entry, episode), cancellationToken);
             if (created) dispatcher.Schedule(operation.Id, operation.HoldUntil);
             var openUrl = await OpenUrlAsync(operation, cancellationToken);
@@ -231,7 +236,10 @@ public sealed class ReleasesController(
         }
         catch (GrabException error)
         {
-            return Error(error.Status, error.Code, error.Message, error.OperationId);
+            var result = Error(error.Status, error.Code, error.Message, error.OperationId);
+            // A changed Replace names the files held now, so the picker asks again with the true number.
+            foreach (var (name, value) in error.Details ?? new Dictionary<string, object>()) ((ProblemDetails)result.Value!).Extensions[name] = value;
+            return result;
         }
     }
 

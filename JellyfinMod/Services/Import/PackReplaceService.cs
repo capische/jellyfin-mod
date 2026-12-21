@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using JellyfinMod.Data;
 using Microsoft.EntityFrameworkCore;
@@ -199,6 +201,14 @@ public sealed class PackReplaceService(
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Serialize(targets);
     }
+
+    /// <summary>
+    /// An opaque name of a set of targets, the same for the same bindings at the same paths in any order: the picker shows the
+    /// person the count of a search's set and sends this name back with Replace, and the grab refuses a Replace whose set has
+    /// changed since (Astra re-review of the web, P1 2).
+    /// </summary>
+    public static string Token(IEnumerable<ReplaceTarget> targets) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+        string.Join('\n', targets.Select(target => target.BindingId.ToString("N") + "|" + target.Path).Order(StringComparer.Ordinal)))));
 
     /// <summary>A grab's fixed targets without the new file: its own binding and anything at its path is never removed.</summary>
     public static string Without(string targetsJson, Guid newBindingId, string? destination) => JsonSerializer.Serialize(

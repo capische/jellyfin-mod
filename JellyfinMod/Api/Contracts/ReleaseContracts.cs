@@ -38,12 +38,15 @@ public sealed record CoveredEpisodeDto(
 /// What a pack row covers, for the picker (season and series packs, 2026-10-08): its seasons (empty for a complete pack that
 /// names none), whether it is complete, and how many of the searched episodes it covers are missing or already held. Missing
 /// plus held is the N of a season search's "N of M"; a partial pack counts only the episodes it holds (Get a Release, 2026-12-13).
+/// <c>heldFiles</c> counts the files the held episodes hold at the search, every copy of each: what Replace removes (Astra
+/// re-review of the web, P1 1); null when the search did not count them.
 /// </summary>
 public sealed record PackCoverageDto(
     [property: JsonPropertyName("seasons")] IReadOnlyList<int> Seasons,
     [property: JsonPropertyName("complete")] bool Complete,
     [property: JsonPropertyName("missing")] int Missing,
-    [property: JsonPropertyName("held")] int Held)
+    [property: JsonPropertyName("held")] int Held,
+    [property: JsonPropertyName("heldFiles")] int? HeldFiles = null)
 {
     /// <summary>The coverage of one parsed row against a pack target, or null for a row that is no pack.</summary>
     public static PackCoverageDto? For(ReleaseTarget target, ParsedRelease parsed)
@@ -53,7 +56,9 @@ public sealed record PackCoverageDto(
         var complete = parsed.SeriesPack && seasons.Count == 0;
         var covered = ReleaseTargets.Holds(target, parsed);
         if (!parsed.SeasonPack && covered.Count < 2) return null;
-        return new PackCoverageDto(seasons, complete, covered.Count(episode => !episode.Held), covered.Count(episode => episode.Held));
+        var held = covered.Where(episode => episode.Held).ToArray();
+        return new PackCoverageDto(seasons, complete, covered.Count - held.Length, held.Length,
+            held.All(episode => episode.Files.HasValue) ? held.Sum(episode => episode.Files!.Value) : null);
     }
 }
 
@@ -75,13 +80,18 @@ public sealed record ReleaseProfileDto(
 /// switch is on. A web client that finds no list offers what it did before.
 /// </param>
 /// <param name="HeldFiles">For a movie's or an episode's another version, how many files it holds: what Replace removes. Absent otherwise.</param>
+/// <param name="ReplaceTargets">
+/// With <paramref name="HeldFiles"/>, the name of those files (Astra re-review of the web, P1 2): a Replace sends it back, and is
+/// refused when the files changed since.
+/// </param>
 public sealed record GrabAvailabilityDto(
     [property: JsonPropertyName("available")] bool Available,
     [property: JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Reason,
     [property: JsonPropertyName("holdSeconds")] int HoldSeconds,
     [property: JsonPropertyName("activeOperationId"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] Guid? ActiveOperationId,
     [property: JsonPropertyName("modes")] IReadOnlyList<string> Modes,
-    [property: JsonPropertyName("heldFiles")] int? HeldFiles = null)
+    [property: JsonPropertyName("heldFiles")] int? HeldFiles = null,
+    [property: JsonPropertyName("replaceTargets")] string? ReplaceTargets = null)
 {
     /// <summary>
     /// Gets a value indicating whether this search, on the quality profile for phones, adds the copy phones play to a title that
@@ -248,6 +258,13 @@ public sealed class GrabReleaseRequest
     /// </summary>
     [JsonPropertyName("acceptRejected")]
     public bool AcceptRejected { get; set; }
+
+    /// <summary>
+    /// Gets or sets, for a movie's or an episode's Replace, the search's <c>grab.replaceTargets</c>: the files the person was told
+    /// it removes. A Replace whose files changed since is refused with 409 <c>replace_targets_changed</c>.
+    /// </summary>
+    [MaxLength(128), JsonPropertyName("replaceTargets")]
+    public string? ReplaceTargets { get; set; }
 }
 
 /// <summary>The canonical grab operation.</summary>

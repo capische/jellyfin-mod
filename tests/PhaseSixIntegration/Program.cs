@@ -1511,8 +1511,11 @@ internal static class Phase6
                     .GetProperty("releaseId").GetString(),
                 idempotencyKey = "p6-swap-" + Guid.NewGuid().ToString("N"), mode,
                 // The test profile may reject a BluRay; a person may grab it anyway, and the replacement does not care why.
-                acceptRejected = true
-            });
+                acceptRejected = true,
+                // A Replace names the files the person was told it removes, as the picker does (Astra re-review of the web, P1 2).
+                replaceTargets = mode == "replace" && search.GetProperty("grab").TryGetProperty("replaceTargets", out var confirmed)
+                    ? confirmed.GetString() : null
+            }, new JsonSerializerOptions(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
         async Task<ImportOperation> SwapImportAsync(JsonElement grab, string fixture)
         {
             await WaitForTorrentAsync(transmission, fixtures[fixture].InfoHash);
@@ -1581,7 +1584,21 @@ internal static class Phase6
                 ? import : null;
         }, what);
         Assert((await SetAutomationSwitchAsync("episodeUpgradesEnabled", true)).IsSuccessStatusCode, "The Replace switch is on again");
+        // The picker left open while a version was added (Astra re-review of the web, P1 2): its Replace, confirmed for the two files
+        // the search counted, is refused now that the movie holds three, naming the three, and nothing is grabbed or sent.
+        var staleReplace = await SwapGrabAsync(swapOn, "Swap.Movie.2020.1080p.BluRay-GRP", "replace");
+        var staleBody = await staleReplace.Content.ReadAsStringAsync();
+        var stale = Json.Parse(staleBody);
+        await using (var database = new ModDbContext(dbPath))
+            Assert((int)staleReplace.StatusCode == 409 && stale.GetProperty("type").GetString() == "replace_targets_changed" &&
+                stale.GetProperty("heldFiles").GetInt32() == 3 && !string.IsNullOrEmpty(stale.GetProperty("replaceTargets").GetString()) &&
+                !await database.GrabOperations.AnyAsync(value => value.RawTitle == "Swap.Movie.2020.1080p.BluRay-GRP") &&
+                !transmission.Torrents.ContainsKey(fixtures["swapBd1080"].InfoHash),
+                "A Replace confirmed for the two files the search counted is refused once a third is held, naming three, and grabs nothing: " +
+                (int)staleReplace.StatusCode + " " + staleBody + " search " + swapOn.GetProperty("grab").GetRawText());
         var swapThree = await SwapSearchAsync();
+        Assert(swapThree.GetProperty("grab").GetProperty("replaceTargets").GetString() == stale.GetProperty("replaceTargets").GetString(),
+            "A new search names the same three files the refusal named");
         Assert(swapThree.GetProperty("grab").GetProperty("heldFiles").GetInt32() == 3, "The search names the three held files");
         var swapGrab = await ReadAsync(await SwapGrabAsync(swapThree, "Swap.Movie.2020.1080p.BluRay-GRP", "replace"), 202,
             "Replace the movie's three files with the 1080p BluRay");

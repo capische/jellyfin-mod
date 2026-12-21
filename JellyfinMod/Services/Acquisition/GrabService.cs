@@ -30,6 +30,9 @@ public sealed class GrabException(int status, string code, string message, Guid?
 
     /// <summary>Gets the operation that already owns the target or hash, when one does.</summary>
     public Guid? OperationId { get; } = operationId;
+
+    /// <summary>Gets what the refusal adds to its answer, such as the files a changed Replace would remove now.</summary>
+    public IReadOnlyDictionary<string, object>? Details { get; init; }
 }
 
 /// <summary>
@@ -83,8 +86,37 @@ public sealed class GrabLocks
 /// The person chose to grab a rejected release (user, 2026-10-10). Honoured for a person's grab only, never for automation,
 /// and never for a release with no download link.
 /// </param>
+/// <param name="ReplaceTargets">
+/// For a movie's or an episode's Replace: the name (<see cref="Import.PackReplaceService.Token"/>) of the files the person was
+/// told it removes. A Replace whose files have changed since is refused (<see cref="ReplaceTargetsCheck"/>); absent,
+/// the files held at the grab are taken, as before.
+/// </param>
 public sealed record GrabRequest(Guid SearchId, string ReleaseId, string IdempotencyKey, bool Automatic = false,
-    Guid? UpgradeOperationId = null, string? Mode = null, bool AcceptRejected = false);
+    Guid? UpgradeOperationId = null, string? Mode = null, bool AcceptRejected = false, string? ReplaceTargets = null);
+
+/// <summary>
+/// Refuses a Replace whose files are not the ones the person confirmed (Astra re-review of the web, P1 2): a version was added or
+/// removed meanwhile. The 409 <c>replace_targets_changed</c> carries the files held now (<c>heldFiles</c>, <c>replaceTargets</c>),
+/// so the picker asks again with the true number.
+/// </summary>
+public static class ReplaceTargetsCheck
+{
+    /// <summary>The refusal's stable code.</summary>
+    public const string Changed = "replace_targets_changed";
+
+    /// <summary>Throws when the person confirmed another set of files than <paramref name="targetsJson"/>.</summary>
+    public static void ThrowIfChanged(string? confirmed, string targetsJson)
+    {
+        if (confirmed is null) return;
+        var targets = Import.PackReplaceService.ReadTargets(targetsJson);
+        var now = Import.PackReplaceService.Token(targets);
+        if (string.Equals(now, confirmed, StringComparison.Ordinal)) return;
+        throw new GrabException(409, Changed, "The files of this title changed since you confirmed; nothing was grabbed.")
+        {
+            Details = new Dictionary<string, object> { ["heldFiles"] = targets.Count, ["replaceTargets"] = now }
+        };
+    }
+}
 
 /// <summary>
 /// The client-agnostic acquisition engine (P4.A5): persist intent, hold, submit once through the configured
@@ -296,6 +328,9 @@ public sealed class GrabService(
                 // re-import writes under (Codex re-review of P4.FU29).
                 if (await KeyedAsync(userId, request.IdempotencyKey, fingerprint, canAccess, cancellationToken).ConfigureAwait(false) is { } keyed)
                     return (keyed, false);
+                // Only the files the person was told about: a version added or removed since the search refuses the Replace, and
+                // the picker asks again (Astra re-review of the web, P1 2).
+                if (operation.ReplaceTargets is { } fixedTargets) ReplaceTargetsCheck.ThrowIfChanged(request.ReplaceTargets, fixedTargets);
                 database.GrabOperations.Add(operation);
                 foreach (var (claimedEpisode, held) in claimed)
                     database.GrabClaims.Add(new GrabClaim
@@ -416,16 +451,19 @@ public sealed class GrabService(
                     .ConfigureAwait(false);
                 // A seeding copy being released may be gone from the client any moment: never imported from.
                 if (seeds.Any(value => value.State == SeedReleaseStates.Removing)) return null;
+                // A Replace from the seeding copy removes what the title holds now, as a new Replace grab does (P1 1), and only the
+                // files the person confirmed (Astra re-review of the web, P1 2); checked before anything is written.
+                var replaceTargets = versionMode == GrabModes.Replace
+                    ? await Import.PackReplaceService.SnapshotTargetsAsync(database, entry.Id, episode?.Id, Guid.Empty, null, cancellationToken)
+                        .ConfigureAwait(false)
+                    : null;
+                if (replaceTargets is not null) ReplaceTargetsCheck.ThrowIfChanged(request.ReplaceTargets, replaceTargets);
                 import = await Import.ImportService.CreateForGrabAsync(database, owner, now, cancellationToken).ConfigureAwait(false)
                     ?? throw new GrabException(404, "target_not_found", "The title is not available.");
                 import.Intent = addVersion ? GrabIntents.AddVersion : GrabIntents.Acquire;
                 // The import reads its grab's mode: Replace takes the files held when it completes, as a downloaded one does.
                 owner.Mode = versionMode ?? GrabModes.Fill;
-                // A Replace from the seeding copy removes what the title holds now, as a new Replace grab does (P1 1).
-                owner.ReplaceTargets = versionMode == GrabModes.Replace
-                    ? await Import.PackReplaceService.SnapshotTargetsAsync(database, entry.Id, episode?.Id, Guid.Empty, null, cancellationToken)
-                        .ConfigureAwait(false)
-                    : null;
+                owner.ReplaceTargets = replaceTargets;
                 owner.ActiveTarget = targetKey;
                 owner.UpdatedAt = now;
                 // The episode is claimed again under its acquire key, so a pack covering it is refused while it imports (Codex

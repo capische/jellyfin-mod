@@ -22,8 +22,8 @@ public static class ReleaseScopes
     public static bool IsPack(string? scope) => scope is Season or Series;
 }
 
-/// <summary>One episode a pack search covers, with whether it already holds a file.</summary>
-public sealed record CoveredEpisode(Guid Id, int SeasonNumber, int EpisodeNumber, bool Held, int? RuntimeMinutes);
+/// <summary>One episode a pack search covers, with whether it already holds a file and, where the search counted them, how many.</summary>
+public sealed record CoveredEpisode(Guid Id, int SeasonNumber, int EpisodeNumber, bool Held, int? RuntimeMinutes, int? Files = null);
 
 /// <summary>Builds the search target of an entry or episode, shared by the picker and automation.</summary>
 public static class ReleaseTargets
@@ -63,10 +63,11 @@ public static class ReleaseTargets
     /// <summary>
     /// Returns the target of a season or series pack. Size per hour is checked against the summed runtime of the covered
     /// episodes; an episode without a runtime counts as the series' typical one (the median of the known runtimes, else the
-    /// series' own), and with neither the runtime stays unknown.
+    /// series' own), and with neither the runtime stays unknown. <paramref name="files"/> counts each covered episode's files, for
+    /// the picker's Replace (an episode it does not name holds none).
     /// </summary>
     public static ReleaseTarget ForPack(Entry entry, string scope, int? seasonNumber, IReadOnlyList<Episode> covered,
-        IEnumerable<Episode> allEpisodes)
+        IEnumerable<Episode> allEpisodes, IReadOnlyDictionary<Guid, int>? files = null)
     {
         var metadata = entry.MetadataJson is { } json ? JsonSerializer.Deserialize<TmdbMetadata>(json) : null;
         var known = allEpisodes.Where(episode => episode.RuntimeMinutes is > 0).Select(episode => episode.RuntimeMinutes!.Value)
@@ -87,7 +88,8 @@ public static class ReleaseTargets
             Scope = scope,
             // Each covered episode keeps the runtime the sum above counted, so a partial pack is sized by its own episodes.
             Covered = covered.Select(episode => new CoveredEpisode(episode.Id, episode.SeasonNumber, episode.EpisodeNumber,
-                episode.State == FileState.OnDisk, episode.RuntimeMinutes is > 0 ? episode.RuntimeMinutes : typical)).ToArray(),
+                episode.State == FileState.OnDisk, episode.RuntimeMinutes is > 0 ? episode.RuntimeMinutes : typical,
+                files is null ? null : files.GetValueOrDefault(episode.Id))).ToArray(),
             SeasonEpisodes = scope == ReleaseScopes.Season ? allEpisodes.Count(episode => episode.SeasonNumber == seasonNumber) : null
         };
     }
