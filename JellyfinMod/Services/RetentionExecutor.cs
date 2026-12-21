@@ -777,16 +777,18 @@ public sealed class RetentionExecutor(
             if (!await KeepVersionUserDataAsync(operation).ConfigureAwait(false))
                 return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked,
                     RetentionExecutionReasons.UserDataNotKept, null, cancellationToken).ConfigureAwait(false);
+        // The quarantine entry the move will make is named and recorded first, a new one for every attempt, so the purge can
+        // tell it from any other entry of the same file (Astra re-review, P1 4). It is written before the last live check, so no
+        // database write stands between that check and the move (Astra re-review 3, P2 7); an action that check blocks made no
+        // entry, and the purge only reads the id of an operation that was unlinked.
+        var entryId = UnixFileInspector.NewQuarantineEntryId();
+        foreach (var operation in operations) operation.QuarantineEntryId = entryId;
+        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+
         // Playback, a favourite or a resume point need no library lease, so one that began during the copy is read again here.
         if (await LiveBlockAsync().ConfigureAwait(false) is { } blockedLate)
             return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked,
                 blockedLate, null, cancellationToken).ConfigureAwait(false);
-
-        // The quarantine entry the move will make is named and recorded first, a new one for every attempt, so the purge can
-        // tell it from any other entry of the same file (Astra re-review, P1 4).
-        var entryId = UnixFileInspector.NewQuarantineEntryId();
-        foreach (var operation in operations) operation.QuarantineEntryId = entryId;
-        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
 
         // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
