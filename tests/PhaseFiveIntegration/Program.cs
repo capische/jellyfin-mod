@@ -1779,14 +1779,25 @@ internal static partial class Phase5
             Location = Path.Combine(aliasA!, aliasRoot, "family")
         };
         var favourite = Path.Combine(family.Location, "Favourite (2017) [tmdbid-127]", "Favourite (2017).mkv");
-        Directory.CreateDirectory(Path.GetDirectoryName(favourite)!);
-        File.CreateSymbolicLink(favourite, sharedMovie);
-        aliasLibraries.Add(family);
-        world.Native.Scan(favourite);
-        var linkedReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        // Astra re-review, P2 7: inside one batch the library's item paths are read once. The batch's first check finds nothing
+        // else showing the movie; the link and its item arrive after it, and the next removal of the batch still finds the item.
+        RetentionExecutionResult linkedReclaim;
+        using (LibraryExposure.ShareItemPaths())
+        {
+            var batchFiles = new UnixFileInspector();
+            Assert(batchFiles.TryCanonicalize(sharedMovie, out var sharedCanonical) &&
+                !LibraryExposure.OtherItemShowsEntry(world.Native.Library, batchFiles, sharedCanonical, new HashSet<Guid> { sharedBinding.JellyfinItemId }),
+                "The batch's first check finds no other item showing the shared movie");
+            Directory.CreateDirectory(Path.GetDirectoryName(favourite)!);
+            File.CreateSymbolicLink(favourite, sharedMovie);
+            aliasLibraries.Add(family);
+            world.Native.Scan(favourite);
+            linkedReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        }
+
         Assert(linkedReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
-            $"Retention never moves a file another library's item reaches through a file link under another name: " +
-            $"{linkedReclaim.State}/{linkedReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+            $"Retention never moves a file another library's item reaches through a file link under another name, also when the item " +
+            $"arrives during a batch: {linkedReclaim.State}/{linkedReclaim.Reason}, kept {File.Exists(sharedMovie)}");
         foreach (var item in world.Native.Library.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery { Path = favourite }))
             world.Native.Forget(item);
         File.Delete(favourite);

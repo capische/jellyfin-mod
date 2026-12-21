@@ -130,7 +130,8 @@ public static class LibraryExposure
     /// another name, a folder link above it), a folder item that holds it, or the same file name in the same folder by device and inode
     /// (a bind mount of a folder above it). Moving that entry away breaks such an item. Another name for the same inode in another
     /// folder (an independent hardlink) keeps its own entry and does not count. True also when an item's file exists but cannot be
-    /// read, or the entry's folder cannot be.
+    /// read, or the entry's folder cannot be. Inside <see cref="ShareItemPaths"/> the library is read once for the batch and each
+    /// check reads live only the items that may show this entry (Astra re-review, P2 7).
     /// </summary>
     public static bool OtherItemShowsEntry(ILibraryManager library, UnixFileInspector files, string canonicalPath, IReadOnlySet<Guid> itemIds)
     {
@@ -138,46 +139,153 @@ public static class LibraryExposure
         {
             if (Path.GetDirectoryName(canonicalPath) is not { } folder || !files.TryGetDirectoryId(folder, out var folderId)) return true;
             var name = Path.GetFileName(canonicalPath);
-            foreach (var item in library.GetItemList(new InternalItemsQuery
-                     {
-                         IsFolder = false, IsVirtualItem = false, Recursive = true, IncludeAlternateVersions = true, IncludeOwnedItems = true
-                     }))
-            {
-                // The query's own filters, held here too: a series or season folder holds its episodes and shows no file itself.
-                if (item.IsFolder || item.IsVirtualItem || itemIds.Contains(item.Id) || item.Path is not { Length: > 0 } path ||
-                    !Path.IsPathFullyQualified(path)) continue;
-                if (!files.TryCanonicalize(path, out var resolved))
-                {
-                    if (files.Probe(path) == PathPresence.Absent || IsDangling(path)) continue;
-                    return true;
-                }
-
-                if (string.Equals(resolved, canonicalPath, StringComparison.Ordinal)) return true;
-                switch (files.Probe(resolved))
-                {
-                    case PathPresence.Absent:
-                        continue;
-                    case PathPresence.Unknown:
-                        return true;
-                }
-
-                if (Directory.Exists(resolved))
-                {
-                    if (MediaStorageIdentity.Contains(resolved, canonicalPath)) return true;
-                    continue;
-                }
-
-                if (!string.Equals(Path.GetFileName(resolved), name, StringComparison.Ordinal)) continue;
-                if (Path.GetDirectoryName(resolved) is not { } itemFolder || !files.TryGetDirectoryId(itemFolder, out var itemFolderId) ||
-                    itemFolderId == folderId) return true;
-            }
-
+            var items = SharedPaths.Value is { Closed: false } shared
+                ? shared.Candidates(library, files, canonicalPath, name)
+                : library.GetItemList(FileItems()).Select(item => (item.Id, Path: Usable(item)));
+            foreach (var (id, path) in items)
+                if (path is not null && !itemIds.Contains(id) && Shows(files, path, canonicalPath, name, folderId)) return true;
             return false;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             return true;
         }
+    }
+
+    /// <summary>
+    /// Shares one reading of the library's item paths across the removals of a batch (a retention run, the replacements or upgrades
+    /// of one tick) until disposed (Astra re-review, P2 7): every removal used to read every item and resolve its path. The first
+    /// check reads them all; each later one reads only the library's item ids, adds the items that are new and drops those that are
+    /// gone (an item's id is made from its path, so an item that keeps its id keeps its path), then reads live every item that may
+    /// show the entry: one whose path is the entry or holds it, one with the entry's file name, one reached through a link, one
+    /// whose file was not there or could not be read. A plain file of another name in a folder of its own cannot show the entry
+    /// whatever happens to it, as long as no folder on its path is replaced by a link, which only someone else managing the disk
+    /// could do.
+    /// </summary>
+    public static IDisposable ShareItemPaths()
+    {
+        var previous = SharedPaths.Value;
+        if (previous is { Closed: false }) return new Restore(() => { });
+        // A batch that ended is never adopted, by work it started that still carries it: its reading is closed with it.
+        var paths = new ItemPaths();
+        SharedPaths.Value = paths;
+        return new Restore(() =>
+        {
+            paths.Closed = true;
+            SharedPaths.Value = previous;
+        });
+    }
+
+    private static readonly AsyncLocal<ItemPaths?> SharedPaths = new();
+
+    private static InternalItemsQuery FileItems() => new()
+    {
+        IsFolder = false, IsVirtualItem = false, Recursive = true, IncludeAlternateVersions = true, IncludeOwnedItems = true
+    };
+
+    // The query's own filters, held here too: a series or season folder holds its episodes and shows no file itself.
+    private static string? Usable(BaseItem item) =>
+        item.IsFolder || item.IsVirtualItem || item.Path is not { Length: > 0 } path || !Path.IsPathFullyQualified(path) ? null : item.Path;
+
+    /// <summary>Whether the item at <paramref name="path"/> shows the entry, read live.</summary>
+    private static bool Shows(UnixFileInspector files, string path, string canonicalPath, string name, string folderId)
+    {
+        if (!files.TryCanonicalize(path, out var resolved)) return files.Probe(path) != PathPresence.Absent && !IsDangling(path);
+        if (string.Equals(resolved, canonicalPath, StringComparison.Ordinal)) return true;
+        switch (files.Probe(resolved))
+        {
+            case PathPresence.Absent:
+                return false;
+            case PathPresence.Unknown:
+                return true;
+        }
+
+        if (Directory.Exists(resolved)) return MediaStorageIdentity.Contains(resolved, canonicalPath);
+        if (!string.Equals(Path.GetFileName(resolved), name, StringComparison.Ordinal)) return false;
+        return Path.GetDirectoryName(resolved) is not { } itemFolder || !files.TryGetDirectoryId(itemFolder, out var itemFolderId) ||
+            itemFolderId == folderId;
+    }
+
+    private sealed class Restore(Action restore) : IDisposable
+    {
+        public void Dispose() => restore();
+    }
+
+    /// <summary>The library's file items as one batch read them: the path and what it resolved to then.</summary>
+    private sealed class ItemPaths
+    {
+        private readonly Lock _gate = new();
+        private Dictionary<Guid, Seen>? _items;
+
+        private volatile bool _closed;
+
+        /// <summary>Gets or sets a value indicating whether the batch that made this reading has ended.</summary>
+        public bool Closed
+        {
+            get => _closed;
+            set => _closed = value;
+        }
+
+        /// <summary>The items a check of the entry must read live, every other one shown by its earlier reading not to show it.</summary>
+        public List<(Guid Id, string? Path)> Candidates(ILibraryManager library, UnixFileInspector files, string canonicalPath, string name)
+        {
+            lock (_gate)
+            {
+                if (_items is null || !Refresh(library, files)) ReadAll(library, files);
+                return _items!.Where(item => item.Value.MayShow(canonicalPath, name)).Select(item => (item.Key, (string?)item.Value.Path)).ToList();
+            }
+        }
+
+        private void ReadAll(ILibraryManager library, UnixFileInspector files)
+        {
+            var items = new Dictionary<Guid, Seen>();
+            foreach (var item in library.GetItemList(FileItems()))
+                if (Usable(item) is { } path) items[item.Id] = Seen.Read(files, path);
+            _items = items;
+        }
+
+        // False when the library's ids cannot be read, or an item that is new cannot: then it is read whole again.
+        private bool Refresh(ILibraryManager library, UnixFileInspector files)
+        {
+            IReadOnlyList<Guid>? ids;
+            try
+            {
+                ids = library.GetItemIds(FileItems());
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                return false;
+            }
+
+            if (ids is null) return false;
+            var current = ids.ToHashSet();
+            foreach (var gone in _items!.Keys.Where(id => !current.Contains(id)).ToList()) _items.Remove(gone);
+            foreach (var id in current.Where(id => !_items.ContainsKey(id)).ToList())
+            {
+                if (library.GetItemById(id) is not { } item) return false;
+                // One with no usable path is not held, so it is read again at the next check.
+                if (Usable(item) is { } path) _items[id] = Seen.Read(files, path);
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>How an item's path read when the batch saw it.</summary>
+    private sealed record Seen(string Path, string? Resolved, bool Settled, bool Folder)
+    {
+        public static Seen Read(UnixFileInspector files, string path)
+        {
+            // Settled: a file or folder that was there at its own path, reached through no link. Anything else is read live each time.
+            if (!files.TryCanonicalize(path, out var resolved)) return new(path, null, false, false);
+            var present = files.Probe(resolved) == PathPresence.Present;
+            return new(path, resolved, present && string.Equals(resolved, path, StringComparison.Ordinal), present && Directory.Exists(resolved));
+        }
+
+        public bool MayShow(string canonicalPath, string name) => !Settled ||
+            string.Equals(Resolved, canonicalPath, StringComparison.Ordinal) ||
+            string.Equals(System.IO.Path.GetFileName(Resolved), name, StringComparison.Ordinal) ||
+            Folder && MediaStorageIdentity.Contains(Resolved!, canonicalPath);
     }
 
     /// <summary>Whether a path is a link whose final target is not there (File.Exists is true for such a link on Linux).</summary>

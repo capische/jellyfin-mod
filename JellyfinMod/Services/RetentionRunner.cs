@@ -121,6 +121,8 @@ public sealed class RetentionRunner(
                     .Take(BatchSize * MaxAttemptsPerAction)
                     .ToArray();
 
+                // The batch reads the library's item paths once for every candidate's exposure check (Astra re-review, P2 7).
+                using var sharedPaths = Import.LibraryExposure.ShareItemPaths();
                 foreach (var candidate in candidates)
                 {
                     if (processedActions >= BatchSize) break;

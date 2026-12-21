@@ -31,6 +31,8 @@ public sealed class UpgradeService(
     {
         var ids = await database.UpgradeOperations.AsNoTracking().Where(upgrade => UpgradeStates.Open.Contains(upgrade.State))
             .OrderBy(upgrade => upgrade.CreatedAt).Select(upgrade => upgrade.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
+        // One reading of the library's item paths for every replacement of the tick (Astra re-review, P2 7).
+        using var sharedPaths = Import.LibraryExposure.ShareItemPaths();
         foreach (var id in ids)
         {
             try

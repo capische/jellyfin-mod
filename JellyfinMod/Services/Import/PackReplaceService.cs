@@ -47,6 +47,8 @@ public sealed class PackReplaceService(
         var pending = await database.ImportOperations.AsNoTracking().Where(value => value.ReplaceState == ReplaceStates.Pending)
             .Select(value => value.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
         var open = 0;
+        // One reading of the library's item paths for every replacement of the tick (Astra re-review, P2 7).
+        using var sharedPaths = LibraryExposure.ShareItemPaths();
         foreach (var id in pending)
         {
             try
