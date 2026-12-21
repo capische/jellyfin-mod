@@ -73,7 +73,8 @@ public sealed record ParsedRelease(
     [property: JsonPropertyName("languages")] IReadOnlyList<string>? Languages = null,
     [property: JsonPropertyName("subtitles")] IReadOnlyList<string>? Subtitles = null,
     [property: JsonPropertyName("audioChannels"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? AudioChannels = null,
-    [property: JsonPropertyName("rip"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Rip = null)
+    [property: JsonPropertyName("rip"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Rip = null,
+    [property: JsonPropertyName("packEpisodes")] IReadOnlyList<int>? PackEpisodes = null)
 {
     /// <summary>
     /// The seasons a pack names: a single season, a range <c>first..last</c>, or empty for a complete-series pack that names
@@ -120,6 +121,9 @@ public static partial class ReleaseParser
         var markerIndex = -1;
         int? seasonLast = null;
         var seriesPack = false;
+        // The episodes a tracker's whole-season title names ("S1E1-6 (6)", "Серии: 1-8 из 8"): the pack holds only these, whatever
+        // the catalog lists for the season (Astra review, finding 12).
+        IReadOnlyList<int>? packEpisodes = null;
 
         var episodeMatch = EpisodePattern().Match(title);
         if (episodeMatch.Success)
@@ -144,6 +148,7 @@ public static partial class ReleaseParser
             if (OfTotalPattern().Match(title, episodeMatch.Index + episodeMatch.Length) is { Success: true } total &&
                 IsWholeSeason(episodes, Int(total.Groups["total"].Value)))
             {
+                packEpisodes = episodes.ToArray();
                 episodes.Clear();
                 seasonPack = true;
             }
@@ -196,6 +201,10 @@ public static partial class ReleaseParser
                 {
                     episodes = listed;
                     seasonPack = false;
+                }
+                else
+                {
+                    packEpisodes = listed;
                 }
             }
         }
@@ -257,7 +266,7 @@ public static partial class ReleaseParser
             name.Length == 0 ? null : name, year, season, episodes, seasonPack, absolute, daily, resolution, source,
             Codec(tail), audio, Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
             source == "disc" ? null : QualityCatalog.Identify(source, resolution), seasonLast, seriesPack, TitleLanguages(tail),
-            TitleSubtitles(tail), Channels(tail, audioAt), rip);
+            TitleSubtitles(tail), Channels(tail, audioAt), rip, packEpisodes);
     }
 
     /// <summary>

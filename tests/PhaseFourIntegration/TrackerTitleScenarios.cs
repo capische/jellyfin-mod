@@ -197,8 +197,13 @@ internal static class TrackerTitleScenarios
             const string ruOwnSeason = "Переходный возраст / Adolescence / Сезон: 1 / Серии: 1-4 из 4 [2025, Великобритания, драма, WEB-DL 1080p]";
             const string ruOwnPart = "Переходный возраст / Adolescence / Сезон: 1 / Серии: 1-3 из 4 [2025, Великобритания, драма, WEB-DL 1080p]";
             const string otherSeries = "Взрослеть на полную / Big Time Adolescence [2019, США, драма, комедия, WEB-DL 1080p] Dub (Пифагор (iTunes)) + Original Eng";
+            // A tracker that counts the season shorter than the catalog does (Astra review, finding 12): "S1E1-3 of 3" and "Серии: 1-3 из 3"
+            // are whole seasons by the tracker's own count, yet hold episodes 1 to 3 only, not the catalog's fourth.
+            const string ruShortSeason = "Переходный возраст / Adolescence / S1E1-3 of 3 [2025, Великобритания, Драма, WEB-DL 1080p]";
+            const string ruOwnShort = "Переходный возраст / Adolescence / Сезон: 1 / Серии: 1-3 из 3 [2025, Великобритания, драма, WEB-DL 1080p]";
             rows = await SearchAsync("Adolescence season 1", $"entryId={adolescence}&scope=season&seasonNumber=1", feed.TvItems, (ruSeason, 5040),
-                (uaSeason, 5040), (enSeason, 5000), (kzEpisodes, 5000), (ruOwnSeason, 5040), (ruOwnPart, 5040), (otherSeries, 2040));
+                (uaSeason, 5040), (enSeason, 5000), (kzEpisodes, 5000), (ruOwnSeason, 5040), (ruOwnPart, 5040), (otherSeries, 2040),
+                (ruShortSeason, 5040), (ruOwnShort, 5040));
             foreach (var (title, quality) in new[] { (ruSeason, "webdl-1080p"), (uaSeason, "webdl-1080p"), (enSeason, "webrip-1080p"), (ruOwnSeason, "webdl-1080p") })
             {
                 Eligible(rows, title, quality, "title_without_year");
@@ -218,6 +223,15 @@ internal static class TrackerTitleScenarios
                 rows[ruOwnPart].GetProperty("coverage").GetProperty("seasons").EnumerateArray().Single().GetInt32() == 1,
                 $"A partial pack counts the episodes it holds, a whole season all four: {rows[ruOwnPart].GetProperty("coverage").GetRawText()} " +
                 $"{rows[kzEpisodes].GetProperty("coverage").GetRawText()}");
+            foreach (var title in new[] { ruShortSeason, ruOwnShort })
+            {
+                var parsed = rows[title].GetProperty("parsed");
+                Assert(parsed.GetProperty("seasonPack").GetBoolean() &&
+                    parsed.GetProperty("packEpisodes").EnumerateArray().Select(value => value.GetInt32()).SequenceEqual([1, 2, 3]) && Holds(rows[title]) == 3,
+                    $"A tracker's whole season of three holds three of the catalog's four episodes, not all four: {parsed.GetRawText()} " +
+                    rows[title].GetProperty("coverage").GetRawText());
+            }
+
             Assert(lastSearch.GetProperty("target").GetProperty("seasonEpisodes").GetInt32() == 4,
                 "A season search says how many episodes the season has: " + lastSearch.GetProperty("target").GetRawText());
             // Quality first, then coverage: the three 1080p WEB-DL whole-season packs come before the partial 1-3 of 4.

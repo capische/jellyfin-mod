@@ -96,7 +96,8 @@ public static class ReleaseTargets
     /// The covered episodes a release holds in a pack search: those of the seasons a pack names (all of them for a complete
     /// pack), or, in a season search, the episodes of that season a run such as <c>S04E01-E09</c> names (Get a Release,
     /// 2026-12-13: a partial pack is listed as "9 of 10", not rejected). A season-titled pack is taken to hold every covered
-    /// episode of its season. The one answer the evaluator, the coverage, the order and a grab's claims share.
+    /// episode of its season, unless the title numbers them (<see cref="ParsedRelease.PackEpisodes"/>). The one answer the evaluator,
+    /// the coverage, the order and a grab's claims share.
     /// </summary>
     public static IReadOnlyList<CoveredEpisode> Holds(ReleaseTarget target, ParsedRelease parsed)
     {
@@ -107,7 +108,9 @@ public static class ReleaseTargets
                 : [];
         var seasons = parsed.PackSeasons();
         var complete = parsed.SeriesPack && seasons.Count == 0;
-        return target.Covered.Where(episode => complete || seasons.Contains(episode.SeasonNumber)).ToArray();
+        // A tracker's whole-season title that numbers its episodes holds those only (Astra review, finding 12).
+        return target.Covered.Where(episode => (complete || seasons.Contains(episode.SeasonNumber)) &&
+            (parsed.PackEpisodes is not { Count: > 0 } named || named.Contains(episode.EpisodeNumber))).ToArray();
     }
 
     /// <summary>The summed runtime of some covered episodes, or null when one is unknown or there are none.</summary>

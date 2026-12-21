@@ -545,13 +545,14 @@ public sealed class AutomationRunner(
             return null;
 
         var covered = ReleaseTargets.Covered(episodes, ReleaseScopes.Season, season, now);
+        var packTarget = ReleaseTargets.ForPack(entry, ReleaseScopes.Season, season, covered, episodes);
         ReleaseSearchSnapshot snapshot;
         using (var scope = scopes.CreateScope())
         {
             try
             {
                 snapshot = await scope.ServiceProvider.GetRequiredService<ReleaseSearchService>().SearchAsync(GrabService.AutomationUserId,
-                    ReleaseTargets.ForPack(entry, ReleaseScopes.Season, season, covered, episodes),
+                    packTarget,
                     EvaluationProfile.From(target.Profile, settings),
                     target.Inherited, settings.Revision, cancellationToken).ConfigureAwait(false);
             }
@@ -571,7 +572,9 @@ public sealed class AutomationRunner(
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
         // Automation takes a whole-season pack only: a run of episodes that a season search lists as a partial pack is picked by
         // hand (Get a Release, 2026-12-13); taking one automatically is the default-off "Prefer season packs" switch's question.
+        // A tracker's season title that numbers fewer episodes than the season has aired is a partial pack too (Astra review, finding 12).
         var best = snapshot.Candidates.FirstOrDefault(candidate => candidate.Evaluation.Eligible && candidate.Parsed.SeasonPack &&
+            (candidate.Parsed.PackEpisodes is not { Count: > 0 } || ReleaseTargets.Holds(packTarget, candidate.Parsed).Count == packTarget.Covered.Count) &&
             (candidate.Evaluation.Identity == "verified" ||
              candidate.Evaluation.Identity == "title" && titleMatchIndexers.Contains(candidate.IndexerId)) &&
             (target.Profile.MinimumAutoScore is not { } score || candidate.Evaluation.Score >= score) &&
