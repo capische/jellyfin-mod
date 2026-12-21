@@ -191,8 +191,17 @@ static async Task RunAsync(string folder, int targetCount, int rounds)
         "GetItemById" or "RetrieveItem" when arguments?[0] is Guid id => items.GetValueOrDefault(id),
         "GetLocalAlternateVersionIds" => Array.Empty<Guid>(),
         "GetLinkedAlternateVersions" => Array.Empty<MediaBrowser.Controller.Entities.Video>(),
+        // A series' presentation key reads its library's options (Series.CreatePresentationUniqueKey).
+        "GetLibraryOptions" => new MediaBrowser.Model.Configuration.LibraryOptions { EnableAutomaticSeriesGrouping = false },
+        // A series' episode ids by its presentation key (LibraryAccess.GetEpisodeIds, P5.FU9).
+        "GetItemIds" when arguments?[0] is InternalItemsQuery { SeriesPresentationUniqueKey: { } seriesKey } => items.Values
+            .OfType<MediaBrowser.Controller.Entities.TV.Episode>()
+            .Where(episode => items.GetValueOrDefault(episode.SeriesId)?.GetPresentationUniqueKey() == seriesKey)
+            .Select(episode => episode.Id).ToList(),
         _ => null
     });
+    // A series' presentation key reads its library's options through the item's own library manager, as in Jellyfin.
+    BaseItem.LibraryManager = library;
     var users = Stub<IUserManager>.Create((method, arguments) => method.Name switch
     {
         "GetUsers" => allUsers.ToArray(),

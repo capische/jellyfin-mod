@@ -353,6 +353,15 @@ static async Task VerifyPreviewHttpAsync(
         "GetVirtualFolders" => virtualFolders,
         "GetItemList" when arguments?[0] is InternalItemsQuery { Path: { } queried } =>
             items.Values.Where(item => item.Path == queried).ToList(),
+        // The library's files, as retention reads them to find an item that reaches a file through a link (Astra review, finding 4).
+        "GetItemList" when arguments?[0] is InternalItemsQuery { IsFolder: false } => items.Values.Where(item => !item.IsFolder).ToList(),
+        // A series' presentation key reads its library's options (Series.CreatePresentationUniqueKey).
+        "GetLibraryOptions" => new MediaBrowser.Model.Configuration.LibraryOptions { EnableAutomaticSeriesGrouping = false },
+        // A series' episode ids by its presentation key (LibraryAccess.GetEpisodeIds, P5.FU9).
+        "GetItemIds" when arguments?[0] is InternalItemsQuery { SeriesPresentationUniqueKey: { } seriesKey } => items.Values
+            .OfType<MediaBrowser.Controller.Entities.TV.Episode>()
+            .Where(episode => items.GetValueOrDefault(episode.SeriesId)?.GetPresentationUniqueKey() == seriesKey)
+            .Select(episode => episode.Id).ToList(),
         "GetCollectionFolders" when arguments?[0] is BaseItem shown => new[] { libraryFolder, sharedLibraryFolder, tvLibraryFolder }
             .Where(folder => folder.Items.Any(item => item.Id == shown.Id)).Cast<Folder>().ToList(),
         "GetItemById" when arguments?[0] is Guid id => items.GetValueOrDefault(id),
@@ -360,6 +369,8 @@ static async Task VerifyPreviewHttpAsync(
         "DeleteItem" when arguments?[0] is BaseItem item => items.Remove(item.Id),
         _ => null
     });
+    // A series' presentation key reads its library's options through the item's own library manager, as in Jellyfin.
+    BaseItem.LibraryManager = library;
     var users = Stub<IUserManager>.Create((method, arguments) => method.Name switch
     {
         "GetUsers" => new[] { user },
