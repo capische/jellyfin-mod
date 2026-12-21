@@ -1758,6 +1758,53 @@ internal static partial class Phase5
             $"Retention never unlinks a file a movie library over a folder above shows with no binding of its own (prod safety fixes P1 2): " +
             $"{aboveReclaim.State}/{aboveReclaim.Reason}, kept {File.Exists(sharedMovie)}");
         aliasLibraries.Remove(aboveMovies);
+        // Astra review, finding 4: a library of its own folder that shows the movie through a link under another name, or through a
+        // link to the movie's folder. Neither its location nor its item's path names the file; its item still breaks if the file goes.
+        var family = new TestLibrary
+        {
+            Id = Guid.NewGuid(), Name = "Alias Family", CollectionType = Jellyfin.Data.Enums.CollectionType.movies,
+            Location = Path.Combine(aliasA!, aliasRoot, "family")
+        };
+        var favourite = Path.Combine(family.Location, "Favourite (2017) [tmdbid-127]", "Favourite (2017).mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(favourite)!);
+        File.CreateSymbolicLink(favourite, sharedMovie);
+        aliasLibraries.Add(family);
+        world.Native.Scan(favourite);
+        var linkedReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(linkedReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never moves a file another library's item reaches through a file link under another name: " +
+            $"{linkedReclaim.State}/{linkedReclaim.Reason}, kept {File.Exists(sharedMovie)}");
+        foreach (var item in world.Native.Library.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery { Path = favourite }))
+            world.Native.Forget(item);
+        File.Delete(favourite);
+        Directory.Delete(Path.GetDirectoryName(favourite)!);
+        var linkedFolder = Path.Combine(family.Location, "Shared Alias (2017) [tmdbid-126]");
+        Directory.CreateSymbolicLink(linkedFolder, Path.GetDirectoryName(sharedMovie)!);
+        var throughFolder = Path.Combine(linkedFolder, Path.GetFileName(sharedMovie));
+        world.Native.Scan(throughFolder);
+        var folderReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(folderReclaim.Reason == "shared_exposure_unaccounted" && File.Exists(sharedMovie),
+            $"Retention never moves a file another library's item reaches through a folder link: {folderReclaim.State}/{folderReclaim.Reason}");
+        foreach (var item in world.Native.Library.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery { Path = throughFolder }))
+            world.Native.Forget(item);
+        Directory.Delete(linkedFolder);
+        // An independent hardlink in that library keeps its own directory entry: moving the movie away leaves it playing, so it
+        // does not hold the movie back.
+        Directory.CreateDirectory(Path.GetDirectoryName(favourite)!);
+        using (var link = Process.Start("ln", [sharedMovie, favourite])!)
+        {
+            await link.WaitForExitAsync();
+            Assert(link.ExitCode == 0, "The hardlink fixture is made");
+        }
+        world.Native.Scan(favourite);
+        var hardlinkReclaim = await host.Service<RetentionExecutor>().ReclaimAsync(sharedBinding.Id, CancellationToken.None);
+        Assert(hardlinkReclaim.State == "completed" && !File.Exists(sharedMovie) && File.Exists(favourite) &&
+            new FileInfo(favourite).Length == 4096,
+            $"An independent hardlink in another library does not block the move, and stays: {hardlinkReclaim.State}/{hardlinkReclaim.Reason}");
+        foreach (var item in world.Native.Library.GetItemList(new MediaBrowser.Controller.Entities.InternalItemsQuery { Path = favourite }))
+            world.Native.Forget(item);
+        aliasLibraries.Remove(family);
+        Directory.Delete(family.Location, true);
         aliasLibraries.Remove(sharedTracked);
         await using (var database = new ModDbContext(dbPath))
         {

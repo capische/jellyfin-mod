@@ -124,6 +124,62 @@ public static class LibraryExposure
         }
     }
 
+    /// <summary>
+    /// Whether a Jellyfin item other than <paramref name="itemIds"/> shows the very directory entry at <paramref name="canonicalPath"/>
+    /// (Astra review, finding 4): an item in any library whose path, resolved through every link, is that path (a file link under
+    /// another name, a folder link above it), a folder item that holds it, or the same file name in the same folder by device and inode
+    /// (a bind mount of a folder above it). Moving that entry away breaks such an item. Another name for the same inode in another
+    /// folder (an independent hardlink) keeps its own entry and does not count. True also when an item's file exists but cannot be
+    /// read, or the entry's folder cannot be.
+    /// </summary>
+    public static bool OtherItemShowsEntry(ILibraryManager library, UnixFileInspector files, string canonicalPath, IReadOnlySet<Guid> itemIds)
+    {
+        try
+        {
+            if (Path.GetDirectoryName(canonicalPath) is not { } folder || !files.TryGetDirectoryId(folder, out var folderId)) return true;
+            var name = Path.GetFileName(canonicalPath);
+            foreach (var item in library.GetItemList(new InternalItemsQuery
+                     {
+                         IsFolder = false, IsVirtualItem = false, Recursive = true, IncludeAlternateVersions = true, IncludeOwnedItems = true
+                     }))
+            {
+                // The query's own filters, held here too: a series or season folder holds its episodes and shows no file itself.
+                if (item.IsFolder || item.IsVirtualItem || itemIds.Contains(item.Id) || item.Path is not { Length: > 0 } path ||
+                    !Path.IsPathFullyQualified(path)) continue;
+                if (!files.TryCanonicalize(path, out var resolved))
+                {
+                    if (files.Probe(path) == PathPresence.Absent || IsDangling(path)) continue;
+                    return true;
+                }
+
+                if (string.Equals(resolved, canonicalPath, StringComparison.Ordinal)) return true;
+                switch (files.Probe(resolved))
+                {
+                    case PathPresence.Absent:
+                        continue;
+                    case PathPresence.Unknown:
+                        return true;
+                }
+
+                if (Directory.Exists(resolved))
+                {
+                    if (MediaStorageIdentity.Contains(resolved, canonicalPath)) return true;
+                    continue;
+                }
+
+                if (!string.Equals(Path.GetFileName(resolved), name, StringComparison.Ordinal)) continue;
+                if (Path.GetDirectoryName(resolved) is not { } itemFolder || !files.TryGetDirectoryId(itemFolder, out var itemFolderId) ||
+                    itemFolderId == folderId) return true;
+            }
+
+            return false;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return true;
+        }
+    }
+
     /// <summary>Whether a path is a link whose final target is not there (File.Exists is true for such a link on Linux).</summary>
     private static bool IsDangling(string path)
     {

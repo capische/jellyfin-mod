@@ -1382,7 +1382,8 @@ public sealed class RetentionExecutor(
     /// here lists (prod safety fixes review, P1 2): Jellyfin's collection folders of an item name every library over its root
     /// folder but not one over a folder above or below it, so only a library at the same location is seen by the item check that
     /// follows. That check then needs every item Jellyfin holds at the path to be one being removed here, shown only by those
-    /// libraries: an item with no usable identity has no binding, and one item can be in two libraries with a binding in one.
+    /// libraries: an item with no usable identity has no binding, and one item can be in two libraries with a binding in one. Last,
+    /// no other item may reach the entry through a link or a bind mount (<see cref="Import.LibraryExposure.OtherItemShowsEntry"/>).
     /// What cannot be read refuses.
     /// </summary>
     private string? ExposureReason(string canonicalPath, IReadOnlySet<Guid> libraries, IReadOnlySet<Guid> itemIds)
@@ -1398,12 +1399,15 @@ public sealed class RetentionExecutor(
                 if (!removedLocations.Contains(hit.Location)) return RetentionExecutionReasons.SharedExposure;
             }
 
-            return library.GetItemList(new InternalItemsQuery
-                {
-                    Path = canonicalPath, GroupByPresentationUniqueKey = false, IncludeAlternateVersions = true, IncludeOwnedItems = true
-                })
-                .All(item => itemIds.Contains(item.Id) && library.GetCollectionFolders(item).All(folder => libraries.Contains(folder.Id)))
-                ? null : RetentionExecutionReasons.SharedExposure;
+            if (!library.GetItemList(new InternalItemsQuery
+                    {
+                        Path = canonicalPath, GroupByPresentationUniqueKey = false, IncludeAlternateVersions = true, IncludeOwnedItems = true
+                    })
+                    .All(item => itemIds.Contains(item.Id) && library.GetCollectionFolders(item).All(folder => libraries.Contains(folder.Id))))
+                return RetentionExecutionReasons.SharedExposure;
+            // An item of any library that reaches this entry through a link under another name, a folder link or a bind mount
+            // (Astra review, finding 4): neither its location nor its path names the file. An independent hardlink keeps its own entry.
+            return Import.LibraryExposure.OtherItemShowsEntry(library, files, canonicalPath, itemIds) ? RetentionExecutionReasons.SharedExposure : null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
