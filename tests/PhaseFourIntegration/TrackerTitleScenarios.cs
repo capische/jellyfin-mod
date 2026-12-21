@@ -310,8 +310,12 @@ internal static class TrackerTitleScenarios
             const string secondTrack = "Inception 2010 BluRay 1080p TrueHD Atmos + AAC 2.0-GRP";
             const string spacedLayout = "Inception 2010 BluRay 1080p DTS-HD MA 5 1-GRP";
             const string aspect = "Inception.2010.DVDRip.16x9.XviD-GRP";
+            // Astra re-review, P3 11: a dot between a format and its layout (TrueHD.7.1, DDP.5.1); before, the layout was lost.
+            const string dottedLayout = "Inception.2010.1080p.BluRay.TrueHD.7.1.Atmos.x264-GRP";
+            const string dottedPlus = "Inception.2010.1080p.WEB-DL.DDP.5.1.H.264-GRP";
             rows = await SearchAsync("Quality words read in any case and form", $"entryId={inception}", feed.MovieItems, (madameWeb, 2040),
-                (upperP, 2040), (spacedCodec, 2040), (secondTrack, 2040), (spacedLayout, 2040), (uaRip, 2040), (aspect, 2040));
+                (upperP, 2040), (spacedCodec, 2040), (secondTrack, 2040), (spacedLayout, 2040), (uaRip, 2040), (aspect, 2040),
+                (dottedLayout, 2040), (dottedPlus, 2040));
             JsonElement Parsed(string title) => rows[title].GetProperty("parsed");
             static string? Text(JsonElement parsed, string name) => parsed.GetProperty(name).ValueKind == JsonValueKind.Null ? null : parsed.GetProperty(name).GetString();
             static string[] Codes2(JsonElement parsed, string name) =>
@@ -324,6 +328,8 @@ internal static class TrackerTitleScenarios
             Assert(Text(Parsed(secondTrack), "audio") == "TrueHD Atmos" && Text(Parsed(secondTrack), "audioChannels") is null,
                 "TrueHD takes no layout from the AAC track after it: " + Parsed(secondTrack).GetRawText());
             Assert(Text(Parsed(spacedLayout), "audioChannels") == "5.1", "DTS-HD MA 5 1 is 5.1: " + Parsed(spacedLayout).GetRawText());
+            Assert(Text(Parsed(dottedLayout), "audioChannels") == "7.1" && Text(Parsed(dottedPlus), "audioChannels") == "5.1",
+                "TrueHD.7.1 is 7.1 and DDP.5.1 is 5.1: " + Parsed(dottedLayout).GetRawText() + " " + Parsed(dottedPlus).GetRawText());
             Assert(Parsed(aspect).GetProperty("seasonNumber").ValueKind == JsonValueKind.Null && Codes(rows[aspect]).Split(',').All(code => code != "media_type_mismatch"),
                 "A DVD's 16x9 picture shape is no episode: " + rows[aspect].GetRawText());
             Assert(Codes2(Parsed(uaRip), "languages").Contains("UK") && Codes2(Parsed(uaRip), "languages").Contains("EN") &&

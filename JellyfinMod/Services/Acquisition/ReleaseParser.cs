@@ -788,7 +788,8 @@ public static partial class ReleaseParser
     private static partial Regex RepackPattern();
     [GeneratedRegex(@"(?<![0-9.vV])(?<count>[1-9]\.[0-2])(?![0-9])")]
     private static partial Regex ChannelsPattern();
-    [GeneratedRegex(@"(?<![0-9.])(?<count>[1-9][ .][0-2])(?![0-9])")]
+    // A dot may join a layout to its format (DDP.5.1, TrueHD.7.1; Astra re-review, P3 11), but not to a number before it (1.5.1).
+    [GeneratedRegex(@"(?<![0-9])(?<![0-9]\.)(?<count>[1-9][ .][0-2])(?![0-9])")]
     private static partial Regex TrackChannelsPattern();
     [GeneratedRegex(@"(?<![A-Za-z0-9])(?:\d+[ ]?x[ ]?)?(?<code>[A-Za-z]{3})(?:[ ]?/[ ]?(?:\d+[ ]?x[ ]?)?(?<code>[A-Za-z]{3}))+(?![A-Za-z0-9])")]
     private static partial Regex LanguageListPattern();
