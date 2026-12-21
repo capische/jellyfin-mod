@@ -114,11 +114,14 @@ public sealed class ReleasesController(
         var reason = !state.Ready ? state.Blockers[0]
             : active is not null ? "grab_active"
             : null;
-        // A movie's Replace removes every file the movie holds, so its confirmation names how many (user, 2026-10-28).
-        int? heldFiles = addVersion && !pack && target.EpisodeId is null
-            ? await database.EntryBindings.AsNoTracking().CountAsync(binding => binding.EntryId == target.EntryId && binding.MediaPath != null,
+        // A movie's or an episode's Replace removes every file it holds (PackReplaceService.SnapshotTargetsAsync fixes the same set at
+        // the grab), so its confirmation names how many (user, 2026-10-28).
+        int? heldFiles = !addVersion || pack ? null
+            : target.EpisodeId is { } episodeId
+            ? await database.EpisodeBindings.AsNoTracking().CountAsync(binding => binding.EpisodeId == episodeId && binding.MediaPath != null,
                 cancellationToken)
-            : null;
+            : await database.EntryBindings.AsNoTracking().CountAsync(binding => binding.EntryId == target.EntryId && binding.MediaPath != null,
+                cancellationToken);
         // The missing phone copy is only ever added: there is no file for phones to replace (Phase 12 M31, M34).
         var forPhones = snapshot.Profile.Id == state.Settings.PhoneProfileId && (pack
             ? await PhonePackAsync(target.EntryId, target.Covered.Select(episode => episode.Id).ToArray(), null, cancellationToken)
