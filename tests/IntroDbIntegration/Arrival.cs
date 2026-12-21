@@ -34,10 +34,16 @@ internal static partial class Suite
         await jellyfin.SignInAsync();
         JsonObject? original = null;
         // The verdict comes after the cleanup (Astra review, finding 15): a run that could not clean up does not pass.
-        var cleaned = false;
+        // The fixture is this run's to delete only once it is known not to be there before (Astra re-review, P2 10): a run that
+        // stops on that check leaves what it found.
+        var ownsFixture = false;
+        var fixtureCleaned = false;
+        var settingsRestored = false;
         try
         {
-            Assert(Directory.Exists(movies) && !Directory.Exists(folder), $"{name}'s own Movies folder is on this Mac and holds no fixture");
+            Assert(Directory.Exists(movies) && !Directory.Exists(folder) && !File.Exists(video) && (await ArrivalsAsync(jellyfin)).Count == 0,
+                $"{name}'s own Movies folder is on this Mac and holds no fixture");
+            ownsFixture = true;
             original = (await jellyfin.GetAsync($"Plugins/{ModPluginId}/Configuration"))!.AsObject();
             await jellyfin.ConfigureAsync(ModPluginId, config =>
             {
@@ -72,29 +78,44 @@ internal static partial class Suite
         }
         finally
         {
+            // The fixture and the settings are put back each on its own, so a failed removal still restores the settings.
             try
             {
-                File.Delete(video);
-                // Through Jellyfin, file and all: a library scan keeps the titles of a folder that has become empty.
-                foreach (var left in await ArrivalsAsync(jellyfin)) await jellyfin.SendAsync(HttpMethod.Delete, $"Items/{(string)left!["Id"]!}");
-                if (Directory.Exists(folder)) Directory.Delete(folder, true);
-                await WaitUntilAsync(async () => (await ArrivalsAsync(jellyfin)).Count == 0, TimeSpan.FromSeconds(60), "the fixture to leave the library");
+                if (ownsFixture)
+                {
+                    File.Delete(video);
+                    // Through Jellyfin, file and all: a library scan keeps the titles of a folder that has become empty.
+                    foreach (var left in await ArrivalsAsync(jellyfin)) await jellyfin.SendAsync(HttpMethod.Delete, $"Items/{(string)left!["Id"]!}");
+                    if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                    await WaitUntilAsync(async () => (await ArrivalsAsync(jellyfin)).Count == 0, TimeSpan.FromSeconds(60), "the fixture to leave the library");
+                    Console.WriteLine("cleanup - the fixture has left the library");
+                }
+
+                fixtureCleaned = true;
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine("cleanup FAILED (fixture): " + error.Message);
+            }
+
+            try
+            {
                 if (original is not null)
                 {
                     original["IntroDbRevision"] = (int?)(await jellyfin.GetAsync("JellyfinMod/Settings/IntroDb"))!["revision"] + 1;
                     await jellyfin.SendAsync(HttpMethod.Post, $"Plugins/{ModPluginId}/Configuration", original);
+                    Console.WriteLine("cleanup - settings restored");
                 }
 
-                Console.WriteLine("cleanup - the fixture has left the library, settings restored");
-                cleaned = true;
+                settingsRestored = true;
             }
             catch (Exception error)
             {
-                Console.WriteLine("cleanup FAILED: " + error.Message);
+                Console.WriteLine("cleanup FAILED (settings): " + error.Message);
             }
         }
 
-        if (!cleaned)
+        if (!fixtureCleaned || !settingsRestored)
         {
             Console.WriteLine("FAIL: IntroDbIntegration arrival — the checks passed but the cleanup did not");
             return 1;
