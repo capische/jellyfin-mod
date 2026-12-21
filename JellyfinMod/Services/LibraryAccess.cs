@@ -465,8 +465,15 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
             if (own.Contains(id) || own.Contains(listed)) return CanSeeVersion(user, id);
         }
 
-        return GetNativeItems(user, "series").SelectMany(series => GetEpisodes(user, series))
-            .Any(native => native.Id == id || main is { } owner && native.Id == owner) && CanSeeVersion(user, id);
+        // Read once per caller's read and kept under the empty id (Astra review, finding 7): an episode the user may not see is not
+        // in its series' list either, and without this every such episode listed the whole library again.
+        if (seriesEpisodes is null || !seriesEpisodes.TryGetValue(Guid.Empty, out var all))
+        {
+            all = GetNativeItems(user, "series").SelectMany(series => GetEpisodes(user, series)).Select(native => native.Id).ToHashSet();
+            seriesEpisodes?.Add(Guid.Empty, all);
+        }
+
+        return (all.Contains(id) || main is { } owner && all.Contains(owner)) && CanSeeVersion(user, id);
     }
 
     /// <summary>
