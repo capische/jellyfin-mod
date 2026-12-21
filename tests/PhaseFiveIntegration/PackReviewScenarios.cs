@@ -75,7 +75,7 @@ internal static class PackReviewScenarios
                 (1, 12));
             Show("rchk", 9300, "Recheck Show", (1, 1));
             Show("span", 9290, "Span Show", (1, 1), (1, 2));
-            Show("len", 9310, "Length Show", (1, 1), (1, 2));
+            Show("len", 9310, "Length Show", (1, 1), (1, 2), (1, 3));
             Show("rng", 9320, "Range Show", (1, 1), (1, 2), (1, 3));
             await database.SaveChangesAsync();
         }
@@ -907,21 +907,27 @@ internal static class PackReviewScenarios
             $"A new file recorded as a sample replaces nothing, and the full S01E01 stays: {recheckImport.ReplaceState} {recheckImport.ReplaceDetail}");
         world.Native.EpisodeTmdbId = null;
 
-        // ---------------- Astra re-review 4, P1 1: a sample whose name no rule reads as one (Season 01/Episode 2.sample-GRP.mkv) is a
+        // ---------------- Astra re-review 4, P1 1: a cut-off file whose name says nothing of it (Season 01/Episode 2-GRP.mkv) is a
         // playable file as large as the episode, so it is imported as S01E02. Jellyfin's probe measures it at a minute against the
         // old file's 45, so its Replace removes nothing; S01E01's new file, 44 minutes against 45, replaces the old one. Before, the
-        // sample replaced the full S01E02.
+        // short file replaced the full S01E02.
+        // Astra re-review 5, P1 1: a sample whose name the import does not read as one (Season 01/S01E03.sample-GRP.mkv) fills a
+        // missing episode, but its container reports the full 45 minutes, as a short extract's can, so its length passes. Its name
+        // carries the word, so its Replace removes nothing. Before, it replaced the full S01E03.
         var lengthFolder = Path.Combine(world.Tv.Location, "Length Show (2022) [tmdbid-9310]", "Season 01");
         Directory.CreateDirectory(lengthFolder);
         var lengthOld1 = Path.Combine(lengthFolder, "Length Show S01E01.mkv");
         var lengthOld2 = Path.Combine(lengthFolder, "Length Show S01E02.mkv");
+        var lengthOld3 = Path.Combine(lengthFolder, "Length Show S01E03.mkv");
         await File.WriteAllBytesAsync(lengthOld1, RandomNumberGenerator.GetBytes(4096));
         await File.WriteAllBytesAsync(lengthOld2, RandomNumberGenerator.GetBytes(4096));
+        await File.WriteAllBytesAsync(lengthOld3, RandomNumberGenerator.GetBytes(4096));
         world.Native.EpisodeTmdbId = file => Path.GetDirectoryName(file) == lengthFolder && numbered.Match(Path.GetFileName(file)) is { Success: true } number
             ? 9310 * 100 + 10 + int.Parse(number.Groups[2].Value, CultureInfo.InvariantCulture) : null;
         world.Native.Runtime = file => Path.GetDirectoryName(file) != lengthFolder ? NativeWorld.DefaultRuntime(file)
-            : file == lengthOld1 || file == lengthOld2 ? TimeSpan.FromMinutes(45)
+            : file == lengthOld1 || file == lengthOld2 || file == lengthOld3 ? TimeSpan.FromMinutes(45)
             : Path.GetFileName(file).Contains("S01E01", StringComparison.Ordinal) ? TimeSpan.FromMinutes(44)
+            : Path.GetFileName(file).Contains("S01E03", StringComparison.Ordinal) ? TimeSpan.FromMinutes(45)
             : TimeSpan.FromMinutes(1);
         world.Native.Scan(Path.GetDirectoryName(lengthFolder)!);
         await WaitAsync(async () =>
@@ -929,35 +935,41 @@ internal static class PackReviewScenarios
             await tick();
             await using var database = new ModDbContext(dbPath);
             var bound = await database.EpisodeBindings.AsNoTracking()
-                .Where(binding => binding.EpisodeId == ids["lens1e1"] || binding.EpisodeId == ids["lens1e2"]).ToListAsync();
-            return bound.Count == 2 && bound.All(binding => !binding.IdentityUnverified) ? true : (bool?)null;
-        }, "Length Show's two files are bound, verified");
+                .Where(binding => binding.EpisodeId == ids["lens1e1"] || binding.EpisodeId == ids["lens1e2"] ||
+                    binding.EpisodeId == ids["lens1e3"]).ToListAsync();
+            return bound.Count == 3 && bound.All(binding => !binding.IdentityUnverified) ? true : (bool?)null;
+        }, "Length Show's three files are bound, verified");
         var lengthName = "Length.Show.S01.1080p.WEB-DL-GRP";
         var lengthPack = TorrentFixture.Multi(lengthName, ("Season 01/Length.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size * 10),
-            ("Season 01/Episode 2.sample-GRP.mkv", Size * 10));
+            ("Season 01/Episode 2-GRP.mkv", Size * 10), ("Season 01/S01E03.sample-GRP.mkv", Size * 10));
         torznab.Torrents["lengthpack"] = lengthPack.Bytes;
         transmission.Register(lengthPack);
         lock (torznab.MovieItems)
-            torznab.TvItems.Add(new(lengthName, "guid-lengthpack", torznab.Download("lengthpack"), Size * 20, 25, new() { ["tvdbid"] = "9410" }));
+            torznab.TvItems.Add(new(lengthName, "guid-lengthpack", torznab.Download("lengthpack"), Size * 30, 25, new() { ["tvdbid"] = "9410" }));
         var lengthId = await GrabPackAsync("len", "scope=season&seasonNumber=1", lengthName, "replace", "replace");
         transmission.Progress(lengthPack.InfoHash, 1.0);
-        await SettleAsync(lengthId, 2, "Every import of the Length Show pack is final");
+        await SettleAsync(lengthId, 3, "Every import of the Length Show pack is final");
         foreach (var child in await ChildrenAsync(lengthId))
             if (child.DestinationPath is { } probed) world.Native.Probe(probed);
         await WaitAsync(async () =>
         {
             await tick();
             var children = await ChildrenAsync(lengthId);
-            return children.Count(child => child.ReplaceState is ReplaceStates.Done or ReplaceStates.Refused) == 2 ? true : (bool?)null;
-        }, "Length Show's two replacements are decided");
+            return children.Count(child => child.ReplaceState is ReplaceStates.Done or ReplaceStates.Refused) == 3 ? true : (bool?)null;
+        }, "Length Show's three replacements are decided");
         var lengthChildren = await ChildrenAsync(lengthId);
         var lengthE1 = lengthChildren.Single(value => value.EpisodeId == ids["lens1e1"]);
         var lengthE2 = lengthChildren.Single(value => value.EpisodeId == ids["lens1e2"]);
+        var lengthE3 = lengthChildren.Single(value => value.EpisodeId == ids["lens1e3"]);
         Assert(lengthE2.State == ImportStates.Completed && lengthE2.ReplaceState == ReplaceStates.Refused &&
             lengthE2.ReplaceDetail?.Contains("successor_shorter", StringComparison.Ordinal) == true && File.Exists(lengthOld2),
             $"A one-minute new S01E02 replaces nothing, and the full file stays: {lengthE2.State} {lengthE2.ReplaceState} {lengthE2.ReplaceDetail}");
         Assert(lengthE1.ReplaceState == ReplaceStates.Done && !File.Exists(lengthOld1),
             $"A 44-minute new S01E01 replaces the 45-minute one: {lengthE1.ReplaceState} {lengthE1.ReplaceDetail}");
+        Assert(lengthE3.State == ImportStates.Completed && lengthE3.SourceLocalPath?.EndsWith("/S01E03.sample-GRP.mkv", StringComparison.Ordinal) == true &&
+            lengthE3.ReplaceState == ReplaceStates.Refused &&
+            lengthE3.ReplaceDetail?.Contains("successor_sample_named", StringComparison.Ordinal) == true && File.Exists(lengthOld3),
+            $"A new S01E03 named as a sample, 45 minutes by its container, replaces nothing, and the full file stays: {lengthE3.State} {lengthE3.ReplaceState} {lengthE3.ReplaceDetail}");
         world.Native.EpisodeTmdbId = null;
         world.Native.Runtime = NativeWorld.DefaultRuntime;
 

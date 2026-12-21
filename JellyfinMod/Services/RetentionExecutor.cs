@@ -269,9 +269,10 @@ public sealed class RetentionExecutor(
     /// storage or contents, a file another binding shares, a library path that is a download JellyfinMod keeps on disk, and a
     /// file bound to its episode by its number only, which may be another episode (RET2-R3). Nothing is removed unless the
     /// successor is, under the same locks and right before the unlink, still bound to the same episode, still the very file the
-    /// import linked and the file Jellyfin plays for its item, and lasts at least half as long as the old file by their probed
-    /// lengths (Astra re-review 4, P1 1), so the old file is never the last valid copy. An operation
-    /// interrupted before its unlink is never resumed: the next attempt checks everything again.
+    /// import linked and the file Jellyfin plays for its item, is not named as a sample in the broad reading (Astra re-review 5,
+    /// P1 1), and lasts at least half as long as the old file by their probed lengths (Astra re-review 4, P1 1), so the old file
+    /// is never the last valid copy. An operation interrupted before its unlink is never resumed: the next attempt checks
+    /// everything again.
     /// Codex re-review of the pack plugin: Keep on the title or the episode is read again under the locks, after every other
     /// check and right before the unlink, as retention reads it (finding 1); and the binding must still be the very file the
     /// replacement fixed when it was decided, at <paramref name="expectedPath"/> with <paramref name="expectedFingerprint"/>,
@@ -370,6 +371,10 @@ public sealed class RetentionExecutor(
     /// <summary>
     /// Why the successor cannot replace the old file, or null when it can, read with one lookup of its import and one of its item
     /// (Astra re-review 5, P3 2).
+    /// Its own name, as the download named it, must not carry <c>sample</c> as a whole word anywhere (Astra re-review 5, P1 1;
+    /// <see cref="Acquisition.ReleaseParser.NamesSample"/>): Jellyfin's length is the container's, which a short extract can
+    /// report as the full episode's, so a name that may mean a sample never replaces a file, though it may fill a missing
+    /// episode. Unknown keeps the file: an import with no recorded source name is not shown not to be a sample.
     /// It must play (Codex review of the movie Replace, P1 4): its own item is refreshed, no placeholder, and its probe found a
     /// video stream. The import's readiness lets a file without one through after a grace or a timeout; a replacement does not,
     /// so a broken new file never costs the good ones. Unknown is not playable.
@@ -383,9 +388,14 @@ public sealed class RetentionExecutor(
     /// </summary>
     private async Task<string?> SuccessorReasonAsync(Guid successorImportId, Guid heldItemId, CancellationToken cancellationToken)
     {
-        var itemId = await database.ImportOperations.AsNoTracking().Where(value => value.Id == successorImportId)
-            .Select(value => value.NativeItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (itemId is not { } id || mediaSources is null) return RetentionExecutionReasons.SuccessorUnavailable;
+        var import = await database.ImportOperations.AsNoTracking().Where(value => value.Id == successorImportId)
+            .Select(value => new { value.NativeItemId, value.SourceClientPath, value.SourceLocalPath })
+            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (import is null) return RetentionExecutionReasons.SuccessorUnavailable;
+        if (string.IsNullOrWhiteSpace(import.SourceClientPath) && string.IsNullOrWhiteSpace(import.SourceLocalPath) ||
+            Acquisition.ReleaseParser.NamesSample(import.SourceClientPath) || Acquisition.ReleaseParser.NamesSample(import.SourceLocalPath))
+            return RetentionExecutionReasons.SuccessorSampleNamed;
+        if (import.NativeItemId is not { } id || mediaSources is null) return RetentionExecutionReasons.SuccessorUnavailable;
         long? held, successor;
         try
         {
@@ -1635,6 +1645,12 @@ internal static class RetentionExecutionReasons
     /// same work (a sample, a trailer, a cut-off download), so the old file stays (Astra re-review 4, P1 1).
     /// </summary>
     public const string SuccessorShorter = "successor_shorter";
+
+    /// <summary>
+    /// The new file's own name carries the word sample, or was never recorded, so it may be a sample whatever length Jellyfin
+    /// reads from its container; it never replaces a file, and the old file stays (Astra re-review 5, P1 1).
+    /// </summary>
+    public const string SuccessorSampleNamed = "successor_sample_named";
 
     /// <summary>
     /// Jellyfin never measured the length of the file a replacement would remove, so the new file cannot be shown to be a version

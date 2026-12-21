@@ -264,8 +264,8 @@ public static partial class ReleaseParser
     /// first resolution or codec, among the tags that follow them (<c>S01E03.1080p.sample-GRP</c>). Resolutions and codecs are
     /// never title words, as source words can be (The Web), so a word of an episode's own title before them is never read as a
     /// mark (<c>S01E03.The.Sample-720p</c>); without one, a bare word cannot be told from a title (<c>S01E03 - Sample-Size</c>
-    /// against <c>S01E03.sample-GRP</c>) and is not read as a mark. A sample such a name does not mark is still kept from
-    /// replacing anything by its probed length (<c>RetentionExecutor.ReplaceVersionAsync</c>).
+    /// against <c>S01E03.sample-GRP</c>) and is not read as a mark. This narrow reading decides only what fills a missing episode;
+    /// a Replace reads a name the broad way (<see cref="NamesSample"/>).
     /// </summary>
     internal static bool MarksSample(string tags)
     {
@@ -273,6 +273,16 @@ public static partial class ReleaseParser
         var technical = FirstTechnicalIndex(tags);
         return technical >= 0 && SampleWordPattern().IsMatch(tags, technical);
     }
+
+    /// <summary>
+    /// Whether a file's own name carries <c>sample</c> as a whole word anywhere (Astra re-review 5, P1 1): the broad reading, for
+    /// the destructive path only. A file so named never replaces another (<c>RetentionExecutor.ReplaceVersionAsync</c>), since a
+    /// short extract can report the full episode's length; it may still fill a missing episode by <see cref="MarksSample"/>. A
+    /// real file whose title holds the word (an episode called The Sample) then replaces nothing on its own; the old file can be
+    /// removed by hand. Folders are not read: an extras folder is the import's to skip.
+    /// </summary>
+    internal static bool NamesSample(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && SampleWordPattern().IsMatch(Path.GetFileNameWithoutExtension(path.Replace('\\', '/')));
 
     /// <summary>
     /// Finds a title in a release name as whole words, wherever the name puts it (P4.FU22): <c>Inception.2010.1080p</c>,
