@@ -281,13 +281,19 @@ internal static class TrackerTitleScenarios
             const string psCross = "Peep.Show.1x01-03.1080p.WEB-DL-GRP";
             const string psUkrList = "Пип шоу / Peep Show / Сезон 1 / Серії 1–3 з 6 [2003, WEB-DL 1080p]";
             const string psListed = "Пип шоу / Peep Show / Сезон: 1 / Серии: 1, 3, 5 из 6 [2003, WEB-DL 1080p]";
+            // Astra re-review, P2 5: a numbering written in full on both sides of a dash, with spaces round it or a repeated season,
+            // names both episodes; a title or a quality after " - " names none. Before, the first two read as episode 1 alone.
+            const string psSpaced = "Peep.Show.S01E01 - S01E02.1080p.WEB-DL-GRP";
+            const string psCrossRepeated = "Peep.Show.1x01-1x02.1080p.WEB-DL-GRP";
+            const string psTitled = "Peep Show S01E01 - Warring Factions 1080p WEB-DL-GRP";
             rows = await SearchAsync("Peep Show numbering read component by component", $"entryId={peepShow}&scope=season&seasonNumber=1", feed.TvItems,
                 (psRepeated, 5040), (psPlus, 5040), (psMixed, 5040), (psBackwards, 5040), (psTwoSeasons, 5040), (psCross, 5040), (psUkrList, 5040),
-                (psListed, 5040));
+                (psListed, 5040), (psSpaced, 5040), (psCrossRepeated, 5040), (psTitled, 5040));
             foreach (var (title, expected) in new[]
                      {
                          (psRepeated, new[] { 1, 2 }), (psPlus, new[] { 1, 2 }), (psMixed, new[] { 1, 2, 3, 5 }), (psBackwards, Array.Empty<int>()),
-                         (psTwoSeasons, Array.Empty<int>()), (psCross, new[] { 1, 2, 3 }), (psUkrList, new[] { 1, 2, 3 }), (psListed, Array.Empty<int>())
+                         (psTwoSeasons, Array.Empty<int>()), (psCross, new[] { 1, 2, 3 }), (psUkrList, new[] { 1, 2, 3 }), (psListed, Array.Empty<int>()),
+                         (psSpaced, new[] { 1, 2 }), (psCrossRepeated, new[] { 1, 2 }), (psTitled, new[] { 1 })
                      })
                 Assert(Episodes(rows[title]).SequenceEqual(expected) && !rows[title].GetProperty("parsed").GetProperty("seasonPack").GetBoolean() &&
                     rows[title].GetProperty("parsed").GetProperty("seasonNumber").GetInt32() == 1,
