@@ -80,13 +80,17 @@ public sealed class RetentionRunner(
 
             // What a removal moved out of the libraries more than a week ago is deleted now, whether retention is on or not: a version
             // removed by hand is in the quarantine too, and only the quarantine's own files are deleted.
+            QuarantinePurge purge;
             using (var purgeScope = scopeFactory.CreateScope())
-                purgeScope.ServiceProvider.GetRequiredService<RetentionExecutor>().PurgeQuarantine();
+                purge = await purgeScope.ServiceProvider.GetRequiredService<RetentionExecutor>().PurgeQuarantineAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            // What the purge did is said apart from whether retention is on (Astra review, finding 3).
+            var purged = QuarantineSummary(purge);
 
             if (!await IsEnabledAsync(cancellationToken).ConfigureAwait(false))
             {
                 await FinishAsync(run, RetentionRunStatuses.Disabled,
-                    "Retention is disabled; no media was changed.").ConfigureAwait(false);
+                    "Retention is disabled; no library media was changed." + purged).ConfigureAwait(false);
                 progress.Report(100);
                 return run;
             }
@@ -137,7 +141,9 @@ public sealed class RetentionRunner(
                 }
             }
 
-            await FinishAsync(run, RetentionRunStatuses.Completed, BlockedSummary(blockedReasons)).ConfigureAwait(false);
+            await FinishAsync(run, RetentionRunStatuses.Completed,
+                BlockedSummary(blockedReasons) is { } summary ? summary + purged : purged.TrimStart() is { Length: > 0 } alone ? alone : null)
+                .ConfigureAwait(false);
             progress.Report(100);
             return run;
         }
@@ -230,6 +236,16 @@ public sealed class RetentionRunner(
         run.Detail = detail is null ? null : detail[..Math.Min(1024, detail.Length)];
         run.CompletedAt = clock.GetUtcNow().UtcDateTime;
         await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>What the quarantine purge did, as a sentence to append, or empty when it found nothing past its time.</summary>
+    private static string QuarantineSummary(QuarantinePurge purge)
+    {
+        var parts = new List<string>();
+        if (purge.Purged > 0) parts.Add($"deleted {purge.Purged} files kept in the quarantine for {UnixFileInspector.QuarantineDays.Days} days");
+        if (purge.Left > 0) parts.Add($"left {purge.Left} quarantine entries it has no record of moving there");
+        if (purge.Failed > 0) parts.Add($"could not delete {purge.Failed} quarantine files");
+        return parts.Count == 0 ? string.Empty : " Quarantine: " + string.Join("; ", parts) + ".";
     }
 
     /// <summary>

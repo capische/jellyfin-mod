@@ -325,20 +325,24 @@ public sealed partial class UnixFileInspector
     }
 
     /// <summary>
-    /// Deletes the files the quarantine folder of <paramref name="canonicalRoot"/> received before <paramref name="olderThan"/>:
-    /// only regular files directly in that folder, reached without following a link, whose names carry the time they were moved
-    /// there and the seal <see cref="MoveVerified"/> gave them once the moved file proved to be the one checked, and whose identity
-    /// and content stamp, read again right before the unlink, still match that seal. A file a move rejected and could not put back,
-    /// a sealed entry replaced or written since, and any name the quarantine did not seal are kept for good. Returns how many were
-    /// deleted; nothing else is touched, and a folder with no quarantine is left as it is.
+    /// Deletes the files the quarantine folder of <paramref name="canonicalRoot"/> received before <paramref name="olderThan"/> that
+    /// <paramref name="owned"/> says this installation moved there (Astra review, finding 3): only regular files directly in that
+    /// folder, reached without following a link, whose names carry the time they were moved there and the seal <see cref="MoveVerified"/>
+    /// gave them once the moved file proved to be the one checked, and whose identity and content stamp, read again in the private purge
+    /// folder right before the unlink, still match that seal and are claimed by <paramref name="owned"/> (given the identity and the
+    /// file's own name). Entries an interrupted purge left in that private folder are taken first, with the same checks (finding 13).
+    /// Anything else past its time — a file a move rejected and could not put back, a sealed entry replaced or written since, an
+    /// entry another installation's records claim, any name the quarantine did not make — is kept and counted as left; nothing else
+    /// is touched, and a folder with no quarantine is left as it is.
     /// </summary>
-    public int PurgeQuarantine(string canonicalRoot, DateTime olderThan)
+    public QuarantinePurge PurgeQuarantine(string canonicalRoot, DateTime olderThan, Func<string, string, bool> owned)
     {
-        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalRoot)) return 0;
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalRoot)) return default;
         var segments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length == 0 || segments.Any(segment => segment is "." or "..")) return 0;
+        if (segments.Length == 0 || segments.Any(segment => segment is "." or "..")) return default;
         var directory = NativeMethods.Open("/", DirectoryFlags, 0);
-        if (directory < 0) return 0;
+        if (directory < 0) return default;
+        int purged = 0, left = 0, failed = 0;
         try
         {
             foreach (var segment in segments.Append(QuarantineFolderName))
@@ -346,45 +350,100 @@ public sealed partial class UnixFileInspector
                 var next = NativeMethods.OpenAt(directory, segment, DirectoryFlags, 0);
                 NativeMethods.Close(directory);
                 directory = next;
-                if (directory < 0) return 0;
+                if (directory < 0) return default;
             }
 
-            // Each candidate is first moved into a private folder of the quarantine's own (Codex round 3 delta, #1): the seal is
-            // checked there and the unlink acts there, so nothing that takes the entry's name in the quarantine meanwhile (a restore,
-            // an organizer) can be deleted in its place. An entry that no longer matches is moved back, or kept there when its name
-            // was taken; nothing in that folder is ever deleted unchecked.
+            // Each candidate is first moved into a private folder of the quarantine's own (Codex round 3 delta, #1): the seal and the
+            // owner are checked there and the unlink acts there, so nothing that takes the entry's name in the quarantine meanwhile (a
+            // restore, an organizer) can be deleted in its place. An entry that no longer matches is moved back, or kept there when its
+            // name was taken; nothing in that folder is ever deleted unchecked.
             var staging = OpenQuarantine(directory, PurgeFolderName);
-            if (staging < 0) return 0;
+            if (staging < 0) return new(0, 0, 1);
             using var stagingHandle = new SafeFileHandle(staging, true);
-            var purged = 0;
-            foreach (var name in Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray())
+
+            // What a purge stopped between its move and its unlink left in the private folder, or a failed unlink (TVR12, e5c9651).
+            foreach (var name in Names(staging))
             {
-                if (name.Length < SealedPrefixLength || name[QuarantinePrefixLength] != '=' || name[SealedPrefixLength - 1] != '-' ||
-                    !DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt) ||
-                    movedAt >= olderThan) continue;
-                if (!MatchesSeal(directory, name) || NativeMethods.RenameAt2(directory, name, staging, name, RenameNoReplace) != 0) continue;
-                if (MatchesSeal(staging, name))
+                if (Sealed(name) is { } movedAt && movedAt < olderThan && Purgeable(staging, name, owned))
                 {
                     if (NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
+                    else failed++;
+                }
+                else
+                {
+                    // Back where an administrator sees it, when its name is free there; either way it is kept.
+                    NativeMethods.RenameAt2(staging, name, directory, name, RenameNoReplace);
+                    left++;
+                }
+            }
+
+            foreach (var name in Names(directory))
+            {
+                if (name == PurgeFolderName) continue;
+                var stamp = Stamp(name);
+                if (stamp is { } at && at >= olderThan) continue;
+                if (stamp is null || Sealed(name) is null || !MatchesSeal(directory, name))
+                {
+                    left++;
+                    continue;
+                }
+
+                if (NativeMethods.RenameAt2(directory, name, staging, name, RenameNoReplace) != 0)
+                {
+                    left++;
+                    continue;
+                }
+
+                if (Purgeable(staging, name, owned))
+                {
+                    if (NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
+                    else failed++;
                 }
                 else
                 {
                     NativeMethods.RenameAt2(staging, name, directory, name, RenameNoReplace);
+                    left++;
                 }
             }
 
-            return purged;
+            return new(purged, left, failed);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return 0;
+            return new(purged, left, failed + 1);
         }
         finally
         {
             if (directory >= 0) NativeMethods.Close(directory);
         }
     }
+
+    /// <summary>
+    /// The name a file of this name gets after the quarantine's sealed prefix (<see cref="QuarantineEntryName"/>): the name itself, or
+    /// <c>file</c> and its extension when the whole name would pass 255 bytes. What <see cref="PurgeQuarantine"/> hands its owner check.
+    /// </summary>
+    public static string QuarantinedName(string fileName) =>
+        System.Text.Encoding.UTF8.GetByteCount(fileName) + SealedPrefixLength <= 255 ? fileName
+            : "file" + (Path.GetExtension(fileName) is { Length: <= 16 } extension ? extension : string.Empty);
+
+    private static string[] Names(int directory) =>
+        Directory.EnumerateFileSystemEntries($"/proc/self/fd/{directory}").Select(Path.GetFileName).OfType<string>().ToArray();
+
+    /// <summary>The time a quarantine name says its file was moved there, sealed or not; null for a name the quarantine did not make.</summary>
+    private static DateTime? Stamp(string name) =>
+        name.Length >= QuarantinePrefixLength && DateTime.TryParseExact(name[..16], QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var movedAt)
+            ? movedAt : null;
+
+    /// <summary>The move time of a sealed quarantine name, or null when the name carries no seal.</summary>
+    private static DateTime? Sealed(string name) =>
+        name.Length > SealedPrefixLength && name[QuarantinePrefixLength] == '=' && name[SealedPrefixLength - 1] == '-' ? Stamp(name) : null;
+
+    /// <summary>Whether a staged entry is, as read now without following a link, a regular file matching its seal that <paramref name="owned"/> claims.</summary>
+    private static bool Purgeable(int directory, string name, Func<string, string, bool> owned) =>
+        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) && regular &&
+        string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)], StringComparison.Ordinal) &&
+        owned(identity, name[SealedPrefixLength..]);
 
     private const string QuarantineStampFormat = "yyyyMMdd'T'HHmmss'Z'";
     private const int RenameNoReplace = 1;
@@ -1029,6 +1088,18 @@ public sealed record EntryInspection(bool Found, bool IsRegular, string Identity
 
     /// <summary>The path could not be read; retention refuses.</summary>
     public static EntryInspection Unreadable(string error) => new(false, false, string.Empty, 0, 0, null, [], error);
+}
+
+/// <summary>What one purge of a quarantine folder did (<see cref="UnixFileInspector.PurgeQuarantine"/>).</summary>
+/// <param name="Purged">Entries deleted: sealed, past their time, unchanged and claimed by this installation's records.</param>
+/// <param name="Left">Entries past their time (or of unknown time) kept because they cannot be proved this installation's, unchanged
+/// files: another installation's, unsealed, replaced since, or not made by the quarantine.</param>
+/// <param name="Failed">Unlinks that failed, and a purge folder that could not be opened; tried again at the next purge.</param>
+public readonly record struct QuarantinePurge(int Purged, int Left, int Failed)
+{
+    /// <summary>Adds two outcomes.</summary>
+    public static QuarantinePurge operator +(QuarantinePurge first, QuarantinePurge second) =>
+        new(first.Purged + second.Purged, first.Left + second.Left, first.Failed + second.Failed);
 }
 
 /// <summary>The outcome of a pinned move into the quarantine (<see cref="UnixFileInspector.QuarantinePinned"/>).</summary>

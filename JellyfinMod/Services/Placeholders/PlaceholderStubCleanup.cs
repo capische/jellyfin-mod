@@ -14,7 +14,9 @@ namespace JellyfinMod.Services.Placeholders;
 /// file and every stubbed episode would get a second placeholder. So at start, before this line makes any item
 /// (<see cref="WaitAsync"/>), every <c>.disc</c> file in a title or season folder of a TV or movie library whose first line is the
 /// stubs' marker is moved out of the library into the location's quarantine folder (<see cref="UnixFileInspector.QuarantineFolderName"/>,
-/// which Jellyfin's scan skips; prod safety fixes review, P1 5), from which retention's purge deletes it after a week. Nothing is
+/// which Jellyfin's scan skips; prod safety fixes review, P1 5). Retention's purge deletes only what the database records moving
+/// there (Astra review, finding 3) and no record names a stub, so a moved stub (at most 4 KB) stays there, reported, until someone
+/// removes it. Nothing is
 /// unlinked here, and no folder is ever removed, even one the move left empty (user, 2026-11-29: "never delete folders, only
 /// delete stub files (for now)"). The plugin removes no Jellyfin item: each folder it moved a stub out of is reported to
 /// Jellyfin's library monitor, and Jellyfin's own scan drops the stub's item.

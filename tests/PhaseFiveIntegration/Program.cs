@@ -621,10 +621,36 @@ internal static partial class Phase5
         Assert(reclaim.State == "completed" && reclaim.PhysicalBytesReleased == 0 && !File.Exists(destinationA) && quarantinedA.Length == 1 &&
             inspector.TryInspect(sourceA, out var afterReclaim) && afterReclaim.HardlinkCount == 2,
             $"Retention moves only the library path into the quarantine and honestly reports 0 bytes released while the seeding copy remains: {reclaim.State}/{reclaim.Reason}");
-        Assert(inspector.PurgeQuarantine(moviesRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(quarantinedA[0]) &&
-            inspector.PurgeQuarantine(moviesRoot, DateTime.UtcNow.AddMinutes(1)) == 1 && !File.Exists(quarantinedA[0]) &&
+        var moviesQuarantine = Path.Combine(moviesRoot, UnixFileInspector.QuarantineFolderName);
+        var purgeFolder = Path.Combine(moviesQuarantine, ".purging");
+        // A file another server sharing these folders moved into the quarantine, sealed exactly as this plugin seals its own, but
+        // with no removal of this server's behind it (Astra review, finding 3), one more in the purge folder, and an interrupted
+        // purge that left this server's own entry in its purge folder (finding 13).
+        var foreignFile = Path.Combine(world.Movies.Location, "Foreign Server Film (2020).mkv");
+        await File.WriteAllBytesAsync(foreignFile, new byte[4096]);
+        var foreignStaged = Path.Combine(world.Movies.Location, "Foreign Staged Film (2020).mkv");
+        await File.WriteAllBytesAsync(foreignStaged, new byte[2048]);
+        foreach (var path in new[] { foreignFile, foreignStaged })
+            Assert(inspector.TryInspect(path, out var foreignSnapshot) && inspector.QuarantinePinned(foreignSnapshot.CanonicalPath, moviesRoot, foreignSnapshot.WriteStamp).Removed,
+                "Another server's removal is quarantined and sealed");
+        var foreignEntry = Directory.GetFiles(moviesQuarantine, "*-Foreign Server Film (2020).mkv").Single();
+        var foreignStagedEntry = Directory.GetFiles(moviesQuarantine, "*-Foreign Staged Film (2020).mkv").Single();
+        Assert((await host.Service<RetentionExecutor>().PurgeQuarantineAsync(CancellationToken.None)).Purged == 0 && File.Exists(quarantinedA[0]),
+            "The quarantine's purge keeps the file for a week");
+        Directory.CreateDirectory(purgeFolder);
+        var stagedA = Path.Combine(purgeFolder, Path.GetFileName(quarantinedA[0]));
+        File.Move(quarantinedA[0], stagedA);
+        File.Move(foreignStagedEntry, Path.Combine(purgeFolder, Path.GetFileName(foreignStagedEntry)));
+        time.Offset += TimeSpan.FromDays(8);
+        var purge = await host.Service<RetentionExecutor>().PurgeQuarantineAsync(CancellationToken.None);
+        time.Offset -= TimeSpan.FromDays(8);
+        Assert(purge.Purged >= 1 && purge.Left >= 2 && purge.Failed == 0 && !File.Exists(stagedA) && File.Exists(foreignEntry) &&
+            File.Exists(foreignStagedEntry) && Directory.GetFileSystemEntries(purgeFolder).Length == 0 &&
             inspector.TryInspect(sourceA, out var afterPurge) && afterPurge.HardlinkCount == 1,
-            "The quarantine's purge keeps the file for a week, then deletes only that name, leaving the seeding copy");
+            $"A week later the purge deletes only this server's own removal, also when an interrupted purge left it in the purge folder, " +
+            $"leaving the seeding copy; another server's sealed entries stay in the quarantine and are reported: {purge}");
+        File.Delete(foreignEntry);
+        File.Delete(foreignStagedEntry);
         // Codex delta reviews 1 and 5, P1: right after the release reads the torrent under the gate, the client relocates it
         // into a library folder holding a file of the same name. The release deletes nothing at all: the client only forgets
         // the torrent, and the checked download stays on disk for the administrator's manual cleanup (user decision

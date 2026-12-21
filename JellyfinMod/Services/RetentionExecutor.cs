@@ -1414,7 +1414,7 @@ public sealed class RetentionExecutor(
     /// <summary>
     /// Takes the file out of the library by moving it into the quarantine folder of the deepest library location that holds it
     /// (prod safety fixes review, P1 5), checked just before against <paramref name="writeStamp"/>; it is deleted only by
-    /// <see cref="PurgeQuarantine"/>, a week later. A file no library location holds by its canonical path is not moved.
+    /// <see cref="PurgeQuarantineAsync"/>, a week later. A file no library location holds by its canonical path is not moved.
     /// </summary>
     private PinnedUnlinkResult Quarantine(string mediaPath, string writeStamp) =>
         QuarantineRoots().Where(root => MediaStorageIdentity.Contains(root, mediaPath) && root != mediaPath)
@@ -1424,15 +1424,36 @@ public sealed class RetentionExecutor(
 
     /// <summary>
     /// Deletes what the quarantine folders of the library locations received more than <see cref="UnixFileInspector.QuarantineDays"/>
-    /// ago: retention's removed versions and the old placeholder stubs. Only files inside a quarantine folder are deleted.
+    /// ago, but only what this installation's own database recorded moving there (Astra review, finding 3): a removal whose
+    /// retention operation reached the move (retention, Remove this version, Replace and upgrades all record one), matched by the
+    /// file's identity, its own name and the location that holds its path. Two servers sharing writable media each purge only their
+    /// own removals; an entry nobody here recorded (another server's, an old placeholder stub, which no record names, or a file a
+    /// removal stopped before recording its move) is kept and counted as left. Only files inside a quarantine folder are deleted.
     /// </summary>
-    public void PurgeQuarantine()
+    public async Task<QuarantinePurge> PurgeQuarantineAsync(CancellationToken cancellationToken)
     {
         var before = clock.GetUtcNow().UtcDateTime - UnixFileInspector.QuarantineDays;
+        var moved = (await database.RetentionOperations.AsNoTracking().Where(operation => operation.UnlinkedAt != null)
+                .Select(operation => new { operation.PhysicalIdentity, operation.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(operation => operation.PhysicalIdentity, StringComparer.Ordinal);
+        var total = default(QuarantinePurge);
         foreach (var root in QuarantineRoots())
-            if (files.PurgeQuarantine(root, before) is > 0 and var purged)
-                logger.LogInformation("JellyfinMod deleted {Count} files kept for {Days} days in the quarantine of {Location}", purged,
+        {
+            var result = files.PurgeQuarantine(root, before, (identity, name) => moved[identity].Any(operation =>
+                MediaStorageIdentity.Contains(root, operation.MediaPath) &&
+                string.Equals(UnixFileInspector.QuarantinedName(Path.GetFileName(operation.MediaPath)), name, StringComparison.Ordinal)));
+            if (result.Purged > 0)
+                logger.LogInformation("JellyfinMod deleted {Count} files kept for {Days} days in the quarantine of {Location}", result.Purged,
                     UnixFileInspector.QuarantineDays.Days, root);
+            if (result.Left > 0)
+                logger.LogInformation("JellyfinMod left {Count} entries in the quarantine of {Location}: it has no record of moving them there unchanged; remove them by hand if nobody needs them",
+                    result.Left, root);
+            if (result.Failed > 0)
+                logger.LogWarning("JellyfinMod could not delete {Count} files in the quarantine of {Location}; it tries again at the next run", result.Failed, root);
+            total += result;
+        }
+
+        return total;
     }
 
     /// <summary>The canonical paths of every library location, the folders a quarantine is made in.</summary>

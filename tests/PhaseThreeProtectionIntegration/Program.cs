@@ -2591,6 +2591,17 @@ static async Task VerifyVersionRemovalAsync(
             $"Remove this version deletes exactly one file and keeps the title: {removed.State}/{removed.Reason}");
     }
 
+    // Astra review, finding 3: a version an administrator removed is this server's own quarantine entry, so the purge deletes it
+    // a week later. The quarantine stamps are real time and this clock is not, so it moves past them for the purge and back.
+    var removedEntry = Directory.GetFiles(Path.Combine(Path.GetDirectoryName(removable.Items[1].Path)!, UnixFileInspector.QuarantineFolderName),
+        "*-" + Path.GetFileName(removable.Items[1].Path)).Single();
+    var clockBefore = clock.GetUtcNow().UtcDateTime;
+    clock.Advance(DateTime.UtcNow - clockBefore + TimeSpan.FromDays(8));
+    var removedPurge = await executor.PurgeQuarantineAsync(default);
+    clock.Advance(clockBefore - clock.GetUtcNow().UtcDateTime);
+    Assert(removedPurge.Purged >= 1 && removedPurge.Failed == 0 && !File.Exists(removedEntry),
+        $"A removed version's quarantine entry is purged a week later as this server's own: {removedPurge}");
+
     // P2-4: the watched 720p is reclaimed first; the 1080p, whose played flag Jellyfin copied without a date, keeps the
     // completion that scheduled both and goes with it.
     var together = await TitleAsync("v1-together", 900305, true, true);
@@ -3012,14 +3023,38 @@ static async Task VerifyPinnedExecutionAsync(
     var swappedSealed = Directory.GetFiles(quarantine, "*-round3-sealed.mkv").Single();
     File.Delete(swappedSealed);
     await File.WriteAllBytesAsync(swappedSealed, new byte[777]);
-    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7)) == 0 && File.Exists(held[0]),
+    // A sealed entry the owner check does not claim (another server's removal; Astra review, finding 3) is kept like any other.
+    var notOwned = Path.Combine(season, "other-server.mkv");
+    await File.WriteAllBytesAsync(notOwned, new byte[555]);
+    Assert(inspector.TryInspect(notOwned, out var notOwnedCurrent), "The other server's fixture has inode evidence");
+    Assert(inspector.QuarantinePinned(notOwnedCurrent.CanonicalPath, libraryRoot, notOwnedCurrent.WriteStamp).Removed, "The other server's file is quarantined");
+    var notOwnedEntry = Directory.GetFiles(quarantine, "*-other-server.mkv").Single();
+    Func<string, string, bool> owned = (identity, name) => identity != notOwnedCurrent.PhysicalIdentity;
+    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7), owned).Purged == 0 && File.Exists(held[0]),
         "The purge keeps a file the quarantine received within the last week");
     // The retention runs above moved their reclaimed files into this quarantine too.
-    Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1)) >= 1 && !File.Exists(held[0]) &&
-        Directory.GetFiles(quarantine).Order(StringComparer.Ordinal).SequenceEqual(new[] { foreign, unrestored, swappedSealed }.Order(StringComparer.Ordinal)) &&
+    var purge = inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1), owned);
+    Assert(purge.Purged >= 1 && purge.Left == 4 && !File.Exists(held[0]) &&
+        Directory.GetFiles(quarantine).Order(StringComparer.Ordinal).SequenceEqual(new[] { foreign, unrestored, swappedSealed, notOwnedEntry }.Order(StringComparer.Ordinal)) &&
         File.Exists(neighbour) && Directory.Exists(emptyFolder) && Directory.GetFileSystemEntries(Path.Combine(quarantine, ".purging")).Length == 0,
-        "The purge deletes a sealed file past its time and keeps an unsealed (unrestored) file, a replaced sealed entry, a name it did " +
-        "not make, and the real file and empty folder in the library; its private purge folder is left empty");
+        "The purge deletes a sealed file past its time and keeps, and counts, an unsealed (unrestored) file, a replaced sealed entry, a " +
+        $"name it did not make and a sealed entry it does not own, and the real file and empty folder in the library; its private purge folder is left empty: {purge}");
+
+    // An interrupted purge left a sealed entry in the private purge folder (Astra review, finding 13; TVR12): the next purge deletes
+    // it there when it is still the file sealed and owned, and puts back one it does not own.
+    var stranded = Path.Combine(season, "stranded.mkv");
+    await File.WriteAllBytesAsync(stranded, new byte[321]);
+    Assert(inspector.TryInspect(stranded, out var strandedCurrent) &&
+        inspector.QuarantinePinned(strandedCurrent.CanonicalPath, libraryRoot, strandedCurrent.WriteStamp).Removed, "The stranded file is quarantined");
+    var strandedEntry = Directory.GetFiles(quarantine, "*-stranded.mkv").Single();
+    var stagedStranded = Path.Combine(quarantine, ".purging", Path.GetFileName(strandedEntry));
+    var stagedForeign = Path.Combine(quarantine, ".purging", Path.GetFileName(notOwnedEntry));
+    File.Move(strandedEntry, stagedStranded);
+    File.Move(notOwnedEntry, stagedForeign);
+    var recovered = inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1), owned);
+    Assert(recovered.Purged == 1 && !File.Exists(stagedStranded) && !File.Exists(stagedForeign) && File.Exists(notOwnedEntry) &&
+        Directory.GetFileSystemEntries(Path.Combine(quarantine, ".purging")).Length == 0,
+        $"The purge finishes what an interrupted one staged and puts back a staged entry it does not own: {recovered}");
     Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
