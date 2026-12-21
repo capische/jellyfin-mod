@@ -33,6 +33,8 @@ internal static partial class Suite
         using var jellyfin = new Jellyfin(new Uri($"http://127.0.0.1:{port}/"), $"jellyfinmod-{name}");
         await jellyfin.SignInAsync();
         JsonObject? original = null;
+        // The verdict comes after the cleanup (Astra review, finding 15): a run that could not clean up does not pass.
+        var cleaned = false;
         try
         {
             Assert(Directory.Exists(movies) && !Directory.Exists(folder), $"{name}'s own Movies folder is on this Mac and holds no fixture");
@@ -67,8 +69,6 @@ internal static partial class Suite
             Assert(calls.Count == 1 && calls[0].Query.GetValueOrDefault("duration_ms") == length.ToString(),
                 "The arrival is asked once, with the length Jellyfin read from the file", calls);
             await ExpectSegmentsAsync(jellyfin, id, $"Intro 10000-40000, Outro 100000-{length}", "Its intro and its credits, which run to the end, are both saved");
-            Console.WriteLine($"PASS: IntroDbIntegration arrival — a new file is looked up once its length is known ({watch.Elapsed.TotalSeconds:F0}s)");
-            return 0;
         }
         finally
         {
@@ -86,12 +86,22 @@ internal static partial class Suite
                 }
 
                 Console.WriteLine("cleanup - the fixture has left the library, settings restored");
+                cleaned = true;
             }
             catch (Exception error)
             {
                 Console.WriteLine("cleanup FAILED: " + error.Message);
             }
         }
+
+        if (!cleaned)
+        {
+            Console.WriteLine("FAIL: IntroDbIntegration arrival — the checks passed but the cleanup did not");
+            return 1;
+        }
+
+        Console.WriteLine($"PASS: IntroDbIntegration arrival — a new file is looked up once its length is known ({watch.Elapsed.TotalSeconds:F0}s)");
+        return 0;
     }
 
     private static async Task<JsonArray> ArrivalsAsync(Jellyfin jellyfin) =>
