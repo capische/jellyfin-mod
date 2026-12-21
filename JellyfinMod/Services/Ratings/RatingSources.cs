@@ -82,15 +82,22 @@ public static partial class RatingSources
         _ => [ProviderMdbList]
     };
 
-    /// <summary>Maps one MDBList rating to the stored shape, or null when it carries no usable value.</summary>
-    public static (string Source, string Scale, double Value)? FromMdbList(string? rawSource, double? value, int? votes)
+    /// <summary>
+    /// Maps one MDBList rating to the stored shape, or null when it carries no usable value. TMDB's rating is read from
+    /// MDBList's <c>score</c>, its 0–100 figure for every source, when it has one, so an 8% rating is never taken for 8 out of 10
+    /// (hard-coded audit, finding 39); only without it does the size of the value tell the scale.
+    /// </summary>
+    public static (string Source, string Scale, double Value)? FromMdbList(string? rawSource, double? value, int? votes, double? score = null)
     {
+        if (rawSource is not null && rawSource.Trim().Equals("tmdb", StringComparison.OrdinalIgnoreCase) && score is { } percent &&
+            !double.IsNaN(percent) && !double.IsInfinity(percent))
+            value = percent;
         if (rawSource is null || value is not { } number || double.IsNaN(number) || double.IsInfinity(number)) return null;
         var raw = rawSource.Trim().ToLowerInvariant();
         (string Source, string Scale)? mapped = raw switch
         {
             "imdb" => (Imdb, Ten),
-            "tmdb" => (Tmdb, number > 10 ? Percent : Ten),
+            "tmdb" => (Tmdb, score is not null || number > 10 ? Percent : Ten),
             "trakt" => (Trakt, Percent),
             "tomatoes" => (TomatoesCritic, Percent),
             "popcorn" or "audience" or "tomatoesaudience" => (TomatoesAudience, Percent),

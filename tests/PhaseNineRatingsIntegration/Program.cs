@@ -749,6 +749,15 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs)
     boundary.Mode = "full";
     test = await Send(admin, HttpMethod.Post, "JellyfinMod/Settings/Ratings/Test");
     Assert(test.Body.GetProperty("ok").GetBoolean() && (await Status()).GetProperty("blocker").ValueKind == JsonValueKind.Null, "A passing Test lifts the blocker");
+    // Hard-coded audit, finding 38: an error that only mentions the key (a spent quota) is a provider failure, not a refused key;
+    // before, any error containing "key" blocked fetching until the key was replaced.
+    boundary.Mode = "quotakey";
+    test = await Send(admin, HttpMethod.Post, "JellyfinMod/Settings/Ratings/Test");
+    Assert(test.Body.GetProperty("code").GetString() != "unauthorized" && (await Status()).GetProperty("blocker").ValueKind == JsonValueKind.Null,
+        "An error about the key's quota does not refuse the key", test.Body);
+    boundary.Mode = "full";
+    test = await Send(admin, HttpMethod.Post, "JellyfinMod/Settings/Ratings/Test");
+    Assert(test.Body.GetProperty("ok").GetBoolean() && (await Status()).GetProperty("blocker").ValueKind == JsonValueKind.Null, "A passing Test lifts the blocker");
 
     // ---- 429 with Retry-After: a breaker for the rest of the UTC day at least.
     time.Offset = TimeSpan.FromDays(60);

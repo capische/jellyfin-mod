@@ -137,6 +137,7 @@ internal sealed class Boundary : IAsyncDisposable
             {
                 case "unauthorized": return Results.Json(new { error = "Invalid API key!" }, statusCode: 401);
                 case "errorkey": return Results.Json(new { response = false, error = "Invalid API key!" });
+                case "quotakey": return Results.Json(new { response = false, error = "Daily request limit reached for this key" });
                 case "ratelimited":
                     context.Response.Headers.RetryAfter = "120";
                     return Results.Json(new { error = "API limit reached" }, statusCode: 429);

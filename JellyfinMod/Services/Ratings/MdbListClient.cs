@@ -30,7 +30,7 @@ public sealed record MdbListResult(string Outcome, IReadOnlyList<FetchedRating> 
 /// as the query parameter MDBList expects, so this class never logs a URL; .NET 10's HTTP client logging redacts query
 /// strings, and the integration suite and R8 leak-check every log line.
 /// </summary>
-public sealed class MdbListClient(IHttpClientFactory clients, Func<PluginConfiguration> configuration, ILogger<MdbListClient> logger,
+public sealed partial class MdbListClient(IHttpClientFactory clients, Func<PluginConfiguration> configuration, ILogger<MdbListClient> logger,
     TimeProvider clock, RatingsEndpoint? endpoint = null)
 {
     /// <summary>The title the Test button asks for: TMDB movie 278.</summary>
@@ -96,10 +96,12 @@ public sealed class MdbListClient(IHttpClientFactory clients, Func<PluginConfigu
         if (root.ValueKind != JsonValueKind.Object) return Done(RatingsOutcomes.Malformed, status);
         if (!root.TryGetProperty("ratings", out var ratings) || ratings.ValueKind != JsonValueKind.Array)
         {
-            // An answer with an error field and no ratings: a refused key is named as such; anything else is unknown.
+            // An answer with an error field and no ratings: only an error that calls the key itself invalid is a refused key
+            // (MDBList answers it with 200); any other error about the key, such as a spent quota, is a provider failure that
+            // leaves the key alone (hard-coded audit, finding 38). Anything else is unknown.
             var error = root.TryGetProperty("error", out var message) && message.ValueKind == JsonValueKind.String
                 ? message.GetString() ?? string.Empty : null;
-            if (error is not null && error.Contains("key", StringComparison.OrdinalIgnoreCase)) return Done(RatingsOutcomes.Unauthorized, status);
+            if (error is not null && RefusedKeyPattern().IsMatch(error)) return Done(RatingsOutcomes.Unauthorized, status);
             if (error is not null && error.Contains("not found", StringComparison.OrdinalIgnoreCase)) return Done(RatingsOutcomes.NotFound, status);
             return Done(RatingsOutcomes.Malformed, status);
         }
@@ -117,10 +119,10 @@ public sealed class MdbListClient(IHttpClientFactory clients, Func<PluginConfigu
             // "N/A") is absent, which is not malformed.
             if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("source", out var name) || name.ValueKind != JsonValueKind.String)
                 return Done(RatingsOutcomes.Malformed, status);
-            if (!TryNumber(item, "value", out var value) || !TryNumber(item, "score", out _) || !TryVotes(item, out var votes))
+            if (!TryNumber(item, "value", out var value) || !TryNumber(item, "score", out var score) || !TryVotes(item, out var votes))
                 return Done(RatingsOutcomes.Malformed, status);
             var source = name.GetString();
-            if (RatingSources.FromMdbList(source, value, votes) is not { } mapped) continue;
+            if (RatingSources.FromMdbList(source, value, votes, score) is not { } mapped) continue;
             var rawUrl = item.TryGetProperty("url", out var url) && url.ValueKind == JsonValueKind.String ? url.GetString() : null;
             // Even a title-shaped path must not echo the credential. Escaped characters are rejected by the allowlist.
             var safeUrl = rawUrl is not null && !rawUrl.Contains(apiKey, StringComparison.OrdinalIgnoreCase)
@@ -133,6 +135,10 @@ public sealed class MdbListClient(IHttpClientFactory clients, Func<PluginConfigu
     }
 
     /// <summary>Reads an optional number: absent, null, "" or "N/A" is no value; a number or numeric text is read; anything else is malformed.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\b(?:invalid|wrong|incorrect|unknown|expired|revoked)\b[^.!]*\b(?:api[ _-]?)?key\b|\bkey\b[^.!]*\b(?:invalid|wrong|incorrect|unknown|expired|revoked)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex RefusedKeyPattern();
+
     private static bool TryNumber(JsonElement item, string property, out double? value)
     {
         value = null;
