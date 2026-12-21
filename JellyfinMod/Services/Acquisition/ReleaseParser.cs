@@ -660,14 +660,18 @@ public static partial class ReleaseParser
         var parts = new List<string>();
         if (name is not null) parts.Add(name);
         if (atmos) parts.Add("Atmos");
-        return (parts.Count == 0 ? null : string.Join(' ', parts), at?.Index ?? -1, at is null ? -1 : at.Index + at.Length);
+        // The end is the format's own name, before a layout written onto it (DDP5.1, EAC3.5.1), so the layout is read after the
+        // name and a digit of the name (AC3, EAC3) is never taken for the layout's (Astra re-review 3, P3 8).
+        return (parts.Count == 0 ? null : string.Join(' ', parts), at?.Index ?? -1,
+            at is null ? -1 : at.Groups["layout"] is { Success: true } layout ? layout.Index : at.Index + at.Length);
     }
 
     /// <summary>
     /// The channel layout of the audio track kept, read within that track's own description (hard-coded audit, finding 20): from
     /// its format to the next track (a <c>+</c>, <c>|</c>, <c>,</c> or <c>/</c>, or another format), so "TrueHD Atmos + AAC 2.0"
-    /// gives TrueHD no layout rather than the AAC track's. A layout may be written <c>5.1</c> or <c>5 1</c>. With no format named,
-    /// the name's first <c>N.M</c> layout.
+    /// gives TrueHD no layout rather than the AAC track's. A layout may be written <c>5.1</c> or <c>5 1</c>, and is read after the
+    /// format's own name (<paramref name="audioEnd"/>), so the 3 of AC3 is no part of it. With no format named, the name's first
+    /// <c>N.M</c> layout.
     /// </summary>
     private static string? Channels(string title, int audioIndex, int audioEnd)
     {
@@ -675,7 +679,7 @@ public static partial class ReleaseParser
         var end = title.IndexOfAny(['+', '|', ',', '/'], audioEnd) is var separator and >= 0 ? separator : title.Length;
         foreach (var format in new[] { TrueHdPattern(), DtsHdPattern(), DtsXPattern(), DtsPattern(), DdpPattern(), DdPattern(), AacPattern(), FlacPattern(), OpusPattern() })
             if (format.Match(title, audioEnd) is { Success: true } next && next.Index < end && next.Index >= audioEnd) end = next.Index;
-        var unit = title[audioIndex..end];
+        var unit = title[audioEnd..end];
         return TrackChannelsPattern().Match(unit) is { Success: true } own ? Layout(own) : null;
 
         static string Layout(Match match) => match.Groups["count"].Value.Replace(' ', '.');
@@ -776,11 +780,11 @@ public static partial class ReleaseParser
     private static partial Regex DtsXPattern();
     [GeneratedRegex(B + @"dts" + E, RegexOptions.IgnoreCase)]
     private static partial Regex DtsPattern();
-    [GeneratedRegex(B + @"(?:ddp|dd\+|e-?ac-?3)(?:[ .]?\d[ .]\d)?" + E, RegexOptions.IgnoreCase)]
+    [GeneratedRegex(B + @"(?:ddp|dd\+|e-?ac-?3)(?<layout>[ .]?\d[ .]\d)?" + E, RegexOptions.IgnoreCase)]
     private static partial Regex DdpPattern();
-    [GeneratedRegex(B + @"(?:dd(?:[ .]?\d[ .]\d)|ac-?3)" + E, RegexOptions.IgnoreCase)]
+    [GeneratedRegex(B + @"(?:dd(?<layout>[ .]?\d[ .]\d)|ac-?3)" + E, RegexOptions.IgnoreCase)]
     private static partial Regex DdPattern();
-    [GeneratedRegex(B + @"aac(?:[ .]?\d[ .]\d)?" + E, RegexOptions.IgnoreCase)]
+    [GeneratedRegex(B + @"aac(?<layout>[ .]?\d[ .]\d)?" + E, RegexOptions.IgnoreCase)]
     private static partial Regex AacPattern();
     [GeneratedRegex(B + @"flac" + E, RegexOptions.IgnoreCase)]
     private static partial Regex FlacPattern();
