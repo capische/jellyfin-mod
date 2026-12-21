@@ -40,7 +40,14 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
     /// <summary>The cast pictures prepared per title: about the first row of Cast on a TV.</summary>
     private const int People = 8;
 
-    private readonly Channel<Guid> pending = Channel.CreateUnbounded<Guid>(new() { SingleReader = true });
+    /// <summary>
+    /// How many titles wait for the worker at most (Astra review, finding 9): a library-wide image refresh beyond that is left to the
+    /// daily <see cref="TitlePicturesTask"/>, which makes whatever is missing.
+    /// </summary>
+    private const int MaxPending = 1000;
+
+    // Full: TryWrite says false (the default Wait mode), so the id's reservation is released and nothing waits.
+    private readonly Channel<Guid> pending = Channel.CreateBounded<Guid>(new BoundedChannelOptions(MaxPending) { SingleReader = true });
     private readonly ConcurrentDictionary<Guid, byte> queued = new();
     private readonly SemaphoreSlim one = new(1, 1);
     private CancellationTokenSource? stopping;
@@ -63,8 +70,10 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
     public Task StartAsync(CancellationToken cancellationToken)
     {
         stopping = new CancellationTokenSource();
+        // Taken now: StopAsync clears the field, maybe before the worker first runs (Astra review, finding 14).
+        var token = stopping.Token;
         library.ItemUpdated += OnItemUpdated;
-        worker = Task.Run(() => ProcessAsync(stopping.Token), CancellationToken.None);
+        worker = Task.Run(() => ProcessAsync(token), CancellationToken.None);
         return Task.CompletedTask;
     }
 
@@ -94,7 +103,7 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
     {
         if ((eventArgs.UpdateReason & ItemUpdateType.ImageUpdate) == 0) return;
         if (eventArgs.Item is not (Movie or Series or Episode) || eventArgs.Item.IsVirtualItem) return;
-        if (queued.TryAdd(eventArgs.Item.Id, 0)) pending.Writer.TryWrite(eventArgs.Item.Id);
+        if (queued.TryAdd(eventArgs.Item.Id, 0) && !pending.Writer.TryWrite(eventArgs.Item.Id)) queued.TryRemove(eventArgs.Item.Id, out _);
     }
 
     private async Task ProcessAsync(CancellationToken cancellationToken)
@@ -110,13 +119,15 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
                     if (library.GetItemById(id) is { } item && await PrepareAsync(item, false, cancellationToken).ConfigureAwait(false) is > 0 and var made)
                         logger.LogDebug("JellyfinMod prepared {Count} pictures of {Name}", made, item.Name);
                 }
-                catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
+                // Only the service's own stop ends the worker (Astra review, finding 9): one picture's failure, a cancelled one's
+                // included, costs only that title.
+                catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && cancellationToken.IsCancellationRequested))
                 {
                     logger.LogDebug(error, "JellyfinMod could not prepare the pictures of {Id}; the page makes them when asked", id);
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
     }
@@ -184,23 +195,23 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
             PercentPlayed = 0,
             SupportedOutputFormats = BrowserFormats
         };
-        TimeSpan took;
         await one.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var watch = Stopwatch.StartNew();
             await images.ProcessImage(options).ConfigureAwait(false);
-            took = watch.Elapsed;
+            var took = watch.Elapsed;
+            if (took <= Hit) return false;
+            // Low priority: idle as long as the picture took, so the server's own work and a page's requests come first. The pause is
+            // held inside the shared turn (Astra review, finding 8), so the import's worker and the daily pass share one budget
+            // instead of encoding by turns while the other rests.
+            await Task.Delay(took, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         finally
         {
             one.Release();
         }
-
-        if (took <= Hit) return false;
-        // Low priority: idle as long as the picture took, so the server's own work and a page's requests come first.
-        await Task.Delay(took, cancellationToken).ConfigureAwait(false);
-        return true;
     }
 
     private readonly record struct Size(int Quality, int? MaxWidth = null, int? FillWidth = null, int? FillHeight = null);
