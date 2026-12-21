@@ -25,8 +25,9 @@ namespace JellyfinMod.Services.Import;
 /// message per <see cref="Interval"/>, the poll's own pace, and the last state always goes out. The message is Jellyfin's
 /// <c>RefreshProgress</c> with string values only, which stock clients read as the refresh of an item nobody has
 /// (<see cref="NoItem"/>) and ignore; the queue is the JSON in <see cref="QueueKey"/>, or <see cref="Private"/> when the
-/// administrator made the queue private after it was sent. The client reads the queue once when it opens and again after its
-/// socket reconnects, and falls back to polling while the socket is closed or the plugin is older.
+/// administrator made the queue private. Every connection is sent the queue as it stands once, when it is first seen, private
+/// or not. The client reads the queue once when it opens and again after its socket reconnects, and falls back to polling while
+/// the socket is closed or the plugin is older.
 /// </summary>
 public sealed class QueuePush(
     IServiceScopeFactory scopes,
@@ -55,7 +56,7 @@ public sealed class QueuePush(
     /// <summary>The message value that carries the queue's JSON.</summary>
     public const string QueueKey = "JellyfinModQueue";
 
-    /// <summary>The <see cref="QueueKey"/> value when the user may no longer see the queue: the client reads it once and gets 403.</summary>
+    /// <summary>The <see cref="QueueKey"/> value when the user may not see the queue: the client hides the rows as a 403 would.</summary>
     public const string Private = "private";
 
     /// <summary>The item id the message names: none, so stock clients' refresh indicators never match it.</summary>
@@ -189,13 +190,10 @@ public sealed class QueuePush(
             Sent last;
             bool known;
             lock (_sent) known = _sent.TryGetValue(connection, out last);
-            // Never sent: a private queue needs no message (the client's own read says so). Sent before: a change goes out at once,
-            // a seeding copy's counters that moved only with a refresh.
-            if (known ? last.Compare == compare && !(refresh && last.Counters != counters) : result is null)
-            {
-                if (!known) lock (_sent) _sent[connection] = new(compare, counters);
-                continue;
-            }
+            // Never sent: the queue as it is now, a private one too, so a page that read the rows before the queue turned private
+            // learns it from its first push (Astra re-review of the web, P1 3). Sent before: a change goes out at once, a seeding
+            // copy's counters that moved only with a refresh.
+            if (known && last.Compare == compare && !(refresh && last.Counters != counters)) continue;
 
             var data = new Dictionary<string, string> { ["ItemId"] = NoItem, ["Progress"] = "100", [QueueKey] = json };
             try
