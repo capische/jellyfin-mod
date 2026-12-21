@@ -401,7 +401,7 @@ public static class PlaceholderItems
                 library.GetItemById(libraryId) is not CollectionFolder { CollectionType: CollectionType.tvshows } folder)
                 return 0;
             var fileFolder = Path.GetDirectoryName(mediaPath);
-            var seriesFolder = fileFolder is not null && Path.GetFileName(fileFolder).StartsWith("Season ", StringComparison.OrdinalIgnoreCase)
+            var seriesFolder = fileFolder is not null && JellyfinMod.Services.Import.SeriesFolders.IsSeasonFolder(fileFolder)
                 ? Path.GetDirectoryName(fileFolder) : fileFolder;
             var series = seriesFolder is null ? null : library.FindByPath(seriesFolder, true) as Series;
             series ??= library.GetItemList(new InternalItemsQuery

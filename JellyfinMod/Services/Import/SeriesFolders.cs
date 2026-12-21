@@ -1,3 +1,5 @@
+using Emby.Naming.Common;
+using Emby.Naming.TV;
 using JellyfinMod.Data;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
@@ -55,8 +57,7 @@ internal static class SeriesFolders
             {
                 var parent = Path.GetDirectoryName(media);
                 var name = parent is null ? null : Path.GetFileName(parent);
-                folder = name is not null && (name.StartsWith("Season ", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, "Specials", StringComparison.OrdinalIgnoreCase)) ? Path.GetDirectoryName(parent) : parent;
+                folder = parent is not null && IsSeasonFolder(parent) ? Path.GetDirectoryName(parent) : parent;
             }
 
             if (InsideRoots(files, folder, roots) is { } canonical) return canonical;
@@ -108,21 +109,24 @@ internal static class SeriesFolders
     }
 
     /// <summary>
-    /// The first folder directly in one of <paramref name="roots"/> whose name carries the title's TMDB tag
-    /// (<c>[tmdbid-N]</c>, the shape of every folder the import and the placeholders make), and that is a real folder, not a
-    /// link; null when there is none (P1.FU26).
+    /// The one folder directly in one of <paramref name="roots"/> whose name carries the title's TMDB id as a provider tag in
+    /// any form Jellyfin reads (<c>[tmdbid-N]</c>, the shape of every folder the import and the placeholders make, or
+    /// <c>{tmdb-N}</c>; hard-coded audit, finding 28), and that is a real folder, not a link. Null when there is none, or when
+    /// several folders carry the id and which one is the title's cannot be told (P1.FU26).
     /// </summary>
     public static string? TitleFolderByTmdbId(UnixFileInspector files, IReadOnlyList<string> roots, int tmdbId)
     {
-        var tag = "[tmdbid-" + tmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]";
+        string? found = null;
         foreach (var root in roots)
         {
             try
             {
-                foreach (var folder in Directory.EnumerateDirectories(root, "*" + tag + "*"))
+                foreach (var folder in Directory.EnumerateDirectories(root))
                 {
-                    if (!Path.GetFileName(folder).Contains(tag, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (files.TryCanonicalize(folder, out var canonical) && canonical == folder) return folder;
+                    if (ImportNaming.FolderTmdbId(Path.GetFileName(folder)) != tmdbId) continue;
+                    if (!files.TryCanonicalize(folder, out var canonical) || canonical != folder) continue;
+                    if (found is not null) return null;
+                    found = folder;
                 }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -131,8 +135,24 @@ internal static class SeriesFolders
             }
         }
 
-        return null;
+        return found;
     }
+
+    /// <summary>
+    /// Whether a folder is a season folder as Jellyfin's own season resolver reads one (<c>Season 03</c>, <c>S03</c>,
+    /// <c>Season.03</c>, <c>Staffel 3</c>, <c>Specials</c>; hard-coded audit, finding 27), with its season number.
+    /// </summary>
+    public static int? SeasonOfFolder(string folder)
+    {
+        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
+        if (JellyfinNaming.AllExtrasTypesFolderNames.ContainsKey(name)) return null;
+        var parsed = SeasonPathParser.Parse(folder, Path.GetFileName(Path.GetDirectoryName(folder)), true, false);
+        return parsed is { Success: true, IsSeasonFolder: true } ? parsed.SeasonNumber : null;
+    }
+
+    public static bool IsSeasonFolder(string folder) => SeasonOfFolder(folder) is not null;
+
+    private static readonly NamingOptions JellyfinNaming = new();
 
     /// <summary>The canonical folder when it lies inside one of the roots and is not a root itself; otherwise null.</summary>
     private static string? InsideRoots(UnixFileInspector files, string? folder, IReadOnlyList<string> roots) =>
@@ -142,23 +162,17 @@ internal static class SeriesFolders
             ? canonical
             : null;
 
-    /// <summary>The series' existing folder for a season (<c>Season 3</c>, <c>Season 03</c>, <c>Specials</c>), or null.</summary>
+    /// <summary>
+    /// The series' existing folder for a season, named in any way Jellyfin reads as that season (<c>Season 3</c>,
+    /// <c>Season 03</c>, <c>S03</c>, <c>Specials</c>), or null.
+    /// </summary>
     public static string? ExistingSeasonFolder(string seriesFolder, int season)
     {
         try
         {
             if (!Directory.Exists(seriesFolder)) return null;
-            return Directory.EnumerateDirectories(seriesFolder).FirstOrDefault(directory =>
-            {
-                var name = Path.GetFileName(directory);
-                return season == 0
-                    ? string.Equals(name, "Specials", StringComparison.OrdinalIgnoreCase) ||
-                      string.Equals(name, "Season 0", StringComparison.OrdinalIgnoreCase) ||
-                      string.Equals(name, "Season 00", StringComparison.OrdinalIgnoreCase)
-                    : name.StartsWith("Season ", StringComparison.OrdinalIgnoreCase) &&
-                      int.TryParse(name[7..].Trim(), System.Globalization.NumberStyles.None,
-                          System.Globalization.CultureInfo.InvariantCulture, out var number) && number == season;
-            });
+            return Directory.EnumerateDirectories(seriesFolder).Order(StringComparer.Ordinal)
+                .FirstOrDefault(directory => SeasonOfFolder(directory) == season);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {

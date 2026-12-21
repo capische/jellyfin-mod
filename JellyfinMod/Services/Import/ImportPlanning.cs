@@ -1,3 +1,5 @@
+using Emby.Naming.Common;
+using Emby.Naming.Video;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -205,16 +207,20 @@ public static partial class ImportFileSelector
 
     /// <summary>
     /// Maps a completed pack's video files to the episodes it claimed by their names, and a season folder when the file name
-    /// carries only an episode number. Samples, trailers and extras, and files under a tenth of the largest video, are
-    /// ignored silently; specials, other seasons, unclaimed episodes, multi-episode and unnumbered files are skipped and
-    /// named. Two files of one episode keep the larger and skip the other.
+    /// carries only an episode number. Each file's episode is read first (hard-coded audit, findings 6 and 7): a file numbered
+    /// as a claimed episode is that episode's candidate whatever its size, and an extras word in its name
+    /// (<c>S02E04.The.Trailer</c>) makes it an extra only when it is also small (under a tenth of the pack's largest video), as a
+    /// sample is; an extras folder always does. Within one episode, a file under a tenth of another is that episode's sample and
+    /// is dropped; two files of comparable size are two versions the pack does not explain, so both are skipped as duplicates.
+    /// Files that are not a claimed episode are ignored silently when they are extras or under a tenth of the largest video;
+    /// specials, other seasons, unclaimed episodes, multi-episode and unnumbered files are skipped and named.
     /// </summary>
     public static PackMapping MapPack(ClientTorrentStatus torrent, string videoExtensions, IReadOnlySet<(int Season, int Episode)> claimed)
     {
         var allowed = videoExtensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(extension => extension.TrimStart('.').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
         var wanted = torrent.Files.Where(file => file.Wanted).ToArray();
-        var videos = wanted.Where(file => allowed.Contains(Extension(file.Name)) && !IsExtra(file.Name, torrent.Name)).ToArray();
+        var videos = wanted.Where(file => allowed.Contains(Extension(file.Name)) && !InExtrasFolder(file.Name, torrent.Name)).ToArray();
         if (videos.Length == 0)
         {
             var archive = wanted.Any(file => ImportDefaults.ArchiveExtensions.Contains(Extension(file.Name)) || RarPartPattern().IsMatch(file.Name));
@@ -225,9 +231,9 @@ public static partial class ImportFileSelector
 
         var floor = videos.Max(file => file.Length) / 10;
         var claimedSeasons = claimed.Select(item => item.Season).ToHashSet();
-        var files = new Dictionary<(int, int), ClientTorrentFile>();
+        var candidates = new Dictionary<(int, int), List<ClientTorrentFile>>();
         var skipped = new List<(string, string)>();
-        foreach (var file in videos.Where(file => file.Length >= floor).OrderByDescending(file => file.Length))
+        foreach (var file in videos.OrderByDescending(file => file.Length))
         {
             var (season, episodes) = Numbering(file.Name);
             string? reason = season is null || episodes.Count == 0 ? "unnumbered"
@@ -235,10 +241,23 @@ public static partial class ImportFileSelector
                 : episodes.Count > 1 ? "multi_episode"
                 : !claimedSeasons.Contains(season.Value) ? "other_season"
                 : !claimed.Contains((season.Value, episodes[0])) ? "not_claimed"
-                : files.ContainsKey((season.Value, episodes[0])) ? "duplicate"
                 : null;
-            if (reason is null) files[(season!.Value, episodes[0])] = file;
-            else skipped.Add((file.Name, reason));
+            if (reason is null && !(file.Length < floor && IsExtra(file.Name, torrent.Name)))
+            {
+                if (!candidates.TryGetValue((season!.Value, episodes[0]), out var list)) candidates[(season.Value, episodes[0])] = list = [];
+                list.Add(file);
+            }
+            // An extra by its name, or a small file, that is no claimed episode is not worth naming.
+            else if (reason is not null && file.Length >= floor && !IsExtra(file.Name, torrent.Name)) skipped.Add((file.Name, reason));
+        }
+
+        var files = new Dictionary<(int, int), ClientTorrentFile>();
+        foreach (var (key, list) in candidates)
+        {
+            // Largest first: the episode's own samples (under a tenth of the largest) drop out; what is left must be one file.
+            var kept = list.Where(file => file.Length >= list[0].Length / 10).ToList();
+            if (kept.Count == 1) files[key] = kept[0];
+            else foreach (var file in kept) skipped.Add((file.Name, "duplicate"));
         }
 
         return new(files, skipped, null, null);
@@ -248,11 +267,13 @@ public static partial class ImportFileSelector
     /// A file's season and episodes: from its own name, else from a folder's; a name with only an episode number
     /// (<c>E03</c>, <c>Episode 3</c>, <c>03 - Title</c>) takes its season from the nearest season folder.
     /// </summary>
-    private static (int? Season, IReadOnlyList<int> Episodes) Numbering(string name)
+    internal static (int? Season, IReadOnlyList<int> Episodes) Numbering(string name)
     {
         var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var own = ReleaseParser.Parse(Path.GetFileNameWithoutExtension(segments[^1]));
-        if (own.SeasonNumber is not null && own.EpisodeNumbers.Count > 0) return (own.SeasonNumber, own.EpisodeNumbers);
+        // A name whose numbering cannot be read as one season's episodes (S01E01-S02E03) stays unresolved: its season with no
+        // episode, never a folder's guess (hard-coded audit, finding 4).
+        if (own.SeasonNumber is not null && (own.EpisodeNumbers.Count > 0 || !own.SeasonPack)) return (own.SeasonNumber, own.EpisodeNumbers);
         int? folderSeason = null;
         for (var index = segments.Length - 2; index >= 0 && folderSeason is null; index--)
         {
@@ -292,17 +313,29 @@ public static partial class ImportFileSelector
     /// </summary>
     private static bool IsExtra(string name, string torrentName)
     {
+        if (InExtrasFolder(name, torrentName)) return true;
         var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length > 2 && segments[1..^1].Any(segment => ExtraFolderPattern().IsMatch(segment))) return true;
-        if (segments.Length == 2 && ExtraFolderPattern().IsMatch(segments[0]) && segments[0] != torrentName) return true;
         var file = Path.GetFileNameWithoutExtension(segments[^1]);
         return ExtraPattern().Matches(file).Any(match => !ExtraPattern().Matches(torrentName)
             .Any(title => string.Equals(title.Groups[2].Value, match.Groups[2].Value, StringComparison.OrdinalIgnoreCase)));
     }
 
+    /// <summary>An extra by where it is: below an extras folder of the torrent, whatever its name.</summary>
+    private static bool InExtrasFolder(string name, string torrentName)
+    {
+        var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length > 2 && segments[1..^1].Any(segment => ExtraFolderPattern().IsMatch(segment))) return true;
+        return segments.Length == 2 && ExtraFolderPattern().IsMatch(segments[0]) && segments[0] != torrentName;
+    }
+
     private static bool MatchesEpisode(string name, Episode episode)
     {
-        // The file name decides; its folders are consulted only when the file name carries no numbering.
+        // The file name decides, with a season folder when the name has only an episode number (Season 02/03 - Title.mkv), as a
+        // pack's files are read (hard-coded audit, finding 30); other folders are consulted only when the file name carries no
+        // numbering at all.
+        var (season, episodes) = Numbering(name);
+        if (season is not null)
+            return season == episode.SeasonNumber && episodes.Count == 1 && episodes[0] == episode.EpisodeNumber;
         var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
         for (var index = segments.Length - 1; index >= 0; index--)
         {
@@ -324,17 +357,20 @@ public static partial class ImportFileSelector
     [GeneratedRegex(@"\.r\d{2}$", RegexOptions.IgnoreCase)]
     private static partial Regex RarPartPattern();
 
-    [GeneratedRegex(@"^(?:.*?[\s._\-])??(?:E|Ep|Episode)[\s._\-]?(?<episode>\d{1,3})(?![0-9])|^(?<episode>\d{1,3})(?=[\s._\-]|$)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?:.*?[\s._\-])??(?:E|Ep|Episode)[\s._\-]?(?<episode>\d{1,4})(?![0-9])|^(?<episode>\d{1,4})(?=[\s._\-]|$)", RegexOptions.IgnoreCase)]
     private static partial Regex BareEpisodePattern();
 
-    [GeneratedRegex(@"^(?:[\s._]*[-&+~][\s._]*(?:E|Ep|Episode)?[\s._]?|[\s._]*(?:E|Ep|Episode)[\s._]?)(?<episode>\d{1,3})(?=[\s._\-\[(]|$|(?:E|Ep|Episode)[\s._]?\d)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?:[\s._]*[-&+~][\s._]*(?:E|Ep|Episode)?[\s._]?|[\s._]*(?:E|Ep|Episode)[\s._]?)(?<episode>\d{1,4})(?=[\s._\-\[(]|$|(?:E|Ep|Episode)[\s._]?\d)", RegexOptions.IgnoreCase)]
     private static partial Regex BareEpisodeContinuation();
 }
 
 /// <summary>Jellyfin-compatible names for imported files (P5.I1 defaults table).</summary>
 public static partial class ImportNaming
 {
-    private const int MaxNameLength = 180;
+    // A budget in UTF-8 bytes, the unit of the filesystem's 255-byte name limit, leaving room for what a file name adds to a
+    // folder or series name (" S01E01 - label.ext"); hard-coded audit, finding 32.
+    private const int MaxNameBytes = 180;
+    private static readonly NamingOptions JellyfinNaming = new();
 
     /// <summary>The folder name of a new movie or series folder: <c>Title (Year) [tmdbid-N]</c>.</summary>
     public static string TitleFolder(string title, int? year, int tmdbId)
@@ -344,9 +380,11 @@ public static partial class ImportNaming
         var tag = " [tmdbid-" + tmdbId.ToString(CultureInfo.InvariantCulture) + "]";
         // A title that is already such a folder name (an entry made from a library folder before Jellyfin named it) is used
         // as it is, not tagged twice (2026-10-24).
-        if (name.EndsWith(tag, StringComparison.Ordinal)) return Trim(name);
+        // The tag is the folder's identity, so it is kept whole and only the title before it is shortened.
+        var budget = MaxNameBytes - Encoding.UTF8.GetByteCount(tag);
+        if (name.EndsWith(tag, StringComparison.Ordinal)) return Trim(name[..^tag.Length], budget) + tag;
         if (year is { } value) name += " (" + value.ToString(CultureInfo.InvariantCulture) + ")";
-        return Trim(name + tag);
+        return Trim(name, budget) + tag;
     }
 
     /// <summary>
@@ -394,8 +432,9 @@ public static partial class ImportNaming
     /// The first video directly in <paramref name="folder"/> that stops Jellyfin 12 from grouping the folder's videos as
     /// versions of one movie, or null when a new <c>Folder - Label</c> file would be grouped with them (v12.0
     /// <c>VideoListResolver.IsEligibleForMultiVersion</c>): every name must start with the folder name, followed by nothing,
-    /// a <c>-</c>, <c>_</c> or <c>.</c>, or a bracketed label. Extras (<c>-trailer</c> and the like) do not take part. This is
-    /// stricter than Jellyfin, which also strips release words first, so it can only refuse a case Jellyfin would group.
+    /// a <c>-</c>, <c>_</c> or <c>.</c>, or a bracketed label. What is a video and what is an extra (<c>-trailer</c> and the
+    /// like, which do not take part) is Jellyfin's own naming code's answer (hard-coded audit, finding 31). This is stricter
+    /// than Jellyfin, which also strips release words first, so it can only refuse a case Jellyfin would group.
     /// </summary>
     public static string? NonGroupingVideo(string folder, string folderName)
     {
@@ -405,7 +444,8 @@ public static partial class ImportNaming
             foreach (var file in Directory.EnumerateFiles(folder))
             {
                 var name = Path.GetFileNameWithoutExtension(file);
-                if (!VideoExtensionPattern().IsMatch(Path.GetExtension(file)) || ExtraSuffixPattern().IsMatch(name)) continue;
+                if (!VideoResolver.IsVideoFile(file, JellyfinNaming) || ExtraRuleResolver.GetExtraInfo(file, JellyfinNaming, null).ExtraType is not null)
+                    continue;
                 if (!name.StartsWith(folderName, StringComparison.OrdinalIgnoreCase)) return Path.GetFileName(file);
                 var rest = name[folderName.Length..].Trim();
                 if (rest.Length == 0 || rest[0] is '-' or '_' or '.' || rest[0] == '[' && rest.Contains(']', StringComparison.Ordinal))
@@ -425,8 +465,10 @@ public static partial class ImportNaming
     /// <summary>Whether a held episode file's own name reads as exactly this season and episode (one episode, not a range).</summary>
     public static bool IsSingleEpisodeFile(string path, int season, int episode)
     {
-        var parsed = ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path));
-        return parsed.SeasonNumber == season && parsed.EpisodeNumbers.Count == 1 && parsed.EpisodeNumbers[0] == episode;
+        // The file's own name, or its season folder with a name that has only the episode number (hard-coded audit, finding 30).
+        var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var (parsedSeason, episodes) = ImportFileSelector.Numbering(string.Join('/', segments.TakeLast(2)));
+        return parsedSeason == season && episodes.Count == 1 && episodes[0] == episode;
     }
 
     /// <summary>The season folder name.</summary>
@@ -522,13 +564,33 @@ public static partial class ImportNaming
         return Trim(SpacesPattern().Replace(builder.ToString(), " ").Trim().TrimEnd('.', ' '));
     }
 
-    private static string Trim(string value) => value.Length <= MaxNameLength ? value : value[..MaxNameLength].TrimEnd('.', ' ');
+    /// <summary>
+    /// The name cut to <paramref name="budget"/> UTF-8 bytes at a whole character (a letter with its accents, a surrogate pair),
+    /// never inside one.
+    /// </summary>
+    private static string Trim(string value, int budget = MaxNameBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(value) <= budget) return value;
+        var (end, used) = (0, 0);
+        var elements = StringInfo.GetTextElementEnumerator(value);
+        while (elements.MoveNext())
+        {
+            var size = Encoding.UTF8.GetByteCount(elements.GetTextElement());
+            if (used + size > budget) break;
+            used += size;
+            end = elements.ElementIndex + elements.GetTextElement().Length;
+        }
 
-    [GeneratedRegex(@"^\.(mkv|mp4|m4v|avi|mov|wmv|ts|m2ts|webm|mpg|mpeg|flv|iso|vob|ogv|3gp|divx|xvid|rmvb|strm)$", RegexOptions.IgnoreCase)]
-    private static partial Regex VideoExtensionPattern();
+        return value[..end].TrimEnd('.', ' ');
+    }
 
-    [GeneratedRegex(@"(^|[-_. ])(trailer|sample|featurette|behindthescenes|deleted|deletedscene|interview|scene|short|clip|other|extra|teaser)$", RegexOptions.IgnoreCase)]
-    private static partial Regex ExtraSuffixPattern();
+    /// <summary>The TMDB id a library folder name carries as a provider tag (<c>[tmdbid-841]</c>, <c>{tmdb-841}</c>), or null.</summary>
+    public static int? FolderTmdbId(string folderName) =>
+        FolderTmdbTagPattern().Match(folderName) is { Success: true } match &&
+        int.TryParse(match.Groups["id"].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var id) ? id : null;
+
+    [GeneratedRegex(@"[\[{]tmdb(?:id)?[-=](?<id>[0-9]+)[\]}]", RegexOptions.IgnoreCase)]
+    private static partial Regex FolderTmdbTagPattern();
 
     private static string StripProviderTag(string folderName) => ProviderTagPattern().Replace(folderName, string.Empty).Trim();
 

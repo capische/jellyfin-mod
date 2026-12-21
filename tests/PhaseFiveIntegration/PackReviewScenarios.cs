@@ -70,6 +70,7 @@ internal static class PackReviewScenarios
             Show("multi", 240, "Multi Show", (1, 1), (1, 2), (2, 1), (2, 2));
             Show("rmv", 250, "Remove Show", (1, 1), (1, 2), (1, 3));
             Show("race", 260, "Race Show", (1, 1), (1, 2));
+            Show("short", 9270, "Short Show", (1, 1), (1, 2), (1, 3));
             await database.SaveChangesAsync();
         }
 
@@ -716,6 +717,28 @@ internal static class PackReviewScenarios
                 "The removed acquire holds nothing");
 
         world.Native.EpisodeTmdbId = null;
+
+        // ---------------- Hard-coded audit, findings 6 and 7: a pack's files are read by their numbering first. A short episode
+        // (under a tenth of the feature-length first) and an episode whose title holds the word "Trailer" are episodes; only the
+        // first episode's own small sample drops out. Before, both were left out silently and failed as missing from the pack.
+        var shortName = "Short.Show.S01.1080p.WEB-DL-GRP";
+        var shortPack = TorrentFixture.Multi(shortName, ("Short.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size * 10),
+            ("Short.Show.S01E02.1080p.WEB-DL-GRP.mkv", Size / 2), ("Short.Show.S01E03.The.Trailer.1080p.WEB-DL-GRP.mkv", Size * 8),
+            ("Short.Show.S01E01.sample.mkv", Size / 50));
+        torznab.Torrents["shortpack"] = shortPack.Bytes;
+        transmission.Register(shortPack);
+        lock (torznab.MovieItems)
+            torznab.TvItems.Add(new(shortName, "guid-shortpack", torznab.Download("shortpack"), Size * 19, 25, new() { ["tvdbid"] = "9370" }));
+        var shortId = await GrabPackAsync("short", "scope=season&seasonNumber=1", shortName, null, "fill");
+        transmission.Progress(shortPack.InfoHash, 1.0);
+        await SettleAsync(shortId, 3, "Every import of the Short Show pack is final");
+        var shortChildren = (await ChildrenAsync(shortId)).ToDictionary(child => child.EpisodeId!.Value);
+        var shortFolder = Path.Combine(world.Tv.Location, "Short Show (2022) [tmdbid-9270]", "Season 01");
+        Assert(Enumerable.Range(1, 3).All(number => shortChildren[ids[$"shorts1e{number}"]] is { State: ImportStates.Completed } child &&
+                child.DestinationPath == Path.Combine(shortFolder, $"Short Show (2022) S01E0{number}.mkv")) &&
+            shortChildren[ids["shorts1e1"]].SourceLocalPath?.EndsWith("Short.Show.S01E01.1080p.WEB-DL-GRP.mkv", StringComparison.Ordinal) == true,
+            "The short episode and the episode titled The Trailer are imported, the first episode from its full file, not its sample: " +
+            string.Join(" | ", shortChildren.Values.Select(child => $"{child.State} {child.Reason} {child.SourceLocalPath} {child.DestinationPath}")));
     }
 
     private static void Assert(bool condition, string message) => Phase5.Assert(condition, message);

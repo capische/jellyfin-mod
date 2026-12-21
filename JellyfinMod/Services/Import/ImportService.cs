@@ -1181,7 +1181,10 @@ public sealed class ImportService(
             return DestinationPlan.Blocked(ImportReasons.LibraryRootMissing, "The target library has no readable folder.");
         var sourceMount = mounts.ReadMountTable();
         var sourceIdentity = sourceMount.Capture(source.CanonicalPath);
-        var sameMountRoots = roots.Where(root => SameMount(sourceMount, sourceIdentity, root, source)).ToArray();
+        // Roots on the download's mount, in the library's order, the ones this server can create a folder in first: a readable
+        // but read-only first root never blocks an import a later root takes (hard-coded audit, finding 29).
+        var sameMountRoots = roots.Where(root => SameMount(sourceMount, sourceIdentity, root, source))
+            .OrderBy(root => files.CanCreateIn(root) ? 0 : 1).ToArray();
         var extension = ImportFileSelector.Extension(source.CanonicalPath);
         if (extension.Length == 0) extension = "mkv";
 
