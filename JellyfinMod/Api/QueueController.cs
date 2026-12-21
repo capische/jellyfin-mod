@@ -233,7 +233,7 @@ public sealed class QueueController(
                     .Where(mapping => mapping.DownloadClientId == client.Id).ToListAsync(cancellationToken);
                 // Every path the removal deletes, resolved through every symbolic link: an alias in the download folder that
                 // points into a library must not let the client delete library media (whole-review P1 9).
-                var dataPaths = ImportPaths.ResolveTorrentData(torrent, mappings, client, files);
+                var dataPaths = ImportPaths.ResolveTorrentData(torrent, mappings, client, files, deleting: request.DeleteFiles);
                 var verified = dataPaths is null ? null : TorrentDataRemoval.Inspect(dataPaths, files);
                 if (dataPaths is null || verified is null || dataPaths.Any(data => InsideLibrary(data.Path)) || verified.Any(file => InsideLibrary(file.Path)))
                     return Refuse(409, request.DeleteFiles ? DeleteNotAllowed : SeedReleaseReasons.SeedingInsideLibrary,

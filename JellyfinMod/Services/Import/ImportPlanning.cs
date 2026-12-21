@@ -67,15 +67,18 @@ public static class ImportPaths
     /// something is there. Null, which must refuse the deletion, when a place cannot be mapped or resolved, or when a file
     /// the client holds bytes of is found nowhere (whole-review P1 5 and P1 9; hard-coded audit, finding 1). A place this server
     /// cannot map refuses even when a file of the same name lies at a mapped one (Astra re-review, P1 1): that file need not be
-    /// the client's, whose data may be in the unmapped place, unchecked. Only a finished torrent with no client error is past its
-    /// incomplete folder, which the client leaves for the download directory as the torrent completes.
+    /// the client's, whose data may be in the unmapped place, unchecked. When the client is to delete the data
+    /// (<paramref name="deleting"/>), every place must map, a finished torrent's too: Transmission reports a torrent complete before
+    /// it has moved its files out of the incomplete folder, and its answers name no place the data is in now, so completion proves
+    /// nothing about where the data is (Astra re-review 3, P1 1). A read that deletes nothing (the seed release, a removal that keeps
+    /// the files) still takes a finished torrent with no client error as past its incomplete folder.
     /// </summary>
     public static IReadOnlyList<TorrentDataPath>? ResolveTorrentData(ClientTorrentStatus torrent, IEnumerable<DownloadClientPathMapping> mappings,
-        AcquisitionDownloadClient client, UnixFileInspector files)
+        AcquisitionDownloadClient client, UnixFileInspector files, bool deleting)
     {
         var mappingList = mappings as IReadOnlyCollection<DownloadClientPathMapping> ?? mappings.ToArray();
         var result = new List<TorrentDataPath>(torrent.Files.Count);
-        var settled = torrent.Complete && !torrent.HasClientError;
+        var settled = !deleting && torrent.Complete && !torrent.HasClientError;
         foreach (var file in torrent.Files)
         {
             var depth = file.Name.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
@@ -87,7 +90,8 @@ public static class ImportPaths
                 var localPath = Normalize(locations[index]) is { } clientPath ? Map(clientPath, mappingList, client) : null;
                 if (localPath is null)
                 {
-                    // The final path must map, and so must every other place the data can be while the torrent is unfinished.
+                    // The final path must map, and so must every other place the data can be, unless nothing is deleted and the
+                    // torrent is past its incomplete folder.
                     if (index == 0 || !settled) return null;
                     unmapped = true;
                     continue;

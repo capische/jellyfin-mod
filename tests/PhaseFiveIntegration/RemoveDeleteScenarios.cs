@@ -354,6 +354,25 @@ internal static partial class Phase5
         Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(unmappedInc) && File.Exists(decoyInc) &&
             transmission.RemoveDeletedData.Count == incDeletesBefore,
             "The refused removal kept the torrent, the partial file in the unmapped folder and the unrelated file");
+
+        // Astra re-review 3, P1 1: Transmission reports a torrent complete before it has moved its files out of the incomplete
+        // folder. Finished but not yet moved, the file is still in the folder this server cannot map, under its own name, and the
+        // unrelated file is at the final path. Before, completion was taken to mean the data had left the incomplete folder, and
+        // the client was asked to delete the unchecked file.
+        var heldFileInc = heldInc.Files[0];
+        var partialBytesInc = heldFileInc.Completed;
+        heldFileInc.Completed = heldFileInc.Length;
+        var finishedInc = transmission.DataPath(heldInc, heldFileInc);
+        File.Move(unmappedInc, finishedInc);
+        Assert(finishedInc != unmappedInc && finishedInc.StartsWith(Path.GetDirectoryName(unmappedInc)! + "/", StringComparison.Ordinal),
+            "The finished file is still in the unmapped incomplete folder, under its own name: " + finishedInc);
+        await ExpectAsync(admin.SendAsync(Remove(waitingInc.Id, new { removeFromClient = true, deleteFiles = true })), 409, "delete_not_allowed",
+            "A finished torrent whose incomplete folder this server cannot map is never deleted");
+        Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(finishedInc) && File.Exists(decoyInc) &&
+            transmission.RemoveDeletedData.Count == incDeletesBefore,
+            "The refused removal kept the torrent, the finished file in the unmapped folder and the unrelated file");
+        File.Move(finishedInc, unmappedInc);
+        heldFileInc.Completed = partialBytesInc;
         File.Delete(decoyInc);
 
         // Back in the mapped incomplete folder with no other name, the client deletes the partial file where it is.

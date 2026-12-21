@@ -377,7 +377,7 @@ public sealed class SeedReleaseService(
         // (whole-review P1 5).
         var mappings = await database.DownloadClientPathMappings.AsNoTracking()
             .Where(mapping => mapping.DownloadClientId == client.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
-        var current = ImportPaths.ResolveTorrentData(torrent, mappings, client, files);
+        var current = ImportPaths.ResolveTorrentData(torrent, mappings, client, files, deleting: false);
         if (IsInsideLibrary(seed.SeedingPath) || current is null || current.Any(data => IsInsideLibrary(data.Path)))
         {
             await BlockAsync(seed, SeedReleaseReasons.SeedingInsideLibrary,
