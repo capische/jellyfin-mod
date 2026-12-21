@@ -224,8 +224,9 @@ public sealed class QueuePush(
     }
 
     /// <summary>
-    /// What the rows are read from, as one string: every queued, open, failed or seeding operation's state and last change, the
-    /// queue settings, and when each client was last read (a read brings new percentages). Cheap: no client call and no row.
+    /// What the rows are read from, as one string: every queued, open or failed operation's state and last change, what each
+    /// seeding copy's row shows apart from its counters, the queue settings, and what each client's latest read shows. Cheap: no
+    /// client call and no row.
     /// </summary>
     private async Task<string> SourcesAsync(ModDbContext database, CancellationToken token)
     {
@@ -236,9 +237,23 @@ public sealed class QueuePush(
                      .Select(grab => new { grab.Id, grab.State, grab.UpdatedAt }).OrderBy(grab => grab.Id).ToListAsync(token).ConfigureAwait(false))
             text.Append(grab.Id).Append(grab.State).Append(grab.UpdatedAt.Ticks).Append(';');
         text.Append('|');
+        // A seeding copy by what its row shows, not by its last change (Astra re-review, P2 8): the seed release records the ratio and
+        // seeding time at every client read, which changes nothing a row shows but the counters, sent with Refresh. Its goals and what
+        // it waits for are read as the row reads them, from the client's latest read where there is one.
         foreach (var seed in await database.SeedReleaseOperations.AsNoTracking().Where(seed => SeedReleaseStates.Open.Contains(seed.State))
-                     .Select(seed => new { seed.Id, seed.State, seed.UpdatedAt }).OrderBy(seed => seed.Id).ToListAsync(token).ConfigureAwait(false))
-            text.Append(seed.Id).Append(seed.State).Append(seed.UpdatedAt.Ticks).Append(';');
+                     .Select(seed => new
+                     {
+                         seed.Id, seed.State, seed.Reason, seed.GoalRatio, seed.GoalSeconds, seed.GoalMetAt, seed.DownloadClientId, seed.InfoHash,
+                         seed.IndexerRatio, seed.IndexerSeconds
+                     })
+                     .OrderBy(seed => seed.Id).ToListAsync(token).ConfigureAwait(false))
+        {
+            var torrent = snapshots.Latest(seed.DownloadClientId)?.Find(seed.InfoHash);
+            var goal = torrent is null ? null : SeedReleaseService.Evaluate(torrent, seed.IndexerRatio, seed.IndexerSeconds, settings);
+            text.Append(seed.Id).Append(seed.State).Append(',').Append(seed.Reason).Append(',').Append(goal?.Ratio ?? seed.GoalRatio).Append(',')
+                .Append(goal?.Seconds ?? seed.GoalSeconds).Append(',').Append(seed.GoalMetAt?.Ticks).Append(',')
+                .AppendJoin('+', goal?.WaitingFor ?? []).Append(';');
+        }
         text.Append('|');
         foreach (var operation in await database.ImportOperations.AsNoTracking()
                      .Where(operation => ImportStates.Open.Contains(operation.State) || operation.State == ImportStates.Failed ||
