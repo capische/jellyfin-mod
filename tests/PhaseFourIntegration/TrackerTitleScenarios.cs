@@ -267,6 +267,63 @@ internal static class TrackerTitleScenarios
                 rows[psEpisode].GetProperty("parsed").GetProperty("episodeNumbers").EnumerateArray().Single().GetInt32() == 3,
                 "S3 / Серия: 3 из 6 is episode 3 of season 3");
 
+            // ---- Hard-coded audit, findings 4, 13, 14 and 15: a numbering is read component by component. A repeated season, a list
+            // and a range mixed with a list name every episode; a backwards range or a second season leaves the release unnumbered,
+            // never its first episode alone; one-digit cross numbering is read; an episode list the parser cannot read is not the
+            // whole season. Before, the first three read as episode 1 (or 1, 3, 5), the next two as episode 3 and episode 1. A cross
+            // number keeps two episode digits, so a DVD's 16x9 picture shape is no episode.
+            static int[] Episodes(JsonElement row) => row.GetProperty("parsed").GetProperty("episodeNumbers").EnumerateArray().Select(value => value.GetInt32()).ToArray();
+            const string psRepeated = "Peep.Show.S01E01-S01E02.1080p.WEB-DL-GRP";
+            const string psPlus = "Peep.Show.S01E01+E02.1080p.WEB-DL-GRP";
+            const string psMixed = "Peep.Show.S01E01-E03E05.1080p.WEB-DL-GRP";
+            const string psBackwards = "Peep.Show.S01E03-E01.1080p.WEB-DL-GRP";
+            const string psTwoSeasons = "Peep.Show.S01E06-S02E01.1080p.WEB-DL-GRP";
+            const string psCross = "Peep.Show.1x01-03.1080p.WEB-DL-GRP";
+            const string psUkrList = "Пип шоу / Peep Show / Сезон 1 / Серії 1–3 з 6 [2003, WEB-DL 1080p]";
+            const string psListed = "Пип шоу / Peep Show / Сезон: 1 / Серии: 1, 3, 5 из 6 [2003, WEB-DL 1080p]";
+            rows = await SearchAsync("Peep Show numbering read component by component", $"entryId={peepShow}&scope=season&seasonNumber=1", feed.TvItems,
+                (psRepeated, 5040), (psPlus, 5040), (psMixed, 5040), (psBackwards, 5040), (psTwoSeasons, 5040), (psCross, 5040), (psUkrList, 5040),
+                (psListed, 5040));
+            foreach (var (title, expected) in new[]
+                     {
+                         (psRepeated, new[] { 1, 2 }), (psPlus, new[] { 1, 2 }), (psMixed, new[] { 1, 2, 3, 5 }), (psBackwards, Array.Empty<int>()),
+                         (psTwoSeasons, Array.Empty<int>()), (psCross, new[] { 1, 2, 3 }), (psUkrList, new[] { 1, 2, 3 }), (psListed, Array.Empty<int>())
+                     })
+                Assert(Episodes(rows[title]).SequenceEqual(expected) && !rows[title].GetProperty("parsed").GetProperty("seasonPack").GetBoolean() &&
+                    rows[title].GetProperty("parsed").GetProperty("seasonNumber").GetInt32() == 1,
+                    $"{title} names episodes [{string.Join(",", expected)}] of season 1 and is no whole season: {rows[title].GetProperty("parsed").GetRawText()}");
+            foreach (var title in new[] { psBackwards, psTwoSeasons, psListed })
+                Rejected(rows, title, "ambiguous_numbering");
+
+            // ---- Hard-coded audit, findings 16 to 20: quality words are read the same in any case and form. "Madame Web" keeps its
+            // HDTV source and its year; an upper-case 1080P is 1080p, not the UHD word's 2160p; H 265 is H.265, an unknown codec
+            // stays unknown; Ukrainian audio and subtitle lists are languages; a channel layout belongs to its own track only.
+            const string madameWeb = "Madame.Web.2024.1080p.HDTV.x264-GRP";
+            const string upperP = "Inception 2010 UHD BDRip 1080P x265-GRP";
+            const string spacedCodec = "Inception.2010.1080p.BluRay.H 265-GRP";
+            const string secondTrack = "Inception 2010 BluRay 1080p TrueHD Atmos + AAC 2.0-GRP";
+            const string spacedLayout = "Inception 2010 BluRay 1080p DTS-HD MA 5 1-GRP";
+            const string aspect = "Inception.2010.DVDRip.16x9.XviD-GRP";
+            rows = await SearchAsync("Quality words read in any case and form", $"entryId={inception}", feed.MovieItems, (madameWeb, 2040),
+                (upperP, 2040), (spacedCodec, 2040), (secondTrack, 2040), (spacedLayout, 2040), (uaRip, 2040), (aspect, 2040));
+            JsonElement Parsed(string title) => rows[title].GetProperty("parsed");
+            static string? Text(JsonElement parsed, string name) => parsed.GetProperty(name).ValueKind == JsonValueKind.Null ? null : parsed.GetProperty(name).GetString();
+            static string[] Codes2(JsonElement parsed, string name) =>
+                parsed.TryGetProperty(name, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().Select(value => value.GetString()!).ToArray() : [];
+            Assert(Text(Parsed(madameWeb), "source") == "hdtv" && Parsed(madameWeb).GetProperty("year").GetInt32() == 2024 &&
+                Text(Parsed(madameWeb), "title") == "Madame Web",
+                "Madame Web is an HDTV release of 2024 whose title holds the word Web: " + Parsed(madameWeb).GetRawText());
+            Assert(Text(Parsed(upperP), "resolution") == "1080p", "UHD BDRip 1080P is 1080p: " + Parsed(upperP).GetRawText());
+            Assert(Text(Parsed(spacedCodec), "codec") == "h265", "H 265 is H.265: " + Parsed(spacedCodec).GetRawText());
+            Assert(Text(Parsed(secondTrack), "audio") == "TrueHD Atmos" && Text(Parsed(secondTrack), "audioChannels") is null,
+                "TrueHD takes no layout from the AAC track after it: " + Parsed(secondTrack).GetRawText());
+            Assert(Text(Parsed(spacedLayout), "audioChannels") == "5.1", "DTS-HD MA 5 1 is 5.1: " + Parsed(spacedLayout).GetRawText());
+            Assert(Parsed(aspect).GetProperty("seasonNumber").ValueKind == JsonValueKind.Null && Codes(rows[aspect]).Split(',').All(code => code != "media_type_mismatch"),
+                "A DVD's 16x9 picture shape is no episode: " + rows[aspect].GetRawText());
+            Assert(Codes2(Parsed(uaRip), "languages").Contains("UK") && Codes2(Parsed(uaRip), "languages").Contains("EN") &&
+                Codes2(Parsed(uaRip), "subtitles").Contains("UK") && Codes2(Parsed(uaRip), "subtitles").Contains("EN"),
+                "2xUkr/Eng | Sub Ukr/Eng is Ukrainian and English audio and subtitles: " + Parsed(uaRip).GetRawText());
+
             // ---- 2026-10-26 (beta, The Matrix): an entry still named after its library folder is searched by its title alone.
             // Every text-only tracker answered "The Matrix (1999) [tmdbid-603]" with nothing.
             var heat = Guid.NewGuid();

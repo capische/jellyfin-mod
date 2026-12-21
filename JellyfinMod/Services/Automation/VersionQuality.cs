@@ -161,6 +161,23 @@ public static class VersionQuality
                 }
             }
 
+        // Jellyfin's own reading of a file that spans episodes (IndexNumberEnd) counts as well as its name (hard-coded audit,
+        // finding 4); the items are the few versions of one title.
+        if (library is not null)
+            for (var index = 0; index < held.Count; index++)
+            {
+                try
+                {
+                    if (!held[index].MultiEpisode && library.GetItemById(held[index].JellyfinItemId) is
+                            MediaBrowser.Controller.Entities.TV.Episode { IndexNumber: { } first, IndexNumberEnd: { } last } && last > first)
+                        held[index] = held[index] with { MultiEpisode = true };
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    // The name's reading stands.
+                }
+            }
+
         return await WithImportedQualityAsync(database, entryId, held, cancellationToken).ConfigureAwait(false);
     }
 
@@ -200,8 +217,11 @@ public static class VersionQuality
     private static HeldVersion Held(Guid bindingId, Guid itemId, string? path)
     {
         var (quality, resolution) = Parse(path);
-        var multiEpisode = !string.IsNullOrWhiteSpace(path) &&
-            ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path)).EpisodeNumbers.Count > 1;
+        // A name that numbers several episodes, or one whose numbering cannot be read as one season's episodes, is never taken
+        // for a single episode (hard-coded audit, finding 4).
+        var parsed = string.IsNullOrWhiteSpace(path) ? null : ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path));
+        var multiEpisode = parsed is not null && (parsed.EpisodeNumbers.Count > 1 ||
+            parsed.SeasonNumber is not null && parsed.EpisodeNumbers.Count == 0 && !parsed.SeasonPack);
         return new HeldVersion(bindingId, itemId, path, quality, resolution, multiEpisode);
     }
 }

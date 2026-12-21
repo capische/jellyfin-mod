@@ -108,8 +108,9 @@ public static partial class ReleaseParser
     /// <summary>Parses a raw release title.</summary>
     public static ParsedRelease Parse(string rawTitle)
     {
+        // The whole name is read: a long tracker name can put the original title, the numbering or the quality anywhere in it
+        // (hard-coded audit, finding 10); the feed itself is bounded where it is read.
         var title = (rawTitle ?? string.Empty).Trim();
-        if (title.Length > 512) title = title[..512];
         // Strip a trailing container extension; it is not part of the name.
         title = ExtensionPattern().Replace(title, string.Empty);
 
@@ -129,19 +130,7 @@ public static partial class ReleaseParser
         if (episodeMatch.Success)
         {
             season = Int(episodeMatch.Groups["season"].Value);
-            episodes.Add(Int(episodeMatch.Groups["episode"].Value));
-            foreach (Capture extra in episodeMatch.Groups["more"].Captures)
-            {
-                var number = Int(DigitsPattern().Match(extra.Value).Value);
-                if (!episodes.Contains(number)) episodes.Add(number);
-            }
-
-            if (episodes.Count == 2 && episodeMatch.Groups["range"].Success)
-            {
-                // S01E01-E03 or S01E01-03 names a range, not two episodes.
-                var (first, last) = (episodes[0], episodes[1]);
-                episodes = Enumerable.Range(first, Math.Max(1, last - first + 1)).ToList();
-            }
+            episodes = Numbering(episodeMatch, season.Value);
 
             // Russian and Ukrainian trackers (through Prowlarr) name a whole season "S1E1-6 of 6" or "S1E1-6 (6)": a range
             // from the first episode to the stated total is a pack of that season; a shorter one stays several episodes (P4.FU22).
@@ -158,20 +147,9 @@ public static partial class ReleaseParser
         else if (CrossPattern().Match(title) is { Success: true } cross)
         {
             season = Int(cross.Groups["season"].Value);
-            episodes.Add(Int(cross.Groups["episode"].Value));
             // 1x01-02 and 1x01x02 name more than one episode; reading only the first would let a double episode pass as
             // a single one (whole-review chunk 2a, P2 7).
-            foreach (Capture extra in cross.Groups["more"].Captures)
-            {
-                var number = Int(DigitsPattern().Match(extra.Value).Value);
-                if (!episodes.Contains(number)) episodes.Add(number);
-            }
-
-            if (episodes.Count == 2 && cross.Groups["range"].Success)
-            {
-                var (first, last) = (episodes[0], episodes[1]);
-                episodes = Enumerable.Range(first, Math.Max(1, last - first + 1)).ToList();
-            }
+            episodes = Numbering(cross, season.Value);
 
             markerIndex = cross.Index;
         }
@@ -192,6 +170,7 @@ public static partial class ReleaseParser
             markerIndex = seasonOnly.Index;
             // "Сезон: 1 / Серии: 1-8 из 8" is the whole season; "Серии: 1-5 из 8", "Серия: 3 из 6" or a range without its total
             // names only those episodes (P4.FU22).
+            var listedWord = CyrillicEpisodesWordPattern().Match(title, seasonOnly.Index);
             if (CyrillicEpisodesPattern().Match(title, seasonOnly.Index) is { Success: true } named)
             {
                 var first = Int(named.Groups["first"].Value);
@@ -206,6 +185,12 @@ public static partial class ReleaseParser
                 {
                     packEpisodes = listed;
                 }
+            }
+            else if (listedWord.Success)
+            {
+                // An episode list the parser cannot read ("Серии: 1, 3, 5 из 8") is never taken for the whole season: the release
+                // is left without numbering (hard-coded audit, finding 13).
+                seasonPack = false;
             }
         }
         else if (DailyPattern().Match(title) is { Success: true } date)
@@ -233,9 +218,12 @@ public static partial class ReleaseParser
         }
 
         var qualityIndex = FirstQualityIndex(title);
+        // A source word can be part of a title (Madame Web, The Web), so a year bounds the title when it comes before the first
+        // resolution or codec, even after such a word; the quality is then read after the year (hard-coded audit, finding 17).
+        var technicalIndex = FirstTechnicalIndex(title);
         int? year = null;
         var years = YearPattern().Matches(title).Where(match => match.Index > 0 &&
-            (markerIndex < 0 || match.Index < markerIndex) && (qualityIndex < 0 || match.Index < qualityIndex)).ToArray();
+            (markerIndex < 0 || match.Index < markerIndex) && (technicalIndex < 0 || match.Index < technicalIndex)).ToArray();
         var titleEnd = markerIndex >= 0 ? markerIndex : qualityIndex >= 0 ? qualityIndex : title.Length;
         if (years.Length > 0 && !daily)
         {
@@ -261,12 +249,12 @@ public static partial class ReleaseParser
         var rip = source == "bluray" && RipPattern().Match(tail) is { Success: true } ripMatch
             ? ripMatch.Groups["kind"].Value.ToUpperInvariant() + "Rip"
             : null;
-        var (audio, audioAt) = Audio(tail);
+        var (audio, audioAt, audioEnd) = Audio(tail);
         return new ParsedRelease(
             name.Length == 0 ? null : name, year, season, episodes, seasonPack, absolute, daily, resolution, source,
             Codec(tail), audio, Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
             source == "disc" ? null : QualityCatalog.Identify(source, resolution), seasonLast, seriesPack, TitleLanguages(tail),
-            TitleSubtitles(tail), Channels(tail, audioAt), rip, packEpisodes);
+            TitleSubtitles(tail), Channels(tail, audioAt, audioEnd), rip, packEpisodes);
     }
 
     /// <summary>
@@ -281,7 +269,7 @@ public static partial class ReleaseParser
     {
         var wanted = NormalizeTitle(title).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (wanted.Length == 0 || string.IsNullOrWhiteSpace(rawTitle)) return null;
-        var raw = rawTitle.Length > 512 ? rawTitle[..512] : rawTitle;
+        var raw = rawTitle;
         var words = Words(raw);
         for (var i = 0; i + wanted.Length <= words.Count; i++)
         {
@@ -303,7 +291,7 @@ public static partial class ReleaseParser
     /// </summary>
     public static (int? Year, int? Last) YearAfter(string rawTitle, int index)
     {
-        var raw = rawTitle.Length > 512 ? rawTitle[..512] : rawTitle;
+        var raw = rawTitle;
         if (index < 0 || index >= raw.Length || YearPattern().Match(raw, index) is not { Success: true } year) return (null, null);
         var range = YearRangeEndPattern().Match(raw, year.Index + year.Length);
         return (Int(year.Value), range.Success && range.Index == year.Index + year.Length ? Int(range.Groups["last"].Value) : null);
@@ -360,6 +348,39 @@ public static partial class ReleaseParser
         return words;
     }
 
+    /// <summary>
+    /// The episodes a numbering names, read component by component (hard-coded audit, findings 4 and 14): the first episode,
+    /// then each further one in order, a range (<c>-E03</c>, <c>-03</c>, <c>-S01E03</c>) running from the number before it, a
+    /// list item (<c>E02</c>, <c>+E02</c>, <c>+02</c>, <c>S01E02</c>) adding itself. A range that runs backwards, or a further
+    /// number of another season, cannot be one season's episodes: the numbering is unresolved and names none, so it never
+    /// reads as its first episode alone.
+    /// </summary>
+    private static List<int> Numbering(Match match, int season)
+    {
+        foreach (Capture repeated in match.Groups["again"].Captures)
+            if (Int(repeated.Value) != season) return [];
+        var episodes = new List<int> { Int(match.Groups["episode"].Value) };
+        var ranges = match.Groups["range"].Captures;
+        foreach (Capture extra in match.Groups["more"].Captures)
+        {
+            var number = Int(DigitsPattern().Match(extra.Value).Value);
+            var isRange = ranges.Any(range => range.Index <= extra.Index && extra.Index < range.Index + range.Length);
+            var previous = episodes[^1];
+            if (isRange)
+            {
+                if (number < previous) return [];
+                for (var next = previous + 1; next <= number; next++)
+                    if (!episodes.Contains(next)) episodes.Add(next);
+            }
+            else if (!episodes.Contains(number))
+            {
+                episodes.Add(number);
+            }
+        }
+
+        return episodes;
+    }
+
     private static bool IsWholeSeason(IReadOnlyList<int> episodes, int total) =>
         total > 0 && episodes.Count == total && episodes[0] == 1 && episodes[^1] == total;
 
@@ -391,13 +412,61 @@ public static partial class ReleaseParser
         ["multi"] = "MULTI", ["dual"] = "DUAL"
     };
 
+    /// <summary>
+    /// Every language name and code the runtime's language registry knows (ISO 639-1 and 639-2 codes and English names), over
+    /// the ISO 639-2 bibliographic codes above, which trackers use and the registry does not list (hard-coded audit, finding 19).
+    /// Each maps to the upper-case ISO 639-1 code.
+    /// </summary>
+    private static readonly Lazy<(Dictionary<string, string> Codes, Dictionary<string, string> Names)> Registry = new(() =>
+    {
+        var codes = new Dictionary<string, string>(LanguageCodes, StringComparer.OrdinalIgnoreCase);
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, code) in LanguageCodes)
+            if (key.Length > 3) names[key] = code;
+        foreach (var culture in CultureInfo.GetCultures(CultureTypes.NeutralCultures))
+        {
+            var two = culture.TwoLetterISOLanguageName;
+            if (two.Length != 2 || !two.All(char.IsAsciiLetter)) continue;
+            var code = two.ToUpperInvariant();
+            codes.TryAdd(two, code);
+            if (culture.ThreeLetterISOLanguageName is { Length: 3 } three) codes.TryAdd(three, code);
+            if (culture.EnglishName.All(char.IsAsciiLetter) && culture.EnglishName.Length > 3)
+            {
+                codes.TryAdd(culture.EnglishName, code);
+                names.TryAdd(culture.EnglishName, code);
+            }
+        }
+
+        return (codes, names);
+    });
+
     /// <summary>Codes from a comma or slash separated attribute such as <c>English, French</c> or <c>en/fr</c>; unknown words are dropped.</summary>
     private static List<string> AttributeCodes(string? value)
     {
         var codes = new List<string>();
         foreach (var word in (value ?? string.Empty).Split([',', '/', ';', '|', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            if (LanguageCodes.TryGetValue(word, out var code) && !codes.Contains(code)) codes.Add(code);
+            if (Registry.Value.Codes.TryGetValue(word, out var code) && !codes.Contains(code)) codes.Add(code);
         return codes.Take(12).ToList();
+    }
+
+    /// <summary>
+    /// The audio and subtitle language lists a name spells as three-letter codes joined by slashes (<c>2xUkr/Eng</c>,
+    /// <c>Sub Ukr/Eng</c>): a list counts only when every code in it is a language, and it is a subtitle list when "Sub" or "Subs"
+    /// stands right before it.
+    /// </summary>
+    private static (List<string> Audio, List<string> Subtitles) LanguageLists(string tail)
+    {
+        var (audio, subtitles) = (new List<string>(), new List<string>());
+        foreach (Match list in LanguageListPattern().Matches(tail))
+        {
+            var codes = list.Groups["code"].Captures.Select(code => Registry.Value.Codes.GetValueOrDefault(code.Value)).ToArray();
+            if (codes.Any(code => code is null)) continue;
+            var into = SubtitleLeadPattern().IsMatch(tail[..list.Index]) ? subtitles : audio;
+            foreach (var code in codes)
+                if (!into.Contains(code!)) into.Add(code!);
+        }
+
+        return (audio, subtitles);
     }
 
     private static IReadOnlyList<string> TitleLanguages(string tail)
@@ -417,6 +486,11 @@ public static partial class ReleaseParser
         Add(RussianPattern(), "RU");
         Add(JapanesePattern(), "JA");
         Add(KoreanPattern(), "KO");
+        // Any other language the name spells out in English (Ukrainian, Polish), and the audio lists it gives as codes.
+        foreach (Match word in WordPattern().Matches(tail))
+            if (Registry.Value.Names.TryGetValue(word.Value, out var named) && !codes.Contains(named)) codes.Add(named);
+        foreach (var code in LanguageLists(tail).Audio)
+            if (!codes.Contains(code)) codes.Add(code);
         return codes;
     }
 
@@ -426,11 +500,14 @@ public static partial class ReleaseParser
         if (VostfrPattern().IsMatch(tail)) codes.Add("FR");
         if (SubsPattern().Match(tail) is { Success: true } subs)
         {
-            var code = subs.Groups["lang"].Success && LanguageCodes.TryGetValue(subs.Groups["lang"].Value, out var named) ? named
+            var code = subs.Groups["lang"].Success && Registry.Value.Codes.TryGetValue(subs.Groups["lang"].Value, out var named) ? named
                 : subs.Groups["multi"].Success ? "MULTI" : "SUB";
             if (!codes.Contains(code)) codes.Add(code);
         }
 
+        foreach (var code in LanguageLists(tail).Subtitles)
+            if (!codes.Contains(code)) codes.Add(code);
+        if (codes.Count > 1) codes.Remove("SUB");
         return codes;
     }
 
@@ -474,6 +551,14 @@ public static partial class ReleaseParser
         return string.Join(' ', words);
     }
 
+    /// <summary>The index of the first resolution or codec, which no title word is, or -1.</summary>
+    private static int FirstTechnicalIndex(string title)
+    {
+        var indexes = new[] { ResolutionPattern().Match(title), CodecPattern().Match(title) }
+            .Where(match => match.Success).Select(match => match.Index).ToArray();
+        return indexes.Length == 0 ? -1 : indexes.Min();
+    }
+
     private static int FirstQualityIndex(string title)
     {
         var indexes = new[]
@@ -489,7 +574,7 @@ public static partial class ReleaseParser
     private static string? Resolution(string title)
     {
         // A pixel count wins over the UHD and 4K labels: "UHD BDRip 1080p" is a 1080p encode of a UHD disc (P4.FU22).
-        var match = ResolutionPattern().Matches(title).FirstOrDefault(found => found.Value.EndsWith('p') || found.Value.EndsWith('i')) ??
+        var match = ResolutionPattern().Matches(title).FirstOrDefault(found => char.ToLowerInvariant(found.Value[^1]) is 'p' or 'i') ??
             ResolutionPattern().Match(title);
         if (!match.Success) return null;
         var value = match.Value.ToLowerInvariant();
@@ -521,8 +606,9 @@ public static partial class ReleaseParser
     {
         var match = CodecPattern().Match(title);
         if (!match.Success) return null;
-        var value = match.Value.ToLowerInvariant().Replace(".", string.Empty, StringComparison.Ordinal)
-            .Replace("-", string.Empty, StringComparison.Ordinal);
+        // Every separator the pattern accepts (H.265, H 265, VC-1, MPEG-2) is removed before the name is read; a name not mapped
+        // here stays unknown (hard-coded audit, finding 18).
+        var value = new string(match.Value.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
         return value switch
         {
             "x264" or "h264" or "avc" => "h264",
@@ -530,7 +616,8 @@ public static partial class ReleaseParser
             "av1" => "av1",
             "xvid" or "divx" => "xvid",
             "vc1" => "vc1",
-            _ => "mpeg2"
+            "mpeg2" => "mpeg2",
+            _ => null
         };
     }
 
@@ -539,7 +626,7 @@ public static partial class ReleaseParser
     /// and where that format stands in the name (-1 when none does). Atmos rides on a Dolby track, so a name that gives DTS as
     /// well as an Atmos Dolby track keeps the Dolby one (the user, 2026-12-13: "Atmos wins over DTS").
     /// </summary>
-    private static (string? Audio, int Index) Audio(string title)
+    private static (string? Audio, int Index, int End) Audio(string title)
     {
         Match? Found(Regex pattern) => pattern.Match(title) is { Success: true } match ? match : null;
         var formats = new (Regex Pattern, string Name)[]
@@ -565,15 +652,25 @@ public static partial class ReleaseParser
         var parts = new List<string>();
         if (name is not null) parts.Add(name);
         if (atmos) parts.Add("Atmos");
-        return (parts.Count == 0 ? null : string.Join(' ', parts), at?.Index ?? -1);
+        return (parts.Count == 0 ? null : string.Join(' ', parts), at?.Index ?? -1, at is null ? -1 : at.Index + at.Length);
     }
 
-    /// <summary>The channel count of the audio format kept: the first one from that format on, else the name's first.</summary>
-    private static string? Channels(string title, int audioIndex)
+    /// <summary>
+    /// The channel layout of the audio track kept, read within that track's own description (hard-coded audit, finding 20): from
+    /// its format to the next track (a <c>+</c>, <c>|</c>, <c>,</c> or <c>/</c>, or another format), so "TrueHD Atmos + AAC 2.0"
+    /// gives TrueHD no layout rather than the AAC track's. A layout may be written <c>5.1</c> or <c>5 1</c>. With no format named,
+    /// the name's first <c>N.M</c> layout.
+    /// </summary>
+    private static string? Channels(string title, int audioIndex, int audioEnd)
     {
-        var all = ChannelsPattern().Matches(title);
-        var chosen = all.FirstOrDefault(match => audioIndex >= 0 && match.Index >= audioIndex) ?? all.FirstOrDefault();
-        return chosen?.Groups["count"].Value;
+        if (audioIndex < 0) return ChannelsPattern().Match(title) is { Success: true } any ? Layout(any) : null;
+        var end = title.IndexOfAny(['+', '|', ',', '/'], audioEnd) is var separator and >= 0 ? separator : title.Length;
+        foreach (var format in new[] { TrueHdPattern(), DtsHdPattern(), DtsXPattern(), DtsPattern(), DdpPattern(), DdPattern(), AacPattern(), FlacPattern(), OpusPattern() })
+            if (format.Match(title, audioEnd) is { Success: true } next && next.Index < end && next.Index >= audioEnd) end = next.Index;
+        var unit = title[audioIndex..end];
+        return TrackChannelsPattern().Match(unit) is { Success: true } own ? Layout(own) : null;
+
+        static string Layout(Match match) => match.Groups["count"].Value.Replace(' ', '.');
     }
 
     private static string? Hdr(string title)
@@ -594,17 +691,22 @@ public static partial class ReleaseParser
 
     [GeneratedRegex(@"\.(mkv|mp4|avi|m4v|ts)$", RegexOptions.IgnoreCase)]
     private static partial Regex ExtensionPattern();
-    // The range comes first, so S01E01-E09 is the run 1–9 (as the expansion below says), not episodes 1 and 9.
-    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<range>(?<more>-E?\d{1,4}))|(?<more>[ ._]?E\d{1,4}))*" + E, RegexOptions.IgnoreCase)]
+    // The range comes first, so S01E01-E09 is the run 1–9 (as Numbering says), not episodes 1 and 9. A further number may
+    // repeat the season (S01E01-S01E02, S01E01.S01E02); "again" keeps each repeated season so Numbering can check it.
+    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<range>[-–~](?:S(?<again>\d{1,3})[ ._-]?)?E?(?<more>\d{1,4}))|(?:[ ._]?[+&][ ._]?|[ ._-]?)(?:S(?<again>\d{1,3})[ ._-]?)?E(?<more>\d{1,4})|[+&](?<more>\d{1,4}))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex EpisodePattern();
-    [GeneratedRegex(B + @"(?<season>\d{1,2})x(?<episode>\d{2,3})(?:(?<more>x\d{2,3})|(?<range>(?<more>-\d{2,3})))*" + E, RegexOptions.IgnoreCase)]
+    // At least two episode digits: 4x3 and 16x9 are picture shapes in DVD names, not episodes.
+    [GeneratedRegex(B + @"(?<season>\d{1,2})x(?<episode>\d{2,4})(?:(?<more>x\d{2,4})|(?<range>(?<more>-\d{2,4})))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex CrossPattern();
     [GeneratedRegex(B + @"(?:S(?<season>\d{1,3})|Season[ ._-]?(?<season>\d{1,3})|Сезон[ ._:-]{0,3}(?<season>\d{1,3}))" + E, RegexOptions.IgnoreCase)]
     private static partial Regex SeasonPattern();
     [GeneratedRegex(@"\G[ ._]*(?:of|из)[ ._]*(?<total>\d{1,4})(?!\d)|\G[ ._]*\((?<total>\d{1,4})\)", RegexOptions.IgnoreCase)]
     private static partial Regex OfTotalPattern();
-    [GeneratedRegex(@"Сери[яи][ ._:]{0,3}(?<first>\d{1,4})(?:[ ]?-[ ]?(?<last>\d{1,4}))?(?:[ ._]*(?:из|of)[ ._]*(?<total>\d{1,4})|[ ._]*\((?<total>\d{1,4})\))?(?!\d)", RegexOptions.IgnoreCase)]
+    // Russian "Серия/Серии … из N" and Ukrainian "Серія/Серії … з (із) N", with a hyphen or a dash between the ends.
+    [GeneratedRegex(@"Сер(?:и[яи]|і[яї])[ ._:]{0,3}(?<first>\d{1,4})(?:[ ]?[-–—][ ]?(?<last>\d{1,4}))?(?:[ ._]*(?:из|із|з|of)[ ._]*(?<total>\d{1,4})|[ ._]*\((?<total>\d{1,4})\))?(?![\d,])", RegexOptions.IgnoreCase)]
     private static partial Regex CyrillicEpisodesPattern();
+    [GeneratedRegex(@"Сер(?:и[яий]|і[яїй])(?![а-яіїєґ])", RegexOptions.IgnoreCase)]
+    private static partial Regex CyrillicEpisodesWordPattern();
     [GeneratedRegex(@"\G(?:[ ]?[-–,][ ]?|[ ])(?<last>(?:19|20)\d{2})(?![A-Za-z0-9])")]
     private static partial Regex YearRangeEndPattern();
     [GeneratedRegex(B + @"complete(?:[ ._-](?<kind>series|seasons?|collection))?" + E, RegexOptions.IgnoreCase)]
@@ -681,8 +783,16 @@ public static partial class ReleaseParser
     private static partial Regex ProperPattern();
     [GeneratedRegex(B + @"(?:repack|rerip)\d?" + E, RegexOptions.IgnoreCase)]
     private static partial Regex RepackPattern();
-    [GeneratedRegex(@"(?<![0-9])(?<count>1\.0|2\.0|2\.1|5\.1|7\.1)(?![0-9])")]
+    [GeneratedRegex(@"(?<![0-9.vV])(?<count>[1-9]\.[0-2])(?![0-9])")]
     private static partial Regex ChannelsPattern();
+    [GeneratedRegex(@"(?<![0-9.])(?<count>[1-9][ .][0-2])(?![0-9])")]
+    private static partial Regex TrackChannelsPattern();
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:\d+[ ]?x[ ]?)?(?<code>[A-Za-z]{3})(?:[ ]?/[ ]?(?:\d+[ ]?x[ ]?)?(?<code>[A-Za-z]{3}))+(?![A-Za-z0-9])")]
+    private static partial Regex LanguageListPattern();
+    [GeneratedRegex(@"(?<![A-Za-z])sub(?:s|titles?)?[ .:]*$", RegexOptions.IgnoreCase)]
+    private static partial Regex SubtitleLeadPattern();
+    [GeneratedRegex(@"(?<![A-Za-z])[A-Za-z]{4,}(?![A-Za-z])")]
+    private static partial Regex WordPattern();
     [GeneratedRegex(B + @"multi" + E, RegexOptions.IgnoreCase)]
     private static partial Regex MultiPattern();
     [GeneratedRegex(B + @"dual(?:[ .-]?audio)?" + E, RegexOptions.IgnoreCase)]
