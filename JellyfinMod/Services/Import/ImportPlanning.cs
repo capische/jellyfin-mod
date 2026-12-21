@@ -65,13 +65,17 @@ public static class ImportPaths
     /// can keep its data (its download directory, or the incomplete directory while unfinished, under its own or its partial
     /// name), mapped and resolved through every symbolic link. The final path is always listed; another place only when
     /// something is there. Null, which must refuse the deletion, when a place cannot be mapped or resolved, or when a file
-    /// the client holds bytes of is found nowhere (whole-review P1 5 and P1 9; hard-coded audit, finding 1).
+    /// the client holds bytes of is found nowhere (whole-review P1 5 and P1 9; hard-coded audit, finding 1). A place this server
+    /// cannot map refuses even when a file of the same name lies at a mapped one (Astra re-review, P1 1): that file need not be
+    /// the client's, whose data may be in the unmapped place, unchecked. Only a finished torrent with no client error is past its
+    /// incomplete folder, which the client leaves for the download directory as the torrent completes.
     /// </summary>
     public static IReadOnlyList<TorrentDataPath>? ResolveTorrentData(ClientTorrentStatus torrent, IEnumerable<DownloadClientPathMapping> mappings,
         AcquisitionDownloadClient client, UnixFileInspector files)
     {
         var mappingList = mappings as IReadOnlyCollection<DownloadClientPathMapping> ?? mappings.ToArray();
         var result = new List<TorrentDataPath>(torrent.Files.Count);
+        var settled = torrent.Complete && !torrent.HasClientError;
         foreach (var file in torrent.Files)
         {
             var depth = file.Name.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
@@ -83,8 +87,8 @@ public static class ImportPaths
                 var localPath = Normalize(locations[index]) is { } clientPath ? Map(clientPath, mappingList, client) : null;
                 if (localPath is null)
                 {
-                    // The final path must map; another place that does not is only a refusal when the data is not found elsewhere.
-                    if (index == 0) return null;
+                    // The final path must map, and so must every other place the data can be while the torrent is unfinished.
+                    if (index == 0 || !settled) return null;
                     unmapped = true;
                     continue;
                 }

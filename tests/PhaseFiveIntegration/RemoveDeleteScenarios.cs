@@ -343,6 +343,19 @@ internal static partial class Phase5
         Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(unmappedInc) && transmission.RemoveDeletedData.Count == incDeletesBefore,
             "The refused removal kept the torrent and the partial file in the unmapped folder");
 
+        // Astra re-review, P1 1: a file of the same name at the final path, unrelated to the download, does not stand for the data
+        // in the folder this server cannot map. Before, finding it let the client delete the unchecked partial file.
+        var decoyInc = DataPath(hashInc, fixtureInc);
+        Directory.CreateDirectory(Path.GetDirectoryName(decoyInc)!);
+        await File.WriteAllBytesAsync(decoyInc, new byte[4096]);
+        Assert(Links(decoyInc) == 1, "An unrelated single-linked file has the download's name at its final path");
+        await ExpectAsync(admin.SendAsync(Remove(waitingInc.Id, new { removeFromClient = true, deleteFiles = true })), 409, "delete_not_allowed",
+            "A same-named file at the final path does not let a partial file in an unmapped incomplete folder be deleted");
+        Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(unmappedInc) && File.Exists(decoyInc) &&
+            transmission.RemoveDeletedData.Count == incDeletesBefore,
+            "The refused removal kept the torrent, the partial file in the unmapped folder and the unrelated file");
+        File.Delete(decoyInc);
+
         // Back in the mapped incomplete folder with no other name, the client deletes the partial file where it is.
         File.Move(unmappedInc, partInc);
         transmission.SessionIncompleteDir = "/data/torrents/jfmod/.incomplete";
