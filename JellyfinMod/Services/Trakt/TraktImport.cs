@@ -67,13 +67,13 @@ public sealed class TraktImport(
             IsVirtualItem = false
         }).Where(item => TraktItems.CanShareWatch(item, account, library) && (!placeholdersOnly || TraktPlaceholders.IsPlaceholder(item))).ToList();
         // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is: a hash of
-        // every title's id, provider ids and numbering, so a corrected id or numbering opens it as an addition does (hard-coded
-        // audit, finding 35). It is computed from the items already read, with no further read.
+        // every title's id, provider ids and numbering, and of each series its episodes belong to, so a corrected id or numbering
+        // opens it as an addition does (hard-coded audit, finding 35; Astra re-review, P2 9). Only each series is read besides.
         var stamp = JsonSerializer.Serialize(new
         {
             trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
             options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}{(placeholdersOnly ? "/placeholders" : string.Empty)}",
-            library = LibraryStamp(items)
+            library = LibraryStamp(items, library)
         });
         if (stamp == account.ImportStamps) return new(0, null);
 
@@ -151,15 +151,23 @@ public sealed class TraktImport(
         return new(changed.Count, null);
     }
 
-    private static string LibraryStamp(IEnumerable<BaseItem> items)
+    /// <summary>
+    /// A hash of every title's id, provider ids and numbering, and of each series its episodes belong to: an episode's watch is
+    /// matched by its series' provider ids, so a series whose id is corrected opens the gate though none of its episodes changed
+    /// (Astra re-review, P2 9). Each distinct series is read once.
+    /// </summary>
+    private static string LibraryStamp(IReadOnlyList<BaseItem> items, ILibraryManager library)
     {
         using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        void Line(BaseItem item, params object?[] more) => hash.AppendData(System.Text.Encoding.UTF8.GetBytes(string.Join('|',
+            new object?[] { item.Id.ToString("N"), item.GetProviderId(MetadataProvider.Tmdb), item.GetProviderId(MetadataProvider.Imdb),
+                item.GetProviderId(MetadataProvider.Tvdb) }.Concat(more)) + "\n"));
         foreach (var item in items.OrderBy(item => item.Id))
+            Line(item, item.ParentIndexNumber, item.IndexNumber, (item as Episode)?.IndexNumberEnd, (item as Episode)?.SeriesId.ToString("N"));
+        foreach (var seriesId in items.OfType<Episode>().Select(episode => episode.SeriesId).Distinct().Order())
         {
-            var line = string.Join('|', item.Id.ToString("N"), item.GetProviderId(MetadataProvider.Tmdb), item.GetProviderId(MetadataProvider.Imdb),
-                item.GetProviderId(MetadataProvider.Tvdb), item.ParentIndexNumber, item.IndexNumber, (item as Episode)?.IndexNumberEnd,
-                (item as Episode)?.SeriesId.ToString("N")) + "\n";
-            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(line));
+            if (library.GetItemById(seriesId) is Series series) Line(series, "series");
+            else hash.AppendData(System.Text.Encoding.UTF8.GetBytes(seriesId.ToString("N") + "|missing\n"));
         }
 
         return Convert.ToHexString(hash.GetHashAndReset());
