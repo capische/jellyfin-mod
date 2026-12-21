@@ -76,6 +76,7 @@ internal static class PackReviewScenarios
             Show("rchk", 9300, "Recheck Show", (1, 1));
             Show("span", 9290, "Span Show", (1, 1), (1, 2));
             Show("len", 9310, "Length Show", (1, 1), (1, 2));
+            Show("rng", 9320, "Range Show", (1, 1), (1, 2), (1, 3));
             await database.SaveChangesAsync();
         }
 
@@ -959,6 +960,57 @@ internal static class PackReviewScenarios
             $"A 44-minute new S01E01 replaces the 45-minute one: {lengthE1.ReplaceState} {lengthE1.ReplaceDetail}");
         world.Native.EpisodeTmdbId = null;
         world.Native.Runtime = NativeWorld.DefaultRuntime;
+
+        // ---------------- Astra re-review 4, P1 2: Range Show's S01E01 is held three times: an ordinary file, and two whose names list
+        // episodes as a whole season (S01E01.S01E02- S01E03 (3), S01E01- S01E02 (2)), which Jellyfin 12.4 reads as S01E01 with no
+        // ending number, so it groups them with S01E01's versions. The parser reads such a name as the season's pack, with no
+        // episodes of its own; each file still holds the other episodes, perhaps their only copies. A Replace pack with only S01E01
+        // replaces the ordinary file and keeps both. Before, it removed them too.
+        var rangeFolder = Path.Combine(world.Tv.Location, "Range Show (2022) [tmdbid-9320]", "Season 01");
+        Directory.CreateDirectory(rangeFolder);
+        var rangeOld = Path.Combine(rangeFolder, "Range Show S01E01.mkv");
+        // No resolution in the held names, so Jellyfin keeps the ordinary file the main version and the new one is grouped beside it.
+        var rangeThree = Path.Combine(rangeFolder, "Range Show S01E01.S01E02- S01E03 (3).mkv");
+        var rangeTwo = Path.Combine(rangeFolder, "Range Show S01E01- S01E02 (2).mkv");
+        foreach (var file in new[] { rangeOld, rangeThree, rangeTwo }) await File.WriteAllBytesAsync(file, RandomNumberGenerator.GetBytes(4096));
+        world.Native.EpisodeTmdbId = file => Path.GetDirectoryName(file) == rangeFolder && Path.GetFileName(file).Contains("S01E01", StringComparison.Ordinal)
+            ? 9320 * 100 + 11 : null;
+        // The ordinary file is S01E01's main item; the other two are its further versions, as Jellyfin groups them.
+        world.Native.Scan(rangeOld);
+        var rangeMain = world.Native.Items.OfType<MediaBrowser.Controller.Entities.TV.Episode>().Single(item => item.Path == rangeOld);
+        world.Native.AddEpisodeVersion(rangeMain, rangeThree);
+        world.Native.AddEpisodeVersion(rangeMain, rangeTwo);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            await using var database = new ModDbContext(dbPath);
+            var bound = await database.EpisodeBindings.AsNoTracking().Where(binding => binding.EpisodeId == ids["rngs1e1"]).ToListAsync();
+            return bound.Count == 3 && bound.All(binding => !binding.IdentityUnverified) ? true : (bool?)null;
+        }, "Range Show's three S01E01 files are bound, verified");
+        var rangeName = "Range.Show.S01.1080p.WEB-DL-GRP";
+        var rangePack = TorrentFixture.Multi(rangeName, ("Range.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size));
+        torznab.Torrents["rangepack"] = rangePack.Bytes;
+        transmission.Register(rangePack);
+        lock (torznab.MovieItems)
+            torznab.TvItems.Add(new(rangeName, "guid-rangepack", torznab.Download("rangepack"), Size, 25, new() { ["tvdbid"] = "9420" }));
+        var rangeId = await GrabPackAsync("rng", "scope=season&seasonNumber=1", rangeName, "replace", "replace");
+        transmission.Progress(rangePack.InfoHash, 1.0);
+        await SettleAsync(rangeId, 3, "Every import of the Range Show pack is final");
+        foreach (var child in await ChildrenAsync(rangeId))
+            if (child.DestinationPath is { } probed) world.Native.Probe(probed);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            var child = (await ChildrenAsync(rangeId)).SingleOrDefault(value => value.EpisodeId == ids["rngs1e1"]);
+            return child?.ReplaceState is ReplaceStates.Done or ReplaceStates.Refused ? true : (bool?)null;
+        }, "Range Show's S01E01 replacement is decided");
+        var rangeE1 = (await ChildrenAsync(rangeId)).Single(value => value.EpisodeId == ids["rngs1e1"]);
+        Assert(rangeE1.State == ImportStates.Completed && rangeE1.ReplaceState == ReplaceStates.Refused && File.Exists(rangeThree) &&
+            File.Exists(rangeTwo) && rangeE1.ReplaceDetail?.Contains(Path.GetFileName(rangeThree) + " (multi_episode_unsupported)", StringComparison.Ordinal) == true &&
+            rangeE1.ReplaceDetail.Contains(Path.GetFileName(rangeTwo) + " (multi_episode_unsupported)", StringComparison.Ordinal),
+            $"Both files that list several episodes stay beside the new S01E01: {rangeE1.ReplaceState} {rangeE1.ReplaceDetail}");
+        Assert(!File.Exists(rangeOld), $"The ordinary S01E01 file is replaced: {rangeE1.ReplaceDetail}");
+        world.Native.EpisodeTmdbId = null;
     }
 
     private static void Assert(bool condition, string message) => Phase5.Assert(condition, message);

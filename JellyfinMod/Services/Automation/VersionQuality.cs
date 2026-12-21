@@ -222,12 +222,14 @@ public static class VersionQuality
 
     /// <summary>
     /// Whether a file's name numbers several episodes, or numbers them in a way that cannot be read as one season's episodes: such
-    /// a file is never taken for a single episode (hard-coded audit, finding 4).
+    /// a file is never taken for a single episode (hard-coded audit, finding 4). Episodes a name lists as a whole season count
+    /// as several too (<c>S01E01.S01E02- S01E03 (3)</c>, <c>S01E01- S01E02 (2)</c>): the parser reads them as the season's
+    /// pack for acquisition, but a file so named still holds each of them (Astra re-review 4, P1 2).
     /// </summary>
     public static bool NamesSeveralEpisodes(string? path)
     {
         var parsed = string.IsNullOrWhiteSpace(path) ? null : ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path));
-        return parsed is not null && (parsed.EpisodeNumbers.Count > 1 ||
+        return parsed is not null && (parsed.EpisodeNumbers.Count > 1 || parsed.PackEpisodes is { Count: > 1 } ||
             parsed.SeasonNumber is not null && parsed.EpisodeNumbers.Count == 0 && !parsed.SeasonPack);
     }
 }
