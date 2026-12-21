@@ -363,6 +363,10 @@ public sealed partial class UnixFileInspector
             if (staging < 0) return new(0, 0, 1);
             using var stagingHandle = new SafeFileHandle(staging, true);
 
+            // The quarantine's own names, read before the private folder is emptied: an entry moved back from it below is counted
+            // there once, not again here (Astra re-review, P3 12).
+            var quarantined = Names(directory);
+
             // What a purge stopped between its move and its unlink left in the private folder, or a failed unlink (TVR12, e5c9651).
             foreach (var name in Names(staging))
             {
@@ -379,7 +383,7 @@ public sealed partial class UnixFileInspector
                 }
             }
 
-            foreach (var name in Names(directory))
+            foreach (var name in quarantined)
             {
                 if (name == PurgeFolderName) continue;
                 var stamp = Stamp(name);

@@ -3097,9 +3097,10 @@ static async Task VerifyPinnedExecutionAsync(
     File.Move(strandedEntry, stagedStranded);
     File.Move(notOwnedEntry, stagedForeign);
     var recovered = inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddMinutes(1), owned);
-    Assert(recovered.Purged == 1 && !File.Exists(stagedStranded) && !File.Exists(stagedForeign) && File.Exists(notOwnedEntry) &&
+    // Left counts each entry once (Astra re-review, P3 12): the three kept in the quarantine and the one put back, not that one again.
+    Assert(recovered.Purged == 1 && recovered.Left == 4 && !File.Exists(stagedStranded) && !File.Exists(stagedForeign) && File.Exists(notOwnedEntry) &&
         Directory.GetFileSystemEntries(Path.Combine(quarantine, ".purging")).Length == 0,
-        $"The purge finishes what an interrupted one staged and puts back a staged entry it does not own: {recovered}");
+        $"The purge finishes what an interrupted one staged and puts back a staged entry it does not own, counting each once: {recovered}");
     Directory.Delete(quarantine, true);
     Directory.Delete(Path.Combine(libraryPath, "t12-show"), true);
     Directory.Delete(decoy, true);
