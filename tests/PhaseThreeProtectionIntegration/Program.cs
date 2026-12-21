@@ -2602,6 +2602,51 @@ static async Task VerifyVersionRemovalAsync(
     Assert(removedPurge.Purged >= 1 && removedPurge.Failed == 0 && !File.Exists(removedEntry),
         $"A removed version's quarantine entry is purged a week later as this server's own: {removedPurge}");
 
+    // Astra re-review, P1 4: the purge deletes only the very entry a removal recorded. A second entry of the same file, with the
+    // same name in the same library's quarantine (the file re-imported from a surviving seeding hardlink and removed again, here or
+    // by another server sharing the media), is another move, which this removal never made. Before, it matched by identity, name
+    // and location alone and was deleted too.
+    var shared = await TitleAsync("v1-shared-entry", 900391, true, true);
+    var sharedRemoved = await executor.RemoveVersionAsync(shared.EntryId, shared.Bindings[1]!.Value, default);
+    Assert(sharedRemoved.State == "completed", $"The version is removed into the quarantine: {sharedRemoved.State}/{sharedRemoved.Reason}");
+    var quarantineFolder = Path.Combine(Path.GetDirectoryName(shared.Items[1].Path)!, UnixFileInspector.QuarantineFolderName);
+    var ownEntry = Directory.GetFiles(quarantineFolder, "*-" + Path.GetFileName(shared.Items[1].Path)).Single();
+    var ownName = Path.GetFileName(ownEntry);
+    // The same sealed name with another unique part (the 12 hex digits after the time), as another move of the same file names it.
+    var otherEntry = Path.Combine(quarantineFolder, ownName[..17] + (ownName[17] == '0' ? "1" : "0") + new string('0', 11) + ownName[29..]);
+    Assert(NativeTestMethods.Link(ownEntry, otherEntry) == 0, "A second quarantine entry of the same file is made");
+    // An entry a removal recorded before entry ids existed is never claimed: left and reported, not purged.
+    var legacy = await TitleAsync("v1-legacy-entry", 900392, true, true);
+    var legacyRemoved = await executor.RemoveVersionAsync(legacy.EntryId, legacy.Bindings[1]!.Value, default);
+    Assert(legacyRemoved.State == "completed", $"The legacy version is removed into the quarantine: {legacyRemoved.State}/{legacyRemoved.Reason}");
+    var legacyEntry = Directory.GetFiles(quarantineFolder, "*-" + Path.GetFileName(legacy.Items[1].Path)).Single();
+    // Held outside the quarantine while the first purge runs, which checks the second entry before anything needs the new column.
+    var legacyHeld = Path.Combine(libraryPath, ".legacy-entry-held");
+    File.Move(legacyEntry, legacyHeld);
+    var clockBeforeShared = clock.GetUtcNow().UtcDateTime;
+    clock.Advance(DateTime.UtcNow - clockBeforeShared + TimeSpan.FromDays(8));
+    QuarantinePurge sharedPurge;
+    try
+    {
+        var otherPurge = await executor.PurgeQuarantineAsync(default);
+        Assert(File.Exists(otherEntry) && !File.Exists(ownEntry) && otherPurge.Left >= 1,
+            $"Only the entry the removal recorded is purged; the second entry of the same file stays: {otherPurge}");
+        await using (var database = new ModDbContext(databasePath))
+            Assert(await database.Database.ExecuteSqlRawAsync("UPDATE RetentionOperations SET QuarantineEntryId = NULL WHERE upper(BindingId) = upper({0})",
+                legacy.Bindings[1]!.Value.ToString()) == 1, "The legacy removal's operation is made one recorded before entry ids");
+        File.Move(legacyHeld, legacyEntry);
+        sharedPurge = await executor.PurgeQuarantineAsync(default);
+    }
+    finally
+    {
+        clock.Advance(clockBeforeShared - clock.GetUtcNow().UtcDateTime);
+    }
+
+    Assert(File.Exists(legacyEntry) && File.Exists(otherEntry) && sharedPurge.Left >= 2 && sharedPurge.Failed == 0,
+        $"An entry whose removal recorded no entry id is left and reported, as is the other server's: {sharedPurge}");
+    File.Delete(otherEntry);
+    File.Delete(legacyEntry);
+
     // P2-4: the watched 720p is reclaimed first; the 1080p, whose played flag Jellyfin copied without a date, keeps the
     // completion that scheduled both and goes with it.
     var together = await TitleAsync("v1-together", 900305, true, true);
@@ -3029,7 +3074,7 @@ static async Task VerifyPinnedExecutionAsync(
     Assert(inspector.TryInspect(notOwned, out var notOwnedCurrent), "The other server's fixture has inode evidence");
     Assert(inspector.QuarantinePinned(notOwnedCurrent.CanonicalPath, libraryRoot, notOwnedCurrent.WriteStamp).Removed, "The other server's file is quarantined");
     var notOwnedEntry = Directory.GetFiles(quarantine, "*-other-server.mkv").Single();
-    Func<string, string, bool> owned = (identity, name) => identity != notOwnedCurrent.PhysicalIdentity;
+    Func<string, string, string, bool> owned = (_, identity, name) => identity != notOwnedCurrent.PhysicalIdentity;
     Assert(inspector.PurgeQuarantine(libraryRoot, DateTime.UtcNow.AddDays(-7), owned).Purged == 0 && File.Exists(held[0]),
         "The purge keeps a file the quarantine received within the last week");
     // The retention runs above moved their reclaimed files into this quarantine too.

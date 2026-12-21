@@ -279,17 +279,19 @@ public sealed partial class UnixFileInspector
     /// still be that very file, unwritten since <paramref name="expectedWriteState"/> was read (<see cref="UnixFileSnapshot.WriteStamp"/>:
     /// device, inode, birth time, size, modification time and the status change time, which no writer can set back). After the
     /// move the moved entry is checked again; a file that took the name in the instant between the check and the move is moved
-    /// back, or, when the name was taken again, left in the quarantine. Nothing is ever deleted here.
+    /// back, or, when the name was taken again, left in the quarantine. Nothing is ever deleted here. The entry is named with
+    /// <paramref name="entryId"/> (<see cref="NewQuarantineEntryId"/>), which the caller recorded first, or with a new id.
     /// </summary>
     /// <remarks>
     /// The quarantine folder is made in the library location itself (mode 0700), so it is on the file's filesystem unless a mount
     /// lies between them, in which case the move fails and the file stays. Size and times stand in for the content of a media file:
     /// no copy of its bytes was ever recorded to compare with, and reading gigabytes at each removal is not done.
     /// </remarks>
-    public PinnedUnlinkResult QuarantinePinned(string canonicalPath, string canonicalRoot, string expectedWriteState)
+    public PinnedUnlinkResult QuarantinePinned(string canonicalPath, string canonicalRoot, string expectedWriteState, string? entryId = null)
     {
         if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalPath) || !Path.IsPathFullyQualified(canonicalRoot))
             return PinnedUnlinkResult.Failed("Moving a file into the quarantine needs Linux and canonical paths.");
+        if (entryId is not null && !IsQuarantineEntryId(entryId)) return PinnedUnlinkResult.Failed("The quarantine entry id is not one this server makes.");
         var segments = canonicalPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var rootSegments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (segments.Length == 0 || segments.Any(segment => segment is "." or ".."))
@@ -315,7 +317,7 @@ public sealed partial class UnixFileInspector
                     return PinnedUnlinkResult.Failed("The quarantine folder could not be made or opened in the library folder.");
             }
 
-            return MoveVerified(directory, segments[^1], quarantine, expectedWriteState, null);
+            return MoveVerified(directory, segments[^1], quarantine, expectedWriteState, null, entryId);
         }
         finally
         {
@@ -335,7 +337,7 @@ public sealed partial class UnixFileInspector
     /// entry another installation's records claim, any name the quarantine did not make — is kept and counted as left; nothing else
     /// is touched, and a folder with no quarantine is left as it is.
     /// </summary>
-    public QuarantinePurge PurgeQuarantine(string canonicalRoot, DateTime olderThan, Func<string, string, bool> owned)
+    public QuarantinePurge PurgeQuarantine(string canonicalRoot, DateTime olderThan, Func<string, string, string, bool> owned)
     {
         if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalRoot)) return default;
         var segments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -439,11 +441,26 @@ public sealed partial class UnixFileInspector
     private static DateTime? Sealed(string name) =>
         name.Length > SealedPrefixLength && name[QuarantinePrefixLength] == '=' && name[SealedPrefixLength - 1] == '-' ? Stamp(name) : null;
 
-    /// <summary>Whether a staged entry is, as read now without following a link, a regular file matching its seal that <paramref name="owned"/> claims.</summary>
-    private static bool Purgeable(int directory, string name, Func<string, string, bool> owned) =>
+    /// <summary>
+    /// Whether a staged entry is, as read now without following a link, a regular file matching its seal that <paramref name="owned"/>
+    /// claims, given the entry's unique prefix (<see cref="NewQuarantineEntryId"/>), its identity and the file's own name.
+    /// </summary>
+    private static bool Purgeable(int directory, string name, Func<string, string, string, bool> owned) =>
         TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) && regular &&
         string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)], StringComparison.Ordinal) &&
-        owned(identity, name[SealedPrefixLength..]);
+        owned(name[..QuarantinePrefixLength], identity, name[SealedPrefixLength..]);
+
+    /// <summary>
+    /// A new quarantine entry id: the time and the random part every quarantine name starts with (<c>yyyyMMddTHHmmssZ-</c> and 12 hex
+    /// digits). A removal chooses it and records it before its move, which names the entry with it.
+    /// </summary>
+    public static string NewQuarantineEntryId() =>
+        DateTime.UtcNow.ToString(QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..12];
+
+    /// <summary>Whether a value is a quarantine entry id as <see cref="NewQuarantineEntryId"/> makes one.</summary>
+    public static bool IsQuarantineEntryId(string? value) =>
+        value is { Length: QuarantinePrefixLength } && Stamp(value) is not null && value[16] == '-' &&
+        value[17..].All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     private const string QuarantineStampFormat = "yyyyMMdd'T'HHmmss'Z'";
     private const int RenameNoReplace = 1;
@@ -474,9 +491,7 @@ public sealed partial class UnixFileInspector
     /// </summary>
     private static string QuarantineEntryName(string name, string? pending = null, string? seal = null)
     {
-        var prefix = (pending?[..QuarantinePrefixLength] ??
-            DateTime.UtcNow.ToString(QuarantineStampFormat, System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N")[..12]) +
-            (seal is null ? "-" : "=" + seal + "-");
+        var prefix = (pending?[..QuarantinePrefixLength] ?? NewQuarantineEntryId()) + (seal is null ? "-" : "=" + seal + "-");
         var full = prefix + name;
         return System.Text.Encoding.UTF8.GetByteCount(full) <= 255 ? full
             : prefix + "file" + (Path.GetExtension(name) is { Length: <= 16 } extension ? extension : string.Empty);
@@ -499,7 +514,7 @@ public sealed partial class UnixFileInspector
     /// anything, or left in the quarantine when its name was taken again. Nothing is deleted.
     /// </summary>
     private static PinnedUnlinkResult MoveVerified(int from, string name, int quarantine, string expectedWriteState,
-        Func<int, string, bool>? sameContent)
+        Func<int, string, bool>? sameContent, string? entryId = null)
     {
         var buffer = Marshal.AllocHGlobal(256);
         try
@@ -514,7 +529,7 @@ public sealed partial class UnixFileInspector
                     ? "The media file was written to since it was checked."
                     : "A different file now has the media file's name.");
 
-            var target = QuarantineEntryName(name);
+            var target = QuarantineEntryName(name, entryId);
             if (NativeMethods.RenameAt(from, name, quarantine, target) != 0)
             {
                 var error = Marshal.GetLastPInvokeError();

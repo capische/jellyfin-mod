@@ -78,6 +78,14 @@ public sealed class RetentionOperation
 
     /// <summary>Gets or sets the upgrade that replaced this version.</summary>
     public Guid? UpgradeOperationId { get; set; }
+
+    /// <summary>
+    /// Gets or sets the unique name prefix (move time and a random part) of the quarantine entry this operation's move made, chosen
+    /// and recorded before the move. The quarantine purge deletes only entries an operation names this way (Astra re-review, P1 4);
+    /// an operation recorded before it existed names none, so its entries are left and reported, never purged.
+    /// </summary>
+    [MaxLength(32)]
+    public string? QuarantineEntryId { get; set; }
 }
 
 /// <summary>Stable reclamation operation states.</summary>

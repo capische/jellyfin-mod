@@ -1991,6 +1991,10 @@ namespace JellyfinMod.Data.Migrations
                         .HasMaxLength(24)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("QuarantineEntryId")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Reason")
                         .HasMaxLength(48)
                         .HasColumnType("TEXT");

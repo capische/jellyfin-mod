@@ -232,7 +232,7 @@ public sealed class RetentionExecutor(
             MediaPath = observed.CanonicalPath, StorageIdentity = target.StorageIdentity!, PhysicalIdentity = observed.PhysicalIdentity,
             LogicalBytes = checked((long)observed.LogicalBytes), HardlinkCountBefore = observed.HardlinkCount,
             Reason = RetentionProvenances.VersionRemoved, PreparedAt = clock.GetUtcNow().UtcDateTime,
-            Provenance = RetentionProvenances.VersionRemoved
+            Provenance = RetentionProvenances.VersionRemoved, QuarantineEntryId = UnixFileInspector.NewQuarantineEntryId()
         };
         // Only once every check has passed, so a refused removal changes nothing; and nothing is removed unless every user's
         // data is on the copies that stay (D279).
@@ -245,7 +245,7 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp);
+        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp, operation.QuarantineEntryId!);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -337,7 +337,7 @@ public sealed class RetentionExecutor(
             MediaPath = observed.CanonicalPath, StorageIdentity = target.StorageIdentity!, PhysicalIdentity = observed.PhysicalIdentity,
             LogicalBytes = checked((long)observed.LogicalBytes), HardlinkCountBefore = observed.HardlinkCount,
             Reason = RetentionProvenances.PackReplaced, PreparedAt = clock.GetUtcNow().UtcDateTime,
-            Provenance = RetentionProvenances.PackReplaced
+            Provenance = RetentionProvenances.PackReplaced, QuarantineEntryId = UnixFileInspector.NewQuarantineEntryId()
         };
         // Only once every check has passed, so a refused replacement changes nothing; and nothing is removed unless every
         // user's data is on the copies that stay (D279).
@@ -350,7 +350,7 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp);
+        var unlink = Quarantine(operation.MediaPath, observed.WriteStamp, operation.QuarantineEntryId!);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -782,9 +782,15 @@ public sealed class RetentionExecutor(
             return await FinishAsync(operations, requestedBindingId, RetentionOperationStates.Blocked,
                 blockedLate, null, cancellationToken).ConfigureAwait(false);
 
+        // The quarantine entry the move will make is named and recorded first, a new one for every attempt, so the purge can
+        // tell it from any other entry of the same file (Astra re-review, P1 4).
+        var entryId = UnixFileInspector.NewQuarantineEntryId();
+        foreach (var operation in operations) operation.QuarantineEntryId = entryId;
+        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+
         // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
-        var unlink = Quarantine(operations[0].MediaPath, expectedFingerprint!);
+        var unlink = Quarantine(operations[0].MediaPath, expectedFingerprint!, entryId);
         if (!unlink.Removed)
             return await FinishAsync(operations, requestedBindingId,
                 unlink.IsReplacement ? RetentionOperationStates.Blocked : RetentionOperationStates.Failed,
@@ -1440,30 +1446,35 @@ public sealed class RetentionExecutor(
     /// (prod safety fixes review, P1 5), checked just before against <paramref name="writeStamp"/>; it is deleted only by
     /// <see cref="PurgeQuarantineAsync"/>, a week later. A file no library location holds by its canonical path is not moved.
     /// </summary>
-    private PinnedUnlinkResult Quarantine(string mediaPath, string writeStamp) =>
+    private PinnedUnlinkResult Quarantine(string mediaPath, string writeStamp, string entryId) =>
         QuarantineRoots().Where(root => MediaStorageIdentity.Contains(root, mediaPath) && root != mediaPath)
             .MaxBy(root => root.Length) is { } root
-            ? files.QuarantinePinned(mediaPath, root, writeStamp)
+            ? files.QuarantinePinned(mediaPath, root, writeStamp, entryId)
             : PinnedUnlinkResult.Failed("No library folder holds the file by its canonical path, so it has no quarantine; nothing was moved.");
 
     /// <summary>
     /// Deletes what the quarantine folders of the library locations received more than <see cref="UnixFileInspector.QuarantineDays"/>
     /// ago, but only what this installation's own database recorded moving there (Astra review, finding 3): a removal whose
     /// retention operation reached the move (retention, Remove this version, Replace and upgrades all record one), matched by the
-    /// file's identity, its own name and the location that holds its path. Two servers sharing writable media each purge only their
-    /// own removals; an entry nobody here recorded (another server's, an old placeholder stub, which no record names, or a file a
-    /// removal stopped before recording its move) is kept and counted as left. Only files inside a quarantine folder are deleted.
+    /// unique entry id the operation recorded before its move (Astra re-review, P1 4), and with it the file's identity, its own name
+    /// and the location that holds its path. A later entry of the same file (moved again after a re-import from a surviving
+    /// hardlink, by this server or another sharing the media) is never taken for an earlier removal's. An entry nobody here
+    /// recorded (another server's, an old placeholder stub, a file a removal stopped before recording its move, or one moved by a
+    /// build that recorded no entry id) is kept and counted as left. Only files inside a quarantine folder are deleted.
     /// </summary>
     public async Task<QuarantinePurge> PurgeQuarantineAsync(CancellationToken cancellationToken)
     {
         var before = clock.GetUtcNow().UtcDateTime - UnixFileInspector.QuarantineDays;
-        var moved = (await database.RetentionOperations.AsNoTracking().Where(operation => operation.UnlinkedAt != null)
-                .Select(operation => new { operation.PhysicalIdentity, operation.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false))
-            .ToLookup(operation => operation.PhysicalIdentity, StringComparer.Ordinal);
+        var moved = (await database.RetentionOperations.AsNoTracking()
+                .Where(operation => operation.UnlinkedAt != null && operation.QuarantineEntryId != null)
+                .Select(operation => new { operation.QuarantineEntryId, operation.PhysicalIdentity, operation.MediaPath })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(operation => operation.QuarantineEntryId!, StringComparer.Ordinal);
         var total = default(QuarantinePurge);
         foreach (var root in QuarantineRoots())
         {
-            var result = files.PurgeQuarantine(root, before, (identity, name) => moved[identity].Any(operation =>
+            var result = files.PurgeQuarantine(root, before, (entryId, identity, name) => moved[entryId].Any(operation =>
+                string.Equals(operation.PhysicalIdentity, identity, StringComparison.Ordinal) &&
                 MediaStorageIdentity.Contains(root, operation.MediaPath) &&
                 string.Equals(UnixFileInspector.QuarantinedName(Path.GetFileName(operation.MediaPath)), name, StringComparison.Ordinal)));
             if (result.Purged > 0)
