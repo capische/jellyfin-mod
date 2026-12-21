@@ -196,7 +196,10 @@ public static class ReleaseEvaluator
     private static string IdentityRejections(ReleaseTarget target, ReleaseFacts facts, List<ReleaseRejection> rejections)
     {
         var parsed = facts.Parsed;
-        var episodic = parsed.EpisodeNumbers.Count > 0 || parsed.SeasonPack || parsed.DailyNumbering;
+        // A season named with episodes the parser cannot read as that season's (S01E01- S02E02, S01E02 -E01) is still a TV
+        // release: the film is never verified by it (Astra re-review 4, P2 3).
+        var episodic = parsed.EpisodeNumbers.Count > 0 || parsed.SeasonPack || parsed.DailyNumbering ||
+            parsed.SeasonNumber is not null && parsed.EpisodeNumbers.Count == 0;
         if (target.MediaType == "movie")
         {
             if (episodic) rejections.Add(new("media_type_mismatch", "The release is a TV episode or season."));

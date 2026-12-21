@@ -381,6 +381,16 @@ internal static class TrackerTitleScenarios
                 .GetProperty("candidates").EnumerateArray().ToDictionary(row => row.GetProperty("rawTitle").GetString()!);
             Rejected(tvdbRows, twoTvdb, "identity_mismatch");
 
+            // ---- Astra re-review 4, P2 3: a numbering the parser cannot read as one season's episodes still names a season, so the
+            // row is a TV release and never a film, also with no category and the film's own TMDB number. Before, these three were
+            // eligible and verified for Inception, their episodes left unresolved.
+            string[] unresolved = ["Peep.Show.S01E01- S02E02.1080p.WEB-DL-GRP", "Peep.Show.S01E02 -E01.1080p.WEB-DL-GRP", "Peep.Show.1x01- 2x02.1080p.WEB-DL-GRP"];
+            feed.MovieItems.Clear();
+            feed.MovieItems.AddRange(unresolved.Select(title => Row(title, 2040) with { Categories = [], Attributes = new() { ["tmdbid"] = "27205" } }));
+            var unresolvedRows = (await ReadAsync(await admin.GetAsync($"/JellyfinMod/Releases?entryId={inception}"), 200, "Rows with unresolved numbering"))
+                .GetProperty("candidates").EnumerateArray().ToDictionary(row => row.GetProperty("rawTitle").GetString()!);
+            foreach (var title in unresolved) Rejected(unresolvedRows, title, "media_type_mismatch");
+
             // ---- 2026-10-26 (beta, The Matrix): an entry still named after its library folder is searched by its title alone.
             // Every text-only tracker answered "The Matrix (1999) [tmdbid-603]" with nothing.
             var heat = Guid.NewGuid();
