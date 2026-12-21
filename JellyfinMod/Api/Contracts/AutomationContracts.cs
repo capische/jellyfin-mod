@@ -192,6 +192,10 @@ public sealed record VersionDto(
     [JsonPropertyName("inProgress")]
     public bool InProgress { get; init; }
 
+    /// <summary>Gets this viewer's last play of this exact source, without the primary DTO's alternate projection.</summary>
+    [JsonPropertyName("lastPlayedDate"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public DateTime? LastPlayedDate { get; init; }
+
     /// <summary>Gets the episodes a multi-episode file holds, such as <c>S01E01-E02</c>, or null (V1 decision 2).</summary>
     [JsonPropertyName("episodeRange"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public string? EpisodeRange { get; init; }
