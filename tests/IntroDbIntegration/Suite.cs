@@ -324,6 +324,12 @@ internal static partial class Suite
                 await UploadSubtitleAsync(jellyfin, items.Episode1, "1\n00:00:12,000 --> 00:00:14,500\nPeep Show...\n", 2);
                 Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == true,
                     "With a second English track that does not say it, the recap is still Previously On");
+                // The line split across two cues is still said (hard-coded audit, finding 34); before, each cue was read alone.
+                await DeleteExternalSubtitlesAsync(jellyfin, items.Episode1);
+                await UploadSubtitleAsync(jellyfin, items.Episode1, "1\n00:00:12,000 --> 00:00:13,000\nPreviously\n\n" +
+                    "2\n00:00:13,000 --> 00:00:14,500\non Peep Show...\n");
+                Assert((bool?)(await jellyfin.GetAsync(recapPath))!["previouslyOn"] == true,
+                    "\"Previously\" and \"on Peep Show\" in two cues name it Previously On");
             }
             finally
             {

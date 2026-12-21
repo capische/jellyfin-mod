@@ -64,9 +64,12 @@ public sealed partial class IntroDbRecapController(
                     recap.EndTicks, true, cancellationToken);
                 using var cues = await JsonDocument.ParseAsync(text, cancellationToken: cancellationToken);
                 // Every stream counts until one says so: a forced or partial English track (Reacher S4E4's first) has no recap lines.
-                if (cues.RootElement.GetProperty("TrackEvents").EnumerateArray()
-                    .Any(cue => PreviouslyOn().IsMatch(Tags().Replace(cue.GetProperty("Text").GetString() ?? string.Empty, " "))))
-                    return new IntroDbRecapDto(true);
+                // The cues are read as one text in time order, so a line split across two cues ("Previously" / "on Peep Show")
+                // still says it (hard-coded audit, finding 34).
+                var spoken = string.Join(' ', cues.RootElement.GetProperty("TrackEvents").EnumerateArray()
+                    .OrderBy(cue => cue.TryGetProperty("StartPositionTicks", out var start) && start.TryGetInt64(out var ticks) ? ticks : 0)
+                    .Select(cue => Tags().Replace(cue.GetProperty("Text").GetString() ?? string.Empty, " ")));
+                if (PreviouslyOn().IsMatch(spoken)) return new IntroDbRecapDto(true);
             }
             catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
             {
