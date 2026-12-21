@@ -8,7 +8,7 @@ namespace JellyfinMod.Services.Acquisition;
 /// 40-character lower-case SHA-1 identity is accepted; v2-only and hybrid torrents are refused because their
 /// client identity has not been verified yet.
 /// </summary>
-public static class TorrentMetadata
+public static partial class TorrentMetadata
 {
     private const string Base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -21,11 +21,17 @@ public static class TorrentMetadata
         var hasV2 = false;
         foreach (var part in magnet[8..].Split('&'))
         {
+            // Only the exact topic itself, xt or a numbered xt.1, xt.2 (BEP 9); a topic named twice must name one torrent
+            // (hard-coded audit, finding 26).
             var separator = part.IndexOf('=', StringComparison.Ordinal);
-            if (separator < 0 || !part[..separator].StartsWith("xt", StringComparison.OrdinalIgnoreCase)) continue;
+            if (separator < 0 || !ExactTopicPattern().IsMatch(part[..separator])) continue;
             var value = Uri.UnescapeDataString(part[(separator + 1)..]);
             if (value.StartsWith("urn:btih:", StringComparison.OrdinalIgnoreCase))
-                v1 = NormalizeHash(value[9..]) ?? throw new TorznabException("unsupported_hash", "The magnet infohash is not valid.");
+            {
+                var hash = NormalizeHash(value[9..]) ?? throw new TorznabException("unsupported_hash", "The magnet infohash is not valid.");
+                if (v1 is not null && v1 != hash) throw new TorznabException("unsupported_hash", "The magnet link names more than one torrent.");
+                v1 = hash;
+            }
             else if (value.StartsWith("urn:btmh:", StringComparison.OrdinalIgnoreCase)) hasV2 = true;
         }
 
@@ -155,4 +161,7 @@ public static class TorrentMetadata
         position = colon + 1 + length;
         return bytes.AsSpan(colon + 1, length).ToArray();
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^xt(?:\.[0-9]+)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex ExactTopicPattern();
 }

@@ -481,6 +481,8 @@ public sealed class ReleaseSearchService(
                 var parameters = attempt.Parameters;
                 if (categories.Length > 0) parameters.Add(("cat", string.Join(',', categories)));
                 parameters.Add(("limit", limit.ToString(CultureInfo.InvariantCulture)));
+                // The next page starts after every item the feed has sent, usable or not (hard-coded audit, finding 23).
+                var offset = 0;
                 for (var page = 0; ; page++)
                 {
                     // The first query was reserved with the search; each further one needs a unit of the budget of its own.
@@ -495,15 +497,15 @@ public sealed class ReleaseSearchService(
                         further = true;
                     }
 
-                    var offset = items.Count;
                     var pageParameters = parameters.Append(("offset", offset.ToString(CultureInfo.InvariantCulture))).ToArray();
                     pages++;
                     var result = await torznab.SearchAsync(endpoint, pageParameters, timeout.Token, SendingAsync).ConfigureAwait(false);
                     items.AddRange(result.Items);
-                    // The feed's own offset/total decides; without a total, a full page means there may be more.
-                    var more = result.Items.Count > 0 && (result.Total is { } total
-                        ? offset + result.Items.Count < total
-                        : result.Items.Count >= limit);
+                    var next = (result.Offset ?? offset) + result.Consumed;
+                    // The feed's own offset/total decides; without a total, a full page means there may be more. A page that
+                    // does not move forward ends the paging.
+                    var more = result.Consumed > 0 && next > offset && (result.Total is { } total ? next < total : result.Consumed >= limit);
+                    offset = next;
                     if (!more) break;
                     if (page + 1 >= options.MaxPages)
                     {

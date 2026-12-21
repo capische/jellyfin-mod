@@ -51,7 +51,11 @@ public sealed record TorznabItem(
     IReadOnlyList<int>? Categories = null);
 
 /// <summary>One fetched feed page.</summary>
-public sealed record TorznabPage(IReadOnlyList<TorznabItem> Items, int? Offset, int? Total);
+/// <param name="Items">The usable rows.</param>
+/// <param name="Offset">The offset the feed says it answered from.</param>
+/// <param name="Total">The feed's total, when it gives one.</param>
+/// <param name="Consumed">Every item the page held, usable or not: the next page starts after all of them.</param>
+public sealed record TorznabPage(IReadOnlyList<TorznabItem> Items, int? Offset, int? Total, int Consumed = 0);
 
 /// <summary>The endpoint and credential of one indexer, resolved for a single request.</summary>
 public sealed record TorznabEndpoint(Uri BaseUrl, string? ApiKey);
@@ -100,6 +104,9 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
         return capabilities;
     }
 
+    /// <summary>The longest release title read: an input safety limit for the parser's expressions on the Pi.</summary>
+    private const int MaxTitleLength = 1024;
+
     /// <summary>
     /// Fetches one search page with the given, already capability-checked parameters. <paramref name="sending"/> runs once the
     /// request is about to be handed to HTTP, after a last cancellation check, and may wait for the indexer's next permitted
@@ -113,15 +120,29 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
         if (channel is null) throw new TorznabException("malformed_response", "The indexer did not return a feed.");
         var response = channel.Elements().FirstOrDefault(element => element.Name.LocalName == "response");
         var items = new List<TorznabItem>();
+        var consumed = 0;
         foreach (var item in channel.Elements("item"))
         {
+            consumed++;
             var title = ((string?)item.Element("title"))?.Trim();
             var guid = ((string?)item.Element("guid"))?.Trim();
-            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(guid)) continue;
+            // A title past the input limit is left out whole, never read as its first part (hard-coded audit, finding 10); it
+            // still counts as consumed for paging.
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(guid) || title.Length > MaxTitleLength) continue;
+            // Every value of a repeated attribute is kept (hard-coded audit, finding 22): languages are joined, a seed requirement
+            // takes its strictest value, and an id given twice with different values is no id at all.
             var attributes = item.Elements().Where(element => element.Name.LocalName == "attr")
                 .GroupBy(element => ((string?)element.Attribute("name"))?.ToLowerInvariant() ?? string.Empty)
-                .ToDictionary(group => group.Key, group => (string?)group.First().Attribute("value"));
-            string? Attribute(string name) => attributes.GetValueOrDefault(name);
+                .ToDictionary(group => group.Key, group => group.Select(element => ((string?)element.Attribute("value"))?.Trim())
+                    .OfType<string>().Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+            string? Attribute(string name) => attributes.GetValueOrDefault(name) is { Length: > 0 } values ? values[0] : null;
+            string? Single(string name) => attributes.GetValueOrDefault(name) is { Length: 1 } values ? values[0] : null;
+            string? Joined(string name) => attributes.GetValueOrDefault(name) is { Length: > 0 } values ? string.Join(", ", values) : null;
+            double? Strictest(string name)
+            {
+                var numbers = attributes.GetValueOrDefault(name)?.Select(Double).OfType<double>().ToArray();
+                return numbers is { Length: > 0 } ? numbers.Max() : null;
+            }
             // A row may name several categories, as RSS category elements and as repeated category attributes.
             var categories = item.Elements("category").Select(element => (string?)element)
                 .Concat(item.Elements().Where(element => element.Name.LocalName == "attr" &&
@@ -137,9 +158,11 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
                 link = null;
             }
 
+            // The whole title and guid: two guids that differ only past a cut would be one release (hard-coded audit, finding 11).
+            // The feed itself is bounded by MaxFeedBytes.
             items.Add(new TorznabItem(
-                title.Length > 1024 ? title[..1024] : title,
-                guid.Length > 1024 ? guid[..1024] : guid,
+                title,
+                guid,
                 link,
                 magnet,
                 Long(Attribute("size")) ?? Long((string?)item.Element("size")) ?? Long((string?)enclosure?.Attribute("length")),
@@ -147,23 +170,23 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
                     DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var published) ? published : null,
                 Int(Attribute("seeders")),
                 Int(Attribute("peers")),
-                Attribute("infohash")?.Trim().ToLowerInvariant(),
+                Single("infohash")?.ToLowerInvariant(),
                 Double(Attribute("downloadvolumefactor")),
-                Double(Attribute("minimumratio")),
-                Long(Attribute("minimumseedtime")),
-                Attribute("imdbid") ?? Attribute("imdb"),
-                Int(Attribute("tmdbid")),
-                Int(Attribute("tvdbid")),
-                Int(Attribute("season")),
-                Int(Attribute("episode")),
-                Attribute("language") ?? Attribute("languages"),
-                Attribute("subs") ?? Attribute("subtitles"),
+                Strictest("minimumratio"),
+                Strictest("minimumseedtime") is { } seedTime ? (long)Math.Ceiling(seedTime) : null,
+                Single("imdbid") ?? Single("imdb"),
+                Int(Single("tmdbid")),
+                Int(Single("tvdbid")),
+                Int(Single("season")),
+                Int(Single("episode")),
+                Joined("language") ?? Joined("languages"),
+                Joined("subs") ?? Joined("subtitles"),
                 // The release's page on the tracker (Torznab's RSS comments element); checked before anyone sees it.
                 ((string?)item.Element("comments"))?.Trim(),
                 categories));
         }
 
-        return new TorznabPage(items, Int((string?)response?.Attribute("offset")), Int((string?)response?.Attribute("total")));
+        return new TorznabPage(items, Int((string?)response?.Attribute("offset")), Int((string?)response?.Attribute("total")), consumed);
     }
 
     /// <summary>
