@@ -244,17 +244,18 @@ public static partial class ImportFileSelector
         var skipped = new List<(string, string)>();
         foreach (var file in videos.OrderByDescending(file => file.Length))
         {
-            var (season, episodes) = Numbering(file.Name);
+            var (season, episodes, sampleMark) = Numbering(file.Name);
             string? reason = season is null || episodes.Count == 0 ? "unnumbered"
                 : season == 0 ? "special"
                 : episodes.Count > 1 ? "multi_episode"
                 : !claimedSeasons.Contains(season.Value) ? "other_season"
                 : !claimed.Contains((season.Value, episodes[0])) ? "not_claimed"
                 : null;
-            // A file named a sample by its structure (S01E03.sample.mkv, …-sample.mkv, S01E03.1080p.sample-GRP.mkv) is never the
-            // episode, whatever its size (Astra re-reviews, P1 2): with the full file missing, a large sample would stand in for it.
-            // One a claimed episode's numbering names, and too large to pass unnoticed, is named as skipped.
-            var sample = IsSample(file.Name);
+            // A file named a sample by its structure (S01E03.sample.mkv, …-sample.mkv, S01E03.1080p.sample-GRP.mkv, Season 01/E03
+            // [sample].mkv) is never the episode, whatever its size (Astra re-reviews, P1 2): with the full file missing, a large
+            // sample would stand in for it. One a claimed episode's numbering names, and too large to pass unnoticed, is named as
+            // skipped. The mark is read from the same parse as the numbering.
+            var sample = sampleMark || JellyfinSample(file.Name);
             if (reason is null && !sample && !(file.Length < floor && IsExtra(file.Name, torrent.Name)))
             {
                 if (!candidates.TryGetValue((season!.Value, episodes[0]), out var list)) candidates[(season.Value, episodes[0])] = list = [];
@@ -279,15 +280,19 @@ public static partial class ImportFileSelector
 
     /// <summary>
     /// A file's season and episodes: from its own name, else from a folder's; a name with only an episode number
-    /// (<c>E03</c>, <c>Episode 3</c>, <c>03 - Title</c>) takes its season from the nearest season folder.
+    /// (<c>E03</c>, <c>Episode 3</c>, <c>03 - Title</c>) takes its season from the nearest season folder. <c>Sample</c> says
+    /// whether the name marks the file a sample after that numbering (<see cref="ReleaseParser.MarksSample"/>), read from the
+    /// same parse, so every file is parsed once (Astra re-review 4, P1 1 and P3 5).
     /// </summary>
-    internal static (int? Season, IReadOnlyList<int> Episodes) Numbering(string name)
+    internal static (int? Season, IReadOnlyList<int> Episodes, bool Sample) Numbering(string name)
     {
         var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        var own = ReleaseParser.Parse(Path.GetFileNameWithoutExtension(segments[^1]));
+        var stem = Path.GetFileNameWithoutExtension(segments[^1]);
+        var own = ReleaseParser.Parse(stem);
         // A name whose numbering cannot be read as one season's episodes (S01E01-S02E03) stays unresolved: its season with no
         // episode, never a folder's guess (hard-coded audit, finding 4).
-        if (own.SeasonNumber is not null && (own.EpisodeNumbers.Count > 0 || !own.SeasonPack)) return (own.SeasonNumber, own.EpisodeNumbers);
+        if (own.SeasonNumber is not null && (own.EpisodeNumbers.Count > 0 || !own.SeasonPack))
+            return (own.SeasonNumber, own.EpisodeNumbers, own.SampleTagged);
         int? folderSeason = null;
         for (var index = segments.Length - 2; index >= 0 && folderSeason is null; index--)
         {
@@ -295,10 +300,9 @@ public static partial class ImportFileSelector
             if (folder.SeasonNumber is not null && folder.SeasonLast is null) folderSeason = folder.SeasonNumber;
         }
 
-        if (folderSeason is null) return (null, []);
-        var stem = Path.GetFileNameWithoutExtension(segments[^1]);
+        if (folderSeason is null) return (null, [], own.SampleTagged);
         var bare = BareEpisodePattern().Match(stem);
-        if (!bare.Success) return (null, []);
+        if (!bare.Success) return (null, [], own.SampleTagged);
         List<int> episodes = [int.Parse(bare.Groups["episode"].Value, System.Globalization.CultureInfo.InvariantCulture)];
         // Every number right after the first (E01E02, E01E02E03, E01-E02-E03, E01-02, 01-02, 01 & 02) makes a multi-episode
         // file, never the first episode alone: it is skipped as several episodes, like S01E01E02 (Codex review of the pack
@@ -311,7 +315,8 @@ public static partial class ImportFileSelector
             rest = rest[more.Length..];
         }
 
-        return (folderSeason, episodes);
+        // The parser does not see a bare number, so the mark is read after it here: E03 [sample], 03 (sample).
+        return (folderSeason, episodes, own.SampleTagged || ReleaseParser.MarksSample(rest));
     }
 
     /// <summary>Returns the lower-case extension without its dot.</summary>
@@ -336,20 +341,22 @@ public static partial class ImportFileSelector
 
     /// <summary>
     /// Whether a file's name calls it a sample: by Jellyfin's own extras rules (a <c>sample</c> name, or a <c>.sample</c>,
-    /// <c>-sample</c> or <c>_sample</c> ending), or by a sample word among the release's tags after the numbering and the first
-    /// quality word (<c>S01E03.1080p.sample-GRP</c>, <c>S01E03.1080p [sample]</c>), or after the numbering in brackets or right
-    /// before the group (<c>S01E03 [sample]</c>, <c>S01E03.sample-GRP</c>), which Jellyfin 12.4 does not read as one (Astra
-    /// re-review 3, P1 2). A word of the series' or the episode's title (<c>Sample.Show.S01E03</c>,
-    /// <c>S01E03.The.Sample.1080p</c>) is not one. Only the name is read: a sample folder is <see cref="InExtrasFolder"/>'s, which
-    /// knows the torrent's root.
+    /// <c>-sample</c> or <c>_sample</c> ending), or by a mark after its numbering that only a tag can be, which Jellyfin 12.4 does
+    /// not read (<see cref="ReleaseParser.MarksSample"/>: <c>S01E03 [sample]</c>, <c>S01E03.1080p.sample-GRP</c>, and under a
+    /// season folder <c>E03 [sample]</c>; Astra re-reviews 3 and 4). A word of the series' or the episode's title
+    /// (<c>Sample.Show.S01E03</c>, <c>S01E03.The.Sample-720p</c>) is not one. The path's season folder counts as the pack's
+    /// mapping reads it; a sample folder is <see cref="InExtrasFolder"/>'s, which knows the torrent's root.
     /// </summary>
     public static bool IsSample(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
-        var file = Path.GetFileName(name.Replace('\\', '/'));
-        return ExtraRuleResolver.GetExtraInfo(file, ImportNaming.JellyfinNaming, null).ExtraType == MediaBrowser.Model.Entities.ExtraType.Sample ||
-            ReleaseParser.Parse(Path.GetFileNameWithoutExtension(file)).SampleTagged;
+        var path = name.Replace('\\', '/');
+        return JellyfinSample(path) || Numbering(path).Sample;
     }
+
+    /// <summary>Whether Jellyfin's own extras rules read the file's name as a sample.</summary>
+    private static bool JellyfinSample(string name) =>
+        ExtraRuleResolver.GetExtraInfo(Path.GetFileName(name), ImportNaming.JellyfinNaming, null).ExtraType == MediaBrowser.Model.Entities.ExtraType.Sample;
 
     /// <summary>An extra by where it is: below an extras folder of the torrent, whatever its name.</summary>
     private static bool InExtrasFolder(string name, string torrentName)
@@ -364,7 +371,7 @@ public static partial class ImportFileSelector
         // The file name decides, with a season folder when the name has only an episode number (Season 02/03 - Title.mkv), as a
         // pack's files are read (hard-coded audit, finding 30); other folders are consulted only when the file name carries no
         // numbering at all.
-        var (season, episodes) = Numbering(name);
+        var (season, episodes, _) = Numbering(name);
         if (season is not null)
             return season == episode.SeasonNumber && episodes.Count == 1 && episodes[0] == episode.EpisodeNumber;
         var segments = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -498,7 +505,7 @@ public static partial class ImportNaming
     {
         // The file's own name, or its season folder with a name that has only the episode number (hard-coded audit, finding 30).
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        var (parsedSeason, episodes) = ImportFileSelector.Numbering(string.Join('/', segments.TakeLast(2)));
+        var (parsedSeason, episodes, _) = ImportFileSelector.Numbering(string.Join('/', segments.TakeLast(2)));
         return parsedSeason == season && episodes.Count == 1 && episodes[0] == episode;
     }
 

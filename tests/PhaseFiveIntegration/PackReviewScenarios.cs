@@ -71,7 +71,8 @@ internal static class PackReviewScenarios
             Show("rmv", 250, "Remove Show", (1, 1), (1, 2), (1, 3));
             Show("race", 260, "Race Show", (1, 1), (1, 2));
             Show("short", 9270, "Short Show", (1, 1), (1, 2), (1, 3));
-            Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8));
+            Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9), (1, 10), (1, 11),
+                (1, 12));
             Show("rchk", 9300, "Recheck Show", (1, 1));
             Show("span", 9290, "Span Show", (1, 1), (1, 2));
             Show("len", 9310, "Length Show", (1, 1), (1, 2));
@@ -767,8 +768,12 @@ internal static class PackReviewScenarios
             // before the group or by brackets; and an episode whose own title is The Sample, which stays an episode.
             ("Sample.Show.S01E04.1080p.sample-GRP.mkv", Size * 2), ("Sample.Show.S01E05.1080p [sample].mkv", Size * 2),
             ("Sample.Show.S01E06.The.Sample.1080p.WEB-DL-GRP.mkv", Size * 10),
-            // The same marks with no quality word in the name: right before the group, and in brackets.
-            ("Sample.Show.S01E07.sample-GRP.mkv", Size * 2), ("Sample.Show.S01E08 [sample].mkv", Size * 2));
+            // With no resolution or codec in the name: in brackets it is a mark; right before the group it cannot be told from a title
+            // (S01E12 below), so it is imported, and its probed length keeps it from replacing anything (Length Show).
+            ("Sample.Show.S01E07.sample-GRP.mkv", Size * 2), ("Sample.Show.S01E08 [sample].mkv", Size * 2),
+            // Astra re-review 4, P1 1: in brackets after a bare number the season folder completes; P2 4: episode titles with the word.
+            ("Season 01/E09 [sample].mkv", Size * 2), ("Season 01/10 (sample).mkv", Size * 2),
+            ("Sample.Show.S01E11.The.Sample-720p.mkv", Size * 10), ("Sample.Show.S01E12 - Sample-Size.mkv", Size * 10));
         torznab.Torrents["samplepack"] = samplePack.Bytes;
         transmission.Register(samplePack);
         lock (torznab.MovieItems)
@@ -786,20 +791,22 @@ internal static class PackReviewScenarios
             !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E03.mkv")),
             "The pack's two full episodes are imported and neither of E03's samples is taken for the episode: " +
             string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId == ids["smpls1e3"]} {child.State} {child.Reason} {child.SourceLocalPath}")));
-        // Before, S01E04's and S01E05's samples were imported as the episodes, and a Replace would have removed the full ones for them.
-        Assert(sampleChildren.Where(child => child.EpisodeId == ids["smpls1e4"] || child.EpisodeId == ids["smpls1e5"] ||
-                    child.EpisodeId == ids["smpls1e7"] || child.EpisodeId == ids["smpls1e8"])
-                .All(child => child.State != ImportStates.Completed) &&
-            sampleChildren.All(child => child.SourceLocalPath?.Contains("sample-GRP", StringComparison.Ordinal) != true &&
-                child.SourceLocalPath?.Contains("[sample]", StringComparison.Ordinal) != true) &&
-            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E04.mkv")) &&
-            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E05.mkv")) &&
-            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E07.mkv")) &&
-            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E08.mkv")) &&
-            sampleChildren.Count(child => child.EpisodeId == ids["smpls1e6"] && child.State == ImportStates.Completed &&
-                child.SourceLocalPath?.EndsWith("Sample.Show.S01E06.The.Sample.1080p.WEB-DL-GRP.mkv", StringComparison.Ordinal) == true) == 1,
-            "The sample-GRP and [sample] files of S01E04, S01E05, S01E07 and S01E08 are not taken for the episodes; S01E06, titled The " +
-            "Sample, is imported: " +
+        // Before, S01E04's and S01E05's samples were imported as the episodes, and a Replace would have removed the full ones for them;
+        // before re-review 4, S01E09's and S01E10's too, and S01E11 and S01E12 were skipped as samples.
+        string[] marked = ["smpls1e4", "smpls1e5", "smpls1e8", "smpls1e9", "smpls1e10"];
+        bool ImportedFrom(string key, string source) => sampleChildren.Count(child => child.EpisodeId == ids[key] &&
+            child.State == ImportStates.Completed && child.SourceLocalPath?.EndsWith(source, StringComparison.Ordinal) == true) == 1;
+        Assert(sampleChildren.Where(child => marked.Any(key => child.EpisodeId == ids[key])).All(child => child.State != ImportStates.Completed) &&
+            sampleChildren.All(child => child.SourceLocalPath?.Contains("1080p.sample-GRP", StringComparison.Ordinal) != true &&
+                child.SourceLocalPath?.Contains("[sample]", StringComparison.Ordinal) != true &&
+                child.SourceLocalPath?.Contains("(sample)", StringComparison.Ordinal) != true) &&
+            new[] { 4, 5, 8, 9, 10 }.All(number => !File.Exists(Path.Combine(sampleFolder, $"Sample Show (2022) S01E{number:00}.mkv"))) &&
+            ImportedFrom("smpls1e6", "Sample.Show.S01E06.The.Sample.1080p.WEB-DL-GRP.mkv") &&
+            ImportedFrom("smpls1e7", "Sample.Show.S01E07.sample-GRP.mkv") &&
+            ImportedFrom("smpls1e11", "Sample.Show.S01E11.The.Sample-720p.mkv") &&
+            ImportedFrom("smpls1e12", "Sample.Show.S01E12 - Sample-Size.mkv"),
+            "The marked samples of S01E04, S01E05, S01E08, S01E09 and S01E10 are not taken for the episodes; S01E06, S01E11 and S01E12, " +
+            "titled with the word, and S01E07, which no structure marks, are imported: " +
             string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId} {child.State} {child.Reason} {child.SourceLocalPath}")));
 
         // ---------------- Astra re-review, P1 3: Span Show's one file holds S01E01 and S01E02 by Jellyfin's reading (its

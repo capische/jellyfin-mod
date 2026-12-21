@@ -251,18 +251,27 @@ public static partial class ReleaseParser
             ? ripMatch.Groups["kind"].Value.ToUpperInvariant() + "Rip"
             : null;
         var (audio, audioAt, audioEnd) = Audio(tail);
-        // A sample word among the release's tags (Show.S01E03.1080p.sample-GRP, Show.S01E03.1080p [sample]): after the numbering and
-        // the first quality word, where a release names what it is, never in the series' or the episode's own title before them
-        // (Astra re-review 3, P1 2). Only the whole word counts, set apart by any separator or bracket. With no quality word, after
-        // the numbering it counts in brackets (S01E03 [sample]) or right before the group (S01E03.sample-GRP), as Jellyfin's own
-        // .sample ending does; a word of an episode title (S01E03.The.Sample.720p) stays the title's.
-        var tagsAt = FirstQualityIndex(tail);
-        var sampleTagged = tagsAt >= 0 && SampleWordPattern().IsMatch(tail, tagsAt) || SampleMarkPattern().IsMatch(tail);
         return new ParsedRelease(
             name.Length == 0 ? null : name, year, season, episodes, seasonPack, absolute, daily, resolution, source,
             Codec(tail), audio, Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
             source == "disc" ? null : QualityCatalog.Identify(source, resolution), seasonLast, seriesPack, TitleLanguages(tail),
-            TitleSubtitles(tail), Channels(tail, audioAt, audioEnd), rip, packEpisodes, sampleTagged);
+            TitleSubtitles(tail), Channels(tail, audioAt, audioEnd), rip, packEpisodes, MarksSample(tail));
+    }
+
+    /// <summary>
+    /// Whether the part of a name after its title and numbering marks a sample where only a tag can stand (Astra re-reviews 3
+    /// and 4): the word <c>sample</c> in brackets (<c>S01E03 [sample]</c>, <c>03 (sample)</c>), or as a whole word after the
+    /// first resolution or codec, among the tags that follow them (<c>S01E03.1080p.sample-GRP</c>). Resolutions and codecs are
+    /// never title words, as source words can be (The Web), so a word of an episode's own title before them is never read as a
+    /// mark (<c>S01E03.The.Sample-720p</c>); without one, a bare word cannot be told from a title (<c>S01E03 - Sample-Size</c>
+    /// against <c>S01E03.sample-GRP</c>) and is not read as a mark. A sample such a name does not mark is still kept from
+    /// replacing anything by its probed length (<c>RetentionExecutor.ReplaceVersionAsync</c>).
+    /// </summary>
+    internal static bool MarksSample(string tags)
+    {
+        if (SampleBracketPattern().IsMatch(tags)) return true;
+        var technical = FirstTechnicalIndex(tags);
+        return technical >= 0 && SampleWordPattern().IsMatch(tags, technical);
     }
 
     /// <summary>
@@ -705,8 +714,8 @@ public static partial class ReleaseParser
     private static partial Regex ExtensionPattern();
     [GeneratedRegex(B + "sample" + E, RegexOptions.IgnoreCase)]
     private static partial Regex SampleWordPattern();
-    [GeneratedRegex(@"[\[(][ ._-]*sample[ ._-]*[\])]|" + B + @"sample-[A-Za-z0-9]+$", RegexOptions.IgnoreCase)]
-    private static partial Regex SampleMarkPattern();
+    [GeneratedRegex(@"[\[(][ ._-]*sample[ ._-]*[\])]", RegexOptions.IgnoreCase)]
+    private static partial Regex SampleBracketPattern();
     // The range comes first, so S01E01-E09 is the run 1–9 (as Numbering says), not episodes 1 and 9. A further number may
     // repeat the season (S01E01-S01E02, S01E01.S01E02); "again" keeps each repeated season so Numbering can check it. A dash
     // with spaces on either side of it, or on both, continues the numbering only before an E or a whole SxxEyy (S01E01 - S01E02,
