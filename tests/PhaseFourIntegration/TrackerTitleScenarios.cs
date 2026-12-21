@@ -286,14 +286,24 @@ internal static class TrackerTitleScenarios
             const string psSpaced = "Peep.Show.S01E01 - S01E02.1080p.WEB-DL-GRP";
             const string psCrossRepeated = "Peep.Show.1x01-1x02.1080p.WEB-DL-GRP";
             const string psTitled = "Peep Show S01E01 - Warring Factions 1080p WEB-DL-GRP";
+            // Astra re-review 3, P1 3: spaces on one side of the dash only, before an explicit episode, name both episodes too; a
+            // quality or a title after such a dash names none. Before, the first three read as episode 1 alone.
+            const string psSpacedAfter = "Peep.Show.S01E01- S01E02.1080p.WEB-DL-GRP";
+            const string psSpacedBefore = "Peep.Show.S01E01 -S01E02.1080p.WEB-DL-GRP";
+            const string psCrossSpaced = "Peep.Show.1x01- 1x02.1080p.WEB-DL-GRP";
+            const string psQualityAfter = "Peep Show S01E01- 720p WEB-DL-GRP";
+            const string psTitledAfter = "Peep Show S01E01 -Warring Factions 1080p WEB-DL-GRP";
             rows = await SearchAsync("Peep Show numbering read component by component", $"entryId={peepShow}&scope=season&seasonNumber=1", feed.TvItems,
                 (psRepeated, 5040), (psPlus, 5040), (psMixed, 5040), (psBackwards, 5040), (psTwoSeasons, 5040), (psCross, 5040), (psUkrList, 5040),
-                (psListed, 5040), (psSpaced, 5040), (psCrossRepeated, 5040), (psTitled, 5040));
+                (psListed, 5040), (psSpaced, 5040), (psCrossRepeated, 5040), (psTitled, 5040), (psSpacedAfter, 5040), (psSpacedBefore, 5040),
+                (psCrossSpaced, 5040), (psQualityAfter, 5040), (psTitledAfter, 5040));
             foreach (var (title, expected) in new[]
                      {
                          (psRepeated, new[] { 1, 2 }), (psPlus, new[] { 1, 2 }), (psMixed, new[] { 1, 2, 3, 5 }), (psBackwards, Array.Empty<int>()),
                          (psTwoSeasons, Array.Empty<int>()), (psCross, new[] { 1, 2, 3 }), (psUkrList, new[] { 1, 2, 3 }), (psListed, Array.Empty<int>()),
-                         (psSpaced, new[] { 1, 2 }), (psCrossRepeated, new[] { 1, 2 }), (psTitled, new[] { 1 })
+                         (psSpaced, new[] { 1, 2 }), (psCrossRepeated, new[] { 1, 2 }), (psTitled, new[] { 1 }),
+                         (psSpacedAfter, new[] { 1, 2 }), (psSpacedBefore, new[] { 1, 2 }), (psCrossSpaced, new[] { 1, 2 }),
+                         (psQualityAfter, new[] { 1 }), (psTitledAfter, new[] { 1 })
                      })
                 Assert(Episodes(rows[title]).SequenceEqual(expected) && !rows[title].GetProperty("parsed").GetProperty("seasonPack").GetBoolean() &&
                     rows[title].GetProperty("parsed").GetProperty("seasonNumber").GetInt32() == 1,

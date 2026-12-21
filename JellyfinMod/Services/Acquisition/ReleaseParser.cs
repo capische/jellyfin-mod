@@ -705,13 +705,15 @@ public static partial class ReleaseParser
     private static partial Regex SampleMarkPattern();
     // The range comes first, so S01E01-E09 is the run 1–9 (as Numbering says), not episodes 1 and 9. A further number may
     // repeat the season (S01E01-S01E02, S01E01.S01E02); "again" keeps each repeated season so Numbering can check it. A dash
-    // with spaces round it continues the numbering only before an E or a whole SxxEyy (S01E01 - S01E02, S01E01 - E02; Astra
-    // re-review, P2 5), so a title or a quality after " - " is not read as another episode.
-    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<range>[-–~](?:S(?<again>\d{1,3})[ ._-]?)?E?(?<more>\d{1,4})|[ ._]+[-–~][ ._]+(?:S(?<again>\d{1,3})[ ._-]?)?E(?<more>\d{1,4}))|(?:[ ._]?[+&][ ._]?|[ ._-]?)(?:S(?<again>\d{1,3})[ ._-]?)?E(?<more>\d{1,4})|[+&](?<more>\d{1,4}))*" + E, RegexOptions.IgnoreCase)]
+    // with spaces on either side of it, or on both, continues the numbering only before an E or a whole SxxEyy (S01E01 - S01E02,
+    // S01E01- S01E02, S01E01 -E02; Astra re-reviews, P2 5 and P1 3), so a title or a quality after the dash is not read as
+    // another episode.
+    [GeneratedRegex(B + @"S(?<season>\d{1,3})[ ._-]?E(?<episode>\d{1,4})(?:(?<range>[-–~](?:S(?<again>\d{1,3})[ ._-]?)?E?(?<more>\d{1,4})|[ ._]*[-–~][ ._]*(?:S(?<again>\d{1,3})[ ._-]?)?E(?<more>\d{1,4}))|(?:[ ._]?[+&][ ._]?|[ ._-]?)(?:S(?<again>\d{1,3})[ ._-]?)?E(?<more>\d{1,4})|[+&](?<more>\d{1,4}))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex EpisodePattern();
     // At least two episode digits: 4x3 and 16x9 are picture shapes in DVD names, not episodes. A range may repeat the season
-    // (1x01-1x02), with spaces round its dash only then (1x01 - 1x02; Astra re-review, P2 5).
-    [GeneratedRegex(B + @"(?<season>\d{1,2})x(?<episode>\d{2,4})(?:(?<more>x\d{2,4})|(?<range>-(?:(?<again>\d{1,2})x)?(?<more>\d{2,4})|[ ._]+-[ ._]+(?<again>\d{1,2})x(?<more>\d{2,4})))*" + E, RegexOptions.IgnoreCase)]
+    // (1x01-1x02), with spaces on either side of its dash, or both, only then (1x01 - 1x02, 1x01- 1x02; Astra re-reviews, P2 5
+    // and P1 3).
+    [GeneratedRegex(B + @"(?<season>\d{1,2})x(?<episode>\d{2,4})(?:(?<more>x\d{2,4})|(?<range>-(?:(?<again>\d{1,2})x)?(?<more>\d{2,4})|[ ._]*-[ ._]*(?<again>\d{1,2})x(?<more>\d{2,4})))*" + E, RegexOptions.IgnoreCase)]
     private static partial Regex CrossPattern();
     [GeneratedRegex(B + @"(?:S(?<season>\d{1,3})|Season[ ._-]?(?<season>\d{1,3})|Сезон[ ._:-]{0,3}(?<season>\d{1,3}))" + E, RegexOptions.IgnoreCase)]
     private static partial Regex SeasonPattern();
