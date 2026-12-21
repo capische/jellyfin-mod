@@ -336,6 +336,19 @@ internal static class TrackerTitleScenarios
                 Codes2(Parsed(uaRip), "subtitles").Contains("UK") && Codes2(Parsed(uaRip), "subtitles").Contains("EN"),
                 "2xUkr/Eng | Sub Ukr/Eng is Ukrainian and English audio and subtitles: " + Parsed(uaRip).GetRawText());
 
+            // ---- Astra re-review, P2 6: an id the indexer repeats is read by its meaning. tt1375666 and 1375666 are one IMDb id, so
+            // the row is verified by it; two different IMDb ids name no one film and refuse the row. Before, both rows lost their id
+            // and passed on the title alone. The second attribute differs only in case, as Torznab readers fold attribute names.
+            const string sameId = "Inception.2010.1080p.BluRay.x264-SAME";
+            const string twoIds = "Inception.2010.1080p.BluRay.x264-TWO";
+            feed.MovieItems.Clear();
+            feed.MovieItems.Add(Row(sameId, 2040) with { Attributes = new() { ["imdbid"] = "tt1375666", ["IMDBID"] = "1375666" } });
+            feed.MovieItems.Add(Row(twoIds, 2040) with { Attributes = new() { ["imdbid"] = "tt1375666", ["IMDBID"] = "tt0133093" } });
+            var idRows = (await ReadAsync(await admin.GetAsync($"/JellyfinMod/Releases?entryId={inception}"), 200, "Rows with repeated ids"))
+                .GetProperty("candidates").EnumerateArray().ToDictionary(row => row.GetProperty("rawTitle").GetString()!);
+            Eligible(idRows, sameId, "bluray-1080p", "verified");
+            Rejected(idRows, twoIds, "identity_mismatch");
+
             // ---- 2026-10-26 (beta, The Matrix): an entry still named after its library folder is searched by its title alone.
             // Every text-only tracker answered "The Matrix (1999) [tmdbid-603]" with nothing.
             var heat = Guid.NewGuid();

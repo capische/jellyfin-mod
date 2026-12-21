@@ -101,7 +101,8 @@ public sealed record ReleaseFacts(
     bool LocatorHostAllowed,
     string? UnsupportedHashReason,
     IReadOnlyList<int> Categories,
-    string? RawTitle = null);
+    string? RawTitle = null,
+    IReadOnlyCollection<string>? ConflictingIds = null);
 
 /// <summary>
 /// Applies hard constraints before scoring and exposes every rejection and score contribution (P4.A4).
@@ -243,6 +244,15 @@ public static class ReleaseEvaluator
 
         var tmdbComparable = kind == targetKind || kind is null && targetKind == "movie";
         var tmdbKnown = tmdbComparable && facts.TmdbId is > 0 && target.TmdbId > 0;
+
+        // An id the indexer reports with two different values names no one title: the row is refused as a mismatch, as a
+        // different id is, wherever that id would be compared, that is where the title knows it too (Astra re-review, P2 6).
+        if (facts.ConflictingIds is { Count: > 0 } conflicting && (tmdbComparable && target.TmdbId > 0 && conflicting.Contains("tmdb") ||
+                (targetKind == "movie" ? target.ImdbId is not null && conflicting.Contains("imdb") : target.TvdbId is not null && conflicting.Contains("tvdb"))))
+        {
+            rejections.Add(new("identity_mismatch", "The indexer reports two different identities for this release."));
+            return "mismatch";
+        }
 
         // A reported provider id that disagrees is a hard mismatch, whatever the title says. An id counts only when both sides
         // know it: a title found in the library may know its TMDB id but not its IMDb one, and a release that reports both must

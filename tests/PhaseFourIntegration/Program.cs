@@ -201,6 +201,9 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
         Attributes(("tmdbid", "200")), Categories: [2040]));
     queryTv.TvItems.Add(new("Example.Show.The.Movie.2023.1080p.WEB-DL-QTVFILM", "q-tv-g", dl("missing"), 1_500_000_000, 60,
         Attributes(("tmdbid", "200"), ("category", "2000"))));
+    // Astra re-review, P2 6: two different TVDB ids on one row name no one series; the row is refused, not read as id-less.
+    queryTv.TvItems.Add(new("Example.Show.S01E01.1080p.WEB-DL-QTVTWOIDS", "q-tv-h", dl("missing"), 1_500_000_000, 60,
+        Attributes(("tvdbid", "300"), ("TVDBID", "301"))));
     torznab.Indexers["qtv"] = queryTv;
     // Whole-review chunk 2a, P2 4: an indexer that finds nothing, so every search falls back through all its queries.
     var sparse = new IndexerScript { ApiKey = "sparse-key", Caps = TorznabBoundary.Caps("q,imdbid", "q") };
@@ -1224,6 +1227,7 @@ static async Task RunAsync(string folder, string far, string foreign, CapturingL
             Identity("Example.Show.S01E01.1080p.WEB-DL-QTVCAT") == "verified",
             "A TV release with the series' TMDB id is the series: " + byTitle["Example.Show.S01E01.1080p.WEB-DL-QTVTMDB"].GetRawText());
         Rejected("Example.Show.S01E01.1080p.WEB-DL-QTVOTHER", "identity_mismatch");
+        Rejected("Example.Show.S01E01.1080p.WEB-DL-QTVTWOIDS", "identity_mismatch");
         var filmForSeries = byTitle["Example.Show.The.Movie.2023.1080p.WEB-DL-QTVFILM"];
         Assert(Identity("Example.Show.The.Movie.2023.1080p.WEB-DL-QTVFILM") == "mismatch" && filmForSeries.GetProperty("rejections")
                 .EnumerateArray().Any(item => item.GetProperty("code").GetString() == "identity_mismatch" &&

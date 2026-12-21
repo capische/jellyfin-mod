@@ -48,7 +48,8 @@ public sealed record TorznabItem(
     string? Language = null,
     string? Subs = null,
     string? Comments = null,
-    IReadOnlyList<int>? Categories = null);
+    IReadOnlyList<int>? Categories = null,
+    IReadOnlyList<string>? ConflictingIds = null);
 
 /// <summary>One fetched feed page.</summary>
 /// <param name="Items">The usable rows.</param>
@@ -135,6 +136,27 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
                 .GroupBy(element => ((string?)element.Attribute("name"))?.ToLowerInvariant() ?? string.Empty)
                 .ToDictionary(group => group.Key, group => group.Select(element => ((string?)element.Attribute("value"))?.Trim())
                     .OfType<string>().Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+            // An id is read by its meaning: an IMDb id with or without its tt and leading zeros is one id, and a TMDB or TVDB number
+            // of 0 is Torznab's "none"; any other text stays a value of its own. One that differs between its values is a conflict,
+            // kept as one so the row is refused (Astra re-review, P2 6), never read as no id at all.
+            var conflicts = new List<string>();
+            string? Id(string kind, Func<string, string?> meaning, params string[] names)
+            {
+                var values = names.SelectMany(name => attributes.GetValueOrDefault(name) ?? []).Select(value => (Value: value, Key: meaning(value)))
+                    .Where(value => value.Key is not null).DistinctBy(value => value.Key).ToArray();
+                if (values.Length > 1) conflicts.Add(kind);
+                return values.Length == 1 ? values[0].Value : null;
+            }
+
+            static string? ImdbDigits(string value) => value.TrimStart('t', 'T').TrimStart('0') is var digits && digits.All(char.IsAsciiDigit)
+                ? digits.Length > 0 ? digits : null
+                : value.ToLowerInvariant();
+            static string? Positive(string value) => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number)
+                ? number > 0 ? number.ToString(CultureInfo.InvariantCulture) : null
+                : value.ToLowerInvariant();
+            var imdbId = Id("imdb", ImdbDigits, "imdbid", "imdb");
+            var tmdbId = Id("tmdb", Positive, "tmdbid");
+            var tvdbId = Id("tvdb", Positive, "tvdbid");
             string? Attribute(string name) => attributes.GetValueOrDefault(name) is { Length: > 0 } values ? values[0] : null;
             string? Single(string name) => attributes.GetValueOrDefault(name) is { Length: 1 } values ? values[0] : null;
             string? Joined(string name) => attributes.GetValueOrDefault(name) is { Length: > 0 } values ? string.Join(", ", values) : null;
@@ -174,16 +196,17 @@ public sealed class TorznabClient(IHttpClientFactory clients, ILogger<TorznabCli
                 Double(Attribute("downloadvolumefactor")),
                 Strictest("minimumratio"),
                 Strictest("minimumseedtime") is { } seedTime ? (long)Math.Ceiling(seedTime) : null,
-                Single("imdbid") ?? Single("imdb"),
-                Int(Single("tmdbid")),
-                Int(Single("tvdbid")),
+                imdbId,
+                Int(tmdbId),
+                Int(tvdbId),
                 Int(Single("season")),
                 Int(Single("episode")),
                 Joined("language") ?? Joined("languages"),
                 Joined("subs") ?? Joined("subtitles"),
                 // The release's page on the tracker (Torznab's RSS comments element); checked before anyone sees it.
                 ((string?)item.Element("comments"))?.Trim(),
-                categories));
+                categories,
+                conflicts.Count > 0 ? conflicts : null));
         }
 
         return new TorznabPage(items, Int((string?)response?.Attribute("offset")), Int((string?)response?.Attribute("total")), consumed);
