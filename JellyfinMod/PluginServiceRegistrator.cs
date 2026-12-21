@@ -15,6 +15,7 @@ using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Mvc;
+using MediaBrowser.Controller.Net;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -146,6 +147,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // A title's first-look pictures are made in the background when they land or change, and daily for the library (P5.FU11).
         services.AddSingleton<TitlePictures>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TitlePictures>());
+        // Every open websocket connection and its own user, so the queue reaches each tab and never another account (Astra review).
+        services.AddSingleton<QueueSockets>();
+        services.AddSingleton<IWebSocketListener>(provider => provider.GetRequiredService<QueueSockets>());
         services.AddSingleton<QueuePush>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<QueuePush>());
         // Jellyfin holds the files the import links at once, by its own folder validation (P4.FU12).

@@ -6,8 +6,10 @@ using Jellyfin.Extensions.Json;
 using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using JellyfinMod.Services.Acquisition;
+using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Controller.Session;
+using MediaBrowser.Controller.Net;
+using MediaBrowser.Controller.Net.WebSocketMessages;
 using MediaBrowser.Model.Session;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,8 +19,8 @@ using Microsoft.Extensions.Logging;
 namespace JellyfinMod.Services.Import;
 
 /// <summary>
-/// Pushes the download queue over Jellyfin's own websocket (P5.FU12), so an open page needs no poll: each signed-in user with a
-/// connected session is sent the queue <see cref="QueueReader"/> builds for that user (the same rows, visibility and private
+/// Pushes the download queue over Jellyfin's own websocket (P5.FU12), so an open page needs no poll: each open connection
+/// (<see cref="QueueSockets"/>, every tab's own, by the user its token signed in) is sent the queue <see cref="QueueReader"/> builds for that user (the same rows, visibility and private
 /// queue setting as <c>GET /JellyfinMod/Queue</c>) whenever a row, its state, its percentage or its import changed. At most one
 /// message per <see cref="Interval"/>, the poll's own pace, and the last state always goes out. The message is Jellyfin's
 /// <c>RefreshProgress</c> with string values only, which stock clients read as the refresh of an item nobody has
@@ -29,7 +31,7 @@ namespace JellyfinMod.Services.Import;
 public sealed class QueuePush(
     IServiceScopeFactory scopes,
     DatabaseInitializer readiness,
-    ISessionManager sessions,
+    QueueSockets sockets,
     IUserManager users,
     ClientSnapshotCache snapshots,
     TimeProvider time,
@@ -47,6 +49,9 @@ public sealed class QueuePush(
     /// <summary>How old the shared client snapshot may be for a push; the import monitor reads the client while a download runs.</summary>
     public static readonly TimeSpan Freshness = TimeSpan.FromMinutes(1);
 
+    /// <summary>How long one send may take before it counts as failed and is tried again at the next push.</summary>
+    public static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(10);
+
     /// <summary>The message value that carries the queue's JSON.</summary>
     public const string QueueKey = "JellyfinModQueue";
 
@@ -57,10 +62,10 @@ public sealed class QueuePush(
     public static readonly string NoItem = Guid.Empty.ToString("N");
 
     private readonly CancellationTokenSource _stopping = new();
-    // What each user was last sent, without the read times: with and without a seeding copy's counters.
-    private readonly Dictionary<Guid, Sent> _sent = [];
+    // What each connection was last sent, without the read times: with and without a seeding copy's counters.
+    private readonly Dictionary<IWebSocketConnection, Sent> _sent = new(ReferenceEqualityComparer.Instance);
     private Task _loop = Task.CompletedTask;
-    private string? _sources;
+    private volatile string? _sources;
     private DateTime _refreshed;
     private long _pushes;
 
@@ -101,8 +106,10 @@ public sealed class QueuePush(
                 {
                     await CycleAsync(token).ConfigureAwait(false);
                 }
-                catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
+                // Only the service's own stop ends the loop; a cancelled read or send is one more failed cycle.
+                catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && token.IsCancellationRequested))
                 {
+                    _sources = null;
                     logger.LogWarning("JellyfinMod could not push the download queue; pages keep polling until the next push: {Error}", error.Message);
                 }
             }
@@ -114,63 +121,108 @@ public sealed class QueuePush(
 
     private async Task CycleAsync(CancellationToken token)
     {
-        // Only users with a connected session are worked out and sent to, as Jellyfin's own notifier does.
-        var userIds = sessions.Sessions.Where(session => session.UserId != Guid.Empty && session.SessionControllers.Any(controller => controller.IsSessionActive))
-            .Select(session => session.UserId).Distinct().ToArray();
+        // Every open connection, by the user its own token signed in (Astra review, findings 1 and 6): never a session's additional
+        // users, and each tab's socket, not only a session's most recently active one.
+        var open = sockets.Open();
         lock (_sent)
-            foreach (var gone in _sent.Keys.Except(userIds).ToArray()) _sent.Remove(gone);
-        if (userIds.Length == 0) return;
+        {
+            var current = open.Select(socket => socket.Connection).ToHashSet(ReferenceEqualityComparer.Instance);
+            foreach (var gone in _sent.Keys.Where(connection => !current.Contains(connection)).ToArray()) _sent.Remove(gone);
+        }
+        if (open.Count == 0) return;
 
         using var scope = scopes.CreateScope();
         var database = scope.ServiceProvider.GetRequiredService<ModDbContext>();
         var sources = await SourcesAsync(database, token).ConfigureAwait(false);
         var now = time.GetUtcNow().UtcDateTime;
         var refresh = now - _refreshed >= Refresh;
-        // A user who connected since the last build has been sent nothing yet; the others only when what the rows are read from moved.
+        // A connection that opened since the last build has been sent nothing yet; the others only when what the rows are read from
+        // moved, or a send failed (then _sources was cleared).
         bool fresh;
-        lock (_sent) fresh = userIds.Any(id => !_sent.ContainsKey(id));
+        lock (_sent) fresh = open.Any(socket => !_sent.ContainsKey(socket.Connection));
         if (sources == _sources && !refresh && !fresh) return;
-        _sources = sources;
         if (refresh) _refreshed = now;
 
-        foreach (var user in userIds.Select(users.GetUserById).OfType<Jellyfin.Database.Implementations.Entities.User>())
+        var failed = false;
+        foreach (var group in open.GroupBy(socket => socket.UserId))
         {
-            if (user.HasPermission(PermissionKind.IsDisabled)) continue;
-            // A reader per user: its verdicts are kept per user, and its database context sees this cycle's reads.
-            var reader = scope.ServiceProvider.GetRequiredService<QueueReader>();
-            var result = await reader.ReadAsync(user, user.HasPermission(PermissionKind.IsAdministrator), null, null, Freshness, token)
-                .ConfigureAwait(false);
-            string json, compare, counters;
-            if (result is null)
+            if (users.GetUserById(group.Key) is not { } user || user.HasPermission(PermissionKind.IsDisabled)) continue;
+            try
             {
-                json = compare = counters = Private;
+                failed |= !await PushAsync(scope, user, group.Select(socket => socket.Connection).ToArray(), refresh, token).ConfigureAwait(false);
             }
-            else
+            // One user's failure does not stop the others; that user is sent again next cycle.
+            catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && token.IsCancellationRequested))
             {
-                json = JsonSerializer.Serialize(result, JsonDefaults.Options);
-                compare = JsonSerializer.Serialize(ComparisonForm(result, false), JsonDefaults.Options);
-                counters = JsonSerializer.Serialize(ComparisonForm(result, true), JsonDefaults.Options);
+                failed = true;
+                logger.LogWarning("JellyfinMod could not push the download queue to {User}; it tries again at the next push: {Error}", user.Username, error.Message);
             }
+        }
 
+        // Only a cycle that reached everyone it meant to settles the sources; otherwise the next one builds again.
+        _sources = failed ? null : sources;
+    }
+
+    /// <summary>Builds the user's queue and sends it to each of their connections it differs for; false when a send failed.</summary>
+    private async Task<bool> PushAsync(IServiceScope scope, User user, IReadOnlyList<IWebSocketConnection> connections, bool refresh,
+        CancellationToken token)
+    {
+        // A reader per user: its verdicts are kept per user, and its database context sees this cycle's reads.
+        var reader = scope.ServiceProvider.GetRequiredService<QueueReader>();
+        var result = await reader.ReadAsync(user, user.HasPermission(PermissionKind.IsAdministrator), null, null, Freshness, token)
+            .ConfigureAwait(false);
+        string json, compare, counters;
+        if (result is null)
+        {
+            json = compare = counters = Private;
+        }
+        else
+        {
+            json = JsonSerializer.Serialize(result, JsonDefaults.Options);
+            compare = JsonSerializer.Serialize(ComparisonForm(result, false), JsonDefaults.Options);
+            counters = JsonSerializer.Serialize(ComparisonForm(result, true), JsonDefaults.Options);
+        }
+
+        var delivered = true;
+        foreach (var connection in connections)
+        {
             Sent last;
             bool known;
-            lock (_sent) known = _sent.TryGetValue(user.Id, out last);
+            lock (_sent) known = _sent.TryGetValue(connection, out last);
             // Never sent: a private queue needs no message (the client's own read says so). Sent before: a change goes out at once,
             // a seeding copy's counters that moved only with a refresh.
             if (known ? last.Compare == compare && !(refresh && last.Counters != counters) : result is null)
             {
-                if (!known) lock (_sent) _sent[user.Id] = new(compare, counters);
+                if (!known) lock (_sent) _sent[connection] = new(compare, counters);
                 continue;
             }
 
-            lock (_sent) _sent[user.Id] = new(compare, counters);
-
             var data = new Dictionary<string, string> { ["ItemId"] = NoItem, ["Progress"] = "100", [QueueKey] = json };
-            await sessions.SendMessageToUserSessions([user.Id], SessionMessageType.RefreshProgress, data, token).ConfigureAwait(false);
+            try
+            {
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token);
+                bounded.CancelAfter(SendTimeout);
+                await connection.SendAsync(new OutboundWebSocketMessage<Dictionary<string, string>>
+                {
+                    MessageType = SessionMessageType.RefreshProgress, Data = data, MessageId = Guid.NewGuid()
+                }, bounded.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException && !(error is OperationCanceledException && token.IsCancellationRequested))
+            {
+                // What this connection was last sent stays as it was, so the next cycle sends this state again.
+                delivered = false;
+                logger.LogDebug("JellyfinMod could not send the download queue to a connection of {User}: {Error}", user.Username, error.Message);
+                continue;
+            }
+
+            // Recorded only once the send succeeded.
+            lock (_sent) _sent[connection] = new(compare, counters);
             var count = Interlocked.Increment(ref _pushes);
             logger.LogDebug("Pushed the download queue to {User}: {Rows} rows, {Bytes} bytes (push {Count})", user.Username,
                 result?.Items.Count ?? 0, json.Length, count);
         }
+
+        return delivered;
     }
 
     /// <summary>
@@ -199,7 +251,29 @@ public sealed class QueuePush(
         text.Append('|');
         foreach (var clientId in await database.AcquisitionDownloadClients.AsNoTracking().Select(client => client.Id).OrderBy(id => id)
                      .ToListAsync(token).ConfigureAwait(false))
-            text.Append(clientId).Append(snapshots.Latest(clientId)?.CheckedAt.Ticks).Append(';');
+            text.Append(clientId).Append(Fingerprint(snapshots.Latest(clientId))).Append(';');
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// What the rows show from a client read, without its time and a seeding copy's counters (Astra review, finding 7): the import
+    /// monitor reads the client every two seconds while a download runs, and a read that changed nothing a row shows builds no queue.
+    /// The counters go out with <see cref="Refresh"/>, as before.
+    /// </summary>
+    private static string Fingerprint(ClientSnapshot? snapshot)
+    {
+        if (snapshot is null) return string.Empty;
+        var text = new StringBuilder().Append(snapshot.Reachable).Append(snapshot.Reason).Append(':');
+        foreach (var torrent in snapshot.Torrents.Values.OrderBy(torrent => torrent.InfoHash, StringComparer.Ordinal))
+        {
+            text.Append(torrent.InfoHash).Append(',').Append(torrent.PercentDone).Append(',').Append(torrent.SizeWhenDone).Append(',')
+                .Append(torrent.LeftUntilDone).Append(',').Append(torrent.RateDownload).Append(',').Append(torrent.EtaSeconds).Append(',')
+                .Append(torrent.Status).Append(',').Append(torrent.IsFinished).Append(',').Append(torrent.HasClientError).Append(',')
+                .Append(torrent.QueuePosition);
+            foreach (var file in torrent.Files) text.Append(',').Append(file.BytesCompleted);
+            text.Append(';');
+        }
+
         return text.ToString();
     }
 
