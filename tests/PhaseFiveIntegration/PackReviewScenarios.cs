@@ -72,6 +72,7 @@ internal static class PackReviewScenarios
             Show("race", 260, "Race Show", (1, 1), (1, 2));
             Show("short", 9270, "Short Show", (1, 1), (1, 2), (1, 3));
             Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3));
+            Show("span", 9290, "Span Show", (1, 1), (1, 2));
             await database.SaveChangesAsync();
         }
 
@@ -169,12 +170,24 @@ internal static class PackReviewScenarios
                 .ToListAsync();
         }
 
-        async Task SettleAsync(Guid grabId, int children, string message) => await WaitAsync(async () =>
+        async Task SettleAsync(Guid grabId, int children, string message)
         {
-            await tick();
-            var all = await ChildrenAsync(grabId);
-            return all.Count >= children && all.All(child => !ImportStates.Open.Contains(child.State)) ? true : (bool?)null;
-        }, message, 60);
+            try
+            {
+                await WaitAsync(async () =>
+                {
+                    await tick();
+                    var all = await ChildrenAsync(grabId);
+                    return all.Count >= children && all.All(child => !ImportStates.Open.Contains(child.State)) ? true : (bool?)null;
+                }, message, 60);
+            }
+            catch (InvalidOperationException error) when (error.Message.StartsWith("Timed out", StringComparison.Ordinal))
+            {
+                // A timeout names each import's state, so a stuck one can be told from a missing one.
+                throw new InvalidOperationException(error.Message + ": " + string.Join(" | ",
+                    (await ChildrenAsync(grabId)).Select(child => $"{child.EpisodeId} {child.State} {child.Reason} {child.ReplaceState} {child.SourceLocalPath}")));
+            }
+        }
 
         // ---------------- Add: the held S01E01 gains the pack's file as another version, the missing S01E02 is filled. The
         // missing episode is claimed under its own key, so a single-episode grab of it is refused while the pack holds it
@@ -765,6 +778,52 @@ internal static class PackReviewScenarios
             !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E03.mkv")),
             "The pack's two full episodes are imported and neither of E03's samples is taken for the episode: " +
             string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId == ids["smpls1e3"]} {child.State} {child.Reason} {child.SourceLocalPath}")));
+
+        // ---------------- Astra re-review, P1 3: Span Show's one file holds S01E01 and S01E02 by Jellyfin's reading (its
+        // IndexNumberEnd), and like every such file it is bound to S01E01 alone, S01E02 covered with no binding of its own. A
+        // Replace pack with only S01E01 must not remove it, which would leave S01E02 with no file; it is refused as a file of
+        // several episodes, as an upgrade's is. Before, it was removed.
+        var spanFolder = Path.Combine(world.Tv.Location, "Span Show (2022) [tmdbid-9290]", "Season 01");
+        Directory.CreateDirectory(spanFolder);
+        var spanOld = Path.Combine(spanFolder, "Span Show S01E01.mkv");
+        await File.WriteAllBytesAsync(spanOld, RandomNumberGenerator.GetBytes(4096));
+        // Jellyfin's metadata gives every S01E01 file of the show its TMDB id, the new one too.
+        world.Native.EpisodeTmdbId = file => Path.GetDirectoryName(file) == spanFolder && Path.GetFileName(file).Contains("S01E01", StringComparison.Ordinal)
+            ? 9290 * 100 + 11 : null;
+        world.Native.EpisodeLastNumber = file => file == spanOld ? 2 : null;
+        world.Native.Scan(Path.GetDirectoryName(spanFolder)!);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            await using var database = new ModDbContext(dbPath);
+            var bound = await database.EpisodeBindings.AsNoTracking()
+                .Where(binding => binding.EpisodeId == ids["spans1e1"] || binding.EpisodeId == ids["spans1e2"]).ToListAsync();
+            return bound.Count == 1 && bound[0].EpisodeId == ids["spans1e1"] && !bound[0].IdentityUnverified && bound[0].MediaPath == spanOld
+                ? true : (bool?)null;
+        }, "Span Show's two-episode file is bound to S01E01 alone, verified");
+        var spanName = "Span.Show.S01.1080p.WEB-DL-GRP";
+        var spanPack = TorrentFixture.Multi(spanName, ("Span.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size));
+        torznab.Torrents["spanpack"] = spanPack.Bytes;
+        transmission.Register(spanPack);
+        lock (torznab.MovieItems)
+            torznab.TvItems.Add(new(spanName, "guid-spanpack", torznab.Download("spanpack"), Size, 25, new() { ["tvdbid"] = "9390" }));
+        var spanId = await GrabPackAsync("span", "scope=season&seasonNumber=1", spanName, "replace", "replace");
+        transmission.Progress(spanPack.InfoHash, 1.0);
+        await SettleAsync(spanId, 2, "Every import of the Span Show pack is final");
+        foreach (var child in await ChildrenAsync(spanId))
+            if (child.DestinationPath is { } probed) world.Native.Probe(probed);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            var child = (await ChildrenAsync(spanId)).SingleOrDefault(value => value.EpisodeId == ids["spans1e1"]);
+            return child?.ReplaceState is ReplaceStates.Done or ReplaceStates.Refused ? true : (bool?)null;
+        }, "Span Show's S01E01 replacement is decided");
+        var spanE1Import = (await ChildrenAsync(spanId)).Single(value => value.EpisodeId == ids["spans1e1"]);
+        Assert(spanE1Import.State == ImportStates.Completed && spanE1Import.ReplaceState == ReplaceStates.Refused &&
+            spanE1Import.ReplaceDetail?.Contains("multi_episode_unsupported", StringComparison.Ordinal) == true && File.Exists(spanOld),
+            $"The two-episode file stays beside the new S01E01: {spanE1Import.ReplaceState} {spanE1Import.ReplaceDetail}");
+        world.Native.EpisodeTmdbId = null;
+        world.Native.EpisodeLastNumber = null;
     }
 
     private static void Assert(bool condition, string message) => Phase5.Assert(condition, message);

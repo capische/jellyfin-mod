@@ -305,6 +305,11 @@ public sealed class RetentionExecutor(
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.IdentityUnverified);
         var (reason, observed) = await CheckRemovableAsync(target, cancellationToken).ConfigureAwait(false);
         if (reason is not null) return RetentionExecutionResult.NotStarted(bindingId, reason);
+        // A file that holds several episodes is never replaced, as an upgrade never replaces one (Astra re-review, P1 3): the
+        // successor is one episode's file, and an episode the old file also holds may have no other file or binding of its own.
+        // Read here, under the locks, by Jellyfin's ending number and by the file's own name.
+        if (episodeId is not null && SpansEpisodes(target.ItemId, target.Path))
+            return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MultiEpisodeUnsupported);
         if (!await ImportedFilePresentAsync(successorImportId, entryId, episodeId, cancellationToken).ConfigureAwait(false) ||
             await SuccessorIsTargetAsync(successorImportId, bindingId, observed, cancellationToken).ConfigureAwait(false) ||
             !await SuccessorPlayableAsync(successorImportId, cancellationToken).ConfigureAwait(false))
@@ -446,6 +451,21 @@ public sealed class RetentionExecutor(
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             return false;
+        }
+    }
+
+    /// <summary>Whether an episode's file holds more than one episode: by Jellyfin's ending number, or by its name. Unreadable counts.</summary>
+    private bool SpansEpisodes(Guid itemId, string? path)
+    {
+        if (Automation.VersionQuality.NamesSeveralEpisodes(path)) return true;
+        try
+        {
+            return library.GetItemById(itemId) is MediaBrowser.Controller.Entities.TV.Episode { IndexNumberEnd: { } last } episode &&
+                (episode.IndexNumber is not { } first || last > first);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return true;
         }
     }
 

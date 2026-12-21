@@ -152,6 +152,9 @@ internal sealed partial class NativeWorld
     /// </summary>
     public Func<string, int?>? EpisodeTmdbId { get; set; }
 
+    /// <summary>The last episode Jellyfin reads a scanned episode file to hold (its <c>IndexNumberEnd</c>), or null for one episode.</summary>
+    public Func<string, int?>? EpisodeLastNumber { get; set; }
+
     /// <summary>
     /// Each user's played items, as Jellyfin's user data holds them, for item queries that ask for played items (the download
     /// order reads each viewer's furthest played episode). Item reads through the user data manager are unaffected.
@@ -359,6 +362,7 @@ internal sealed partial class NativeWorld
             DateCreated = DateTime.UtcNow, DateLastRefreshed = RefreshedAt(file)
         };
         if (EpisodeTmdbId?.Invoke(file) is { } tmdb) episode.ProviderIds["Tmdb"] = tmdb.ToString(CultureInfo.InvariantCulture);
+        episode.IndexNumberEnd = EpisodeLastNumber?.Invoke(file);
         lock (series.Items) series.Items.Add(episode);
         _items[episode.Id] = episode;
         _added?.Invoke(this, new ItemChangeEventArgs { Item = episode });

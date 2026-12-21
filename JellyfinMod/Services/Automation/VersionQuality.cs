@@ -217,12 +217,18 @@ public static class VersionQuality
     private static HeldVersion Held(Guid bindingId, Guid itemId, string? path)
     {
         var (quality, resolution) = Parse(path);
-        // A name that numbers several episodes, or one whose numbering cannot be read as one season's episodes, is never taken
-        // for a single episode (hard-coded audit, finding 4).
+        return new HeldVersion(bindingId, itemId, path, quality, resolution, NamesSeveralEpisodes(path));
+    }
+
+    /// <summary>
+    /// Whether a file's name numbers several episodes, or numbers them in a way that cannot be read as one season's episodes: such
+    /// a file is never taken for a single episode (hard-coded audit, finding 4).
+    /// </summary>
+    public static bool NamesSeveralEpisodes(string? path)
+    {
         var parsed = string.IsNullOrWhiteSpace(path) ? null : ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path));
-        var multiEpisode = parsed is not null && (parsed.EpisodeNumbers.Count > 1 ||
+        return parsed is not null && (parsed.EpisodeNumbers.Count > 1 ||
             parsed.SeasonNumber is not null && parsed.EpisodeNumbers.Count == 0 && !parsed.SeasonPack);
-        return new HeldVersion(bindingId, itemId, path, quality, resolution, multiEpisode);
     }
 }
 
