@@ -399,6 +399,27 @@ internal static partial class Suite
             Assert(calls.Count == 0, "and the next scan asks nothing either", Targets(calls));
             await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 300000-360000, Recap 2000-7000", "and the Recap stays");
 
+            // L2. The same takeover with Recap switched off (Astra review, finding 11): the first of the stock plugin's two intros is a
+            // recap, so it is left out as a fresh answer leaves it out, never served as an intro to skip; the record follows, so the
+            // next scan asks nothing.
+            await CleanSlateAsync(jellyfin, fake, items);
+            await PatchAsync(jellyfin, new JsonObject { ["recap"] = false });
+            Directory.Delete(standInFolder, true);
+            InstallStandIn(workspace, standInFolder);
+            await jellyfin.RestartAsync(name);
+            Assert((string?)(await jellyfin.GetAsync("JellyfinMod/IntroDb/Status"))!["stock"] == "active", "The stand-in is loaded again");
+            calls = await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 2000-7000, Intro 300000-360000", "The stock plugin writes its two intros again");
+            await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/StockPlugin");
+            await jellyfin.RestartAsync(name);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "The takeover with Recap off asks nothing", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 300000-360000", "With Recap off, the taken-over first of two intros is left out, not kept as an Intro");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count == 0, "and the next scan asks nothing: the record counts the rows left", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, "Intro 300000-360000", "and the intro alone stays");
+            await PatchAsync(jellyfin, new JsonObject { ["recap"] = true });
+
             Console.WriteLine($"PASS: IntroDbIntegration — found, remembered across a restart, kept on every non-answer, refresh, daily limit, segment kinds, switch, Look Again Now, key, display order, stock plugin stand-aside and takeover, recap from two intros and its subtitle name ({watch.Elapsed.TotalSeconds:F0}s)");
             return 0;
         }

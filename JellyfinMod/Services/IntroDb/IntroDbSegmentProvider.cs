@@ -85,17 +85,30 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         if (record is null && existing.Count > 0)
         {
             // Rows already here and no record: the stock plugin found them before JellyfinMod took over. Remember them as found,
-            // due at a time spread over the refresh window, so the takeover makes no burst of requests (plan §3.3, seeding).
+            // due at a time spread over the refresh window, so the takeover makes no burst of requests (plan §3.3, seeding). An episode
+            // that aired this week is due the next day all the same (Astra review, finding 10).
+            var seeded = RecapFirstOfTwoIntros(existing, settings);
             database.IntroDbLookups.Add(new IntroDbLookup
             {
-                ItemId = item.Id, AskedAt = now, Outcome = IntroDbOutcomes.Found, DueAt = now + Spread(settings, seeding: true),
-                Segments = existing.Count
+                ItemId = item.Id, AskedAt = now, Outcome = IntroDbOutcomes.Found, DueAt = now + Wait(item, now, Spread(settings, seeding: true)),
+                Segments = seeded.Count
             });
             await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return RecapFirstOfTwoIntros(existing, settings);
+            return seeded;
         }
 
-        if (record is not null && !Due(record, existing.Count, now)) return RecapFirstOfTwoIntros(existing, settings);
+        if (record is not null && !Due(record, item, existing.Count, now))
+        {
+            // A recap dropped because Recap is off leaves one row fewer; the record follows, so the next scan does not ask again.
+            var kept = RecapFirstOfTwoIntros(existing, settings);
+            if (kept.Count != existing.Count && record.Outcome == IntroDbOutcomes.Found)
+            {
+                record.Segments = kept.Count;
+                await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return kept;
+        }
 
         // A file that just arrived is not read yet. Without its length, credits that run to the end have no end and were dropped,
         // and the item then waited a month (idb.r2). Nothing is recorded, so the pass after its metadata asks (IntroDbTriggers).
@@ -160,14 +173,21 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// <summary>
     /// Whether a recorded item is asked now. A found item waits for its due time, unless its rows are no longer the ones it
     /// wrote (Jellyfin's segment editor, a replace-all refresh removed them): then it is asked at once. A not-found or refused
-    /// item waits for its due time.
+    /// item waits for its due time. An episode that aired within the last week is due a day after it was last asked, whatever its
+    /// stored due time (Astra review, finding 10): a lookup recorded before its air date was known, or seeded from the stock plugin's
+    /// rows, kept the long wait.
     /// </summary>
-    private static bool Due(IntroDbLookup record, int existingCount, DateTime now) => record.Outcome switch
+    private static bool Due(IntroDbLookup record, BaseItem item, int existingCount, DateTime now) => record.Outcome switch
     {
-        IntroDbOutcomes.Found => existingCount != record.Segments || record.DueAt is not { } due || due <= now,
-        IntroDbOutcomes.NotFound or IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now,
+        IntroDbOutcomes.Found => existingCount != record.Segments || record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
+        IntroDbOutcomes.NotFound or IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
         _ => true
     };
+
+    private static bool DailyDue(IntroDbLookup record, BaseItem item, DateTime now) =>
+        Recent(item, now) && record.AskedAt + DailyWait <= now;
+
+    private static bool Recent(BaseItem item, DateTime now) => item is Episode && item.PremiereDate is { } aired && aired > now.AddDays(-7);
 
     /// <summary>
     /// When a found item is asked again: the refresh window ±25 %, or a seeded one anywhere within the window; the hidden test
@@ -186,7 +206,7 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// to TheIntroDB (idb.r3, the user 2026-12-19). Twenty hours, so the scan every twelve hours asks once a day.
     /// </summary>
     private static TimeSpan Wait(BaseItem item, DateTime now, TimeSpan usual) =>
-        item is Episode && item.PremiereDate is { } aired && aired > now.AddDays(-7) && usual > DailyWait ? DailyWait : usual;
+        Recent(item, now) && usual > DailyWait ? DailyWait : usual;
 
     private static async Task<IntroDbLookup> RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due,
         int segments, CancellationToken cancellationToken)
@@ -253,14 +273,16 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     /// <summary>
     /// The same rule for rows already saved (idb.r1): two or more Intro rows, no Recap, the first starting within the opening
-    /// minute, and Recap switched on — the first becomes a Recap, so items imported before the rule pick it up at the next scan
-    /// with no request. Jellyfin rewrites the rows because a type differs; the count stays, so <see cref="Due"/> is unchanged.
+    /// minute — the first is a recap, so items imported before the rule pick it up at the next scan with no request. With Recap
+    /// switched on it becomes a Recap (Jellyfin rewrites the rows because a type differs; the count stays); with Recap off it is left
+    /// out, as a fresh answer leaves it out (Astra review, finding 11), so a "Previously on" is never skipped as an intro.
     /// </summary>
     private static IReadOnlyList<MediaSegmentDto> RecapFirstOfTwoIntros(IReadOnlyList<MediaSegmentDto> segments, PluginConfiguration settings)
     {
         var intros = segments.Where(segment => segment.Type == MediaSegmentType.Intro).OrderBy(segment => segment.StartTicks).ToList();
-        if (!settings.IntroDbRecap || intros.Count < 2 || segments.Any(segment => segment.Type == MediaSegmentType.Recap) ||
+        if (intros.Count < 2 || segments.Any(segment => segment.Type == MediaSegmentType.Recap) ||
             intros[0].StartTicks >= RecapWithinMs * TimeSpan.TicksPerMillisecond) return segments;
+        if (!settings.IntroDbRecap) return segments.Where(segment => !ReferenceEquals(segment, intros[0])).ToList();
         return segments.Select(segment => ReferenceEquals(segment, intros[0])
             ? new MediaSegmentDto { Id = segment.Id, ItemId = segment.ItemId, Type = MediaSegmentType.Recap, StartTicks = segment.StartTicks, EndTicks = segment.EndTicks }
             : segment).ToList();
