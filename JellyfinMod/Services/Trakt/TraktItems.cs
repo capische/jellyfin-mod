@@ -151,8 +151,12 @@ public static class TraktItems
         {
             var season = entry?["season"]?.GetValue<int>();
             var number = entry?["number"]?.GetValue<int>();
+            // The episode's own ids pick it when the answer carries them; otherwise every sent episode with that numbering stays
+            // failed, since the answer cannot tell which show's it was, and a failure is never reported as a success
+            // (hard-coded audit, finding 36).
             var matches = sent.OfType<Episode>().Where(item => item.ParentIndexNumber == season && number is { } value && Numbers(item).Contains(value)).ToList();
-            if (matches.Count == 1) failed.Add(matches[0].Id);
+            var byIds = matches.Where(item => Same(entry?["ids"], item)).ToList();
+            foreach (var match in byIds.Count > 0 ? byIds : matches) failed.Add(match.Id);
         }
     }
 

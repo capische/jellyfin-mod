@@ -328,8 +328,12 @@ public sealed class TraktSyncService(
 
             if (account.RemoveUnwatched && !placeholdersOnly)
             {
+                // A file of several episodes is removed only when Trakt has every one of them, the only state an unplayed file
+                // here can stand for; a watch of only some of them is kept, as the import leaves the file unplayed for it
+                // (hard-coded audit, finding 8).
                 var remove = Items(user, account, played: false).Where(item => !IsHeld(account.UserId, item.Id) &&
-                    Numbers(item).Any(number => HasPlay(item, number, movies, shows, honourReset: true))).Select(item => (item, (DateTime?)null)).ToList();
+                    Numbers(item).ToList() is { Count: > 0 } numbers && numbers.All(number => HasPlay(item, number, movies, shows, honourReset: true)))
+                    .Select(item => (item, (DateTime?)null)).ToList();
                 if (remove.Count > 0)
                 {
                     var answer = await trakt.SendAsync(HttpMethod.Post, "/sync/history/remove", TraktItems.Batch(remove, library), token, cancellationToken, log).ConfigureAwait(false);

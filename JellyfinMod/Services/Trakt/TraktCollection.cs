@@ -24,7 +24,7 @@ namespace JellyfinMod.Services.Trakt;
 /// title was in when it was removed, which also decide whether it is in a library the person switched off). With "Send file
 /// details" on, the sync also sends the titles the collection holds with other file details than their files have.
 /// </summary>
-public sealed class TraktCollection(
+public sealed partial class TraktCollection(
     ILibraryManager library,
     IUserManager users,
     TraktAccounts accounts,
@@ -251,9 +251,16 @@ public sealed class TraktCollection(
         var audio = streams.Where(stream => stream.Type == MediaStreamType.Audio).OrderByDescending(stream => stream.IsDefault).FirstOrDefault();
         if (video is null && audio is null) return null;
         var details = new JsonObject { ["media_type"] = "digital" };
-        if (video?.Width is { } width)
+        // Either dimension decides, so a 1440×1080 (4:3) or a 1920×800 (scope) picture is still 1080 lines; interlaced pictures
+        // take Trakt's interlaced values (hard-coded audit, finding 37).
+        if (video is { Width: { } width } || video is { Height: > 0 })
         {
-            details["resolution"] = width >= 3800 ? "uhd_4k" : width >= 1900 ? "hd_1080p" : width >= 1200 ? "hd_720p" : "sd_480p";
+            var (w, h, i) = (video.Width ?? 0, video.Height ?? 0, video.IsInterlaced);
+            details["resolution"] = w >= 3800 || h >= 2100 ? "uhd_4k"
+                : w >= 1900 || h >= 1060 ? i ? "hd_1080i" : "hd_1080p"
+                : w >= 1200 || h >= 700 ? "hd_720p"
+                : h >= 560 ? i ? "sd_576i" : "sd_576p"
+                : i ? "sd_480i" : "sd_480p";
         }
 
         var hdr = video?.VideoRangeType.ToString() ?? string.Empty;
@@ -277,11 +284,31 @@ public sealed class TraktCollection(
             };
         }
 
-        if (audio?.Channels is { } channels) details["audio_channels"] = channels switch { >= 8 => "7.1", >= 6 => "5.1", >= 1 => $"{channels}.0", _ => null };
+        if (audio is not null) details["audio_channels"] = AudioChannels(audio);
         foreach (var key in details.Where(pair => pair.Value is null).Select(pair => pair.Key).ToList()) details.Remove(key);
         details["3d"] = item is Movie { Video3DFormat: not null };
         return details;
     }
+
+    /// <summary>Trakt's documented <c>audio_channels</c> values.</summary>
+    private static readonly HashSet<string> TraktChannels = ["1.0", "2.0", "2.1", "3.0", "3.1", "4.0", "4.1", "5.0", "5.1", "6.1", "7.1", "9.1", "10.1"];
+
+    /// <summary>
+    /// The track's channels as Trakt lists them, read from its layout (<c>5.1(side)</c> and <c>5.1.2</c> give 5.1, height
+    /// channels having no value of their own; <c>stereo</c> 2.0), and from the channel count only when the layout says
+    /// nothing; a value Trakt does not list is left out (hard-coded audit, finding 37).
+    /// </summary>
+    private static string? AudioChannels(MediaStream audio)
+    {
+        var layout = audio.ChannelLayout?.Trim().ToLowerInvariant();
+        var named = layout switch { "mono" => "1.0", "stereo" => "2.0", "quad" or "quad(side)" => "4.0", _ => null };
+        if (named is null && layout is not null && LayoutPattern().Match(layout) is { Success: true } match) named = match.Value;
+        named ??= audio.Channels switch { >= 8 => "7.1", >= 6 => "5.1", >= 1 and var count => $"{count}.0", _ => null };
+        return named is not null && TraktChannels.Contains(named) ? named : null;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\d{1,2}\.\d")]
+    private static partial System.Text.RegularExpressions.Regex LayoutPattern();
 
     /// <summary>
     /// Whether the collection holds the title: a movie, or every episode of the file's range (a show Trakt lists without its seasons

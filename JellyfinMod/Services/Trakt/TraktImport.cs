@@ -66,13 +66,14 @@ public sealed class TraktImport(
             Recursive = true,
             IsVirtualItem = false
         }).Where(item => TraktItems.CanShareWatch(item, account, library) && (!placeholdersOnly || TraktPlaceholders.IsPlaceholder(item))).ToList();
-        // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is (count and
-        // newest addition).
+        // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is: a hash of
+        // every title's id, provider ids and numbering, so a corrected id or numbering opens it as an addition does (hard-coded
+        // audit, finding 35). It is computed from the items already read, with no further read.
         var stamp = JsonSerializer.Serialize(new
         {
             trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
             options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}{(placeholdersOnly ? "/placeholders" : string.Empty)}",
-            library = $"{items.Count}/{(items.Count > 0 ? items.Max(item => item.DateCreated).Ticks : 0)}"
+            library = LibraryStamp(items)
         });
         if (stamp == account.ImportStamps) return new(0, null);
 
@@ -150,7 +151,25 @@ public sealed class TraktImport(
         return new(changed.Count, null);
     }
 
-    /// <summary>Trakt's play of this title: its count and last time, or null (a rewatch reset counts plays before it as none).</summary>
+    private static string LibraryStamp(IEnumerable<BaseItem> items)
+    {
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        foreach (var item in items.OrderBy(item => item.Id))
+        {
+            var line = string.Join('|', item.Id.ToString("N"), item.GetProviderId(MetadataProvider.Tmdb), item.GetProviderId(MetadataProvider.Imdb),
+                item.GetProviderId(MetadataProvider.Tvdb), item.ParentIndexNumber, item.IndexNumber, (item as Episode)?.IndexNumberEnd,
+                (item as Episode)?.SeriesId.ToString("N")) + "\n";
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(line));
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
+    /// <summary>
+    /// Trakt's play of this title: its count and last time, or null (a rewatch reset counts plays before it as none). A file of
+    /// several episodes is played only when Trakt has every one of them (hard-coded audit, finding 8): its plays are the fewest
+    /// of any, its time the latest; a watch of only some of them leaves the file as it is, since one file cannot be part played.
+    /// </summary>
     private (int Plays, DateTime At)? Watch(BaseItem item, IReadOnlyList<JsonNode> movies, IReadOnlyList<JsonNode> shows)
     {
         if (item is Movie)
@@ -159,7 +178,19 @@ public sealed class TraktImport(
             return entry is not null && Time(entry["last_watched_at"]) is { } at ? (Math.Max(1, entry["plays"]?.GetValue<int>() ?? 1), at) : null;
         }
 
-        if (item is not Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode || library.GetItemById(episode.SeriesId) is not Series series) return null;
+        if (item is not Episode { ParentIndexNumber: { } season } episode || library.GetItemById(episode.SeriesId) is not Series series) return null;
+        (int Plays, DateTime At)? all = null;
+        foreach (var number in TraktItems.Numbers(episode))
+        {
+            if (EpisodeWatch(series, season, number, shows) is not { } one) return null;
+            all = all is { } so ? (Math.Min(so.Plays, one.Plays), so.At > one.At ? so.At : one.At) : one;
+        }
+
+        return all;
+    }
+
+    private static (int Plays, DateTime At)? EpisodeWatch(Series series, int season, int number, IReadOnlyList<JsonNode> shows)
+    {
         foreach (var show in shows.Where(candidate => TraktItems.Same(candidate["show"]?["ids"], series)))
         {
             var reset = Time(show["reset_at"]);
@@ -173,11 +204,15 @@ public sealed class TraktImport(
         return null;
     }
 
-    /// <summary>Whether a playback entry (<c>{ type, movie | show + episode }</c>) names this item.</summary>
+    /// <summary>
+    /// Whether a playback entry (<c>{ type, movie | show + episode }</c>) names this item. A file of several episodes is never
+    /// named: a paused point in one of them is no point in the whole file (hard-coded audit, finding 8).
+    /// </summary>
     private bool Names(JsonNode entry, BaseItem item)
     {
         if (item is Movie) return entry["type"]?.GetValue<string>() == "movie" && TraktItems.Same(entry["movie"]?["ids"], item);
-        return item is Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode && entry["type"]?.GetValue<string>() == "episode" &&
+        return item is Episode { IndexNumber: { } number, ParentIndexNumber: { } season } episode && TraktItems.Numbers(episode).Count() == 1 &&
+            entry["type"]?.GetValue<string>() == "episode" &&
             entry["episode"]?["season"]?.GetValue<int>() == season && entry["episode"]?["number"]?.GetValue<int>() == number &&
             library.GetItemById(episode.SeriesId) is Series series && TraktItems.Same(entry["show"]?["ids"], series);
     }
