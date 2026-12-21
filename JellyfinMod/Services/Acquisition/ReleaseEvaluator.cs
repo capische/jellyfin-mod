@@ -342,8 +342,10 @@ public static class ReleaseEvaluator
         var tvCategory = facts.Categories.Any(category => category is >= 5000 and <= 5999);
         var movieCategory = facts.Categories.Any(category => category is >= 2000 and <= 2999);
         // TVDB lists films too, so its id names a series only when nothing says otherwise: a film category with no episode
-        // marking leaves the kind undecided (hard-coded audit, finding 21).
-        if (facts.TvdbId is not null) return movieCategory && !tvCategory && !episodic ? (null, false) : ("series", true);
+        // marking leaves the kind undecided (hard-coded audit, finding 21). Two different TVDB ids name no one series, but they
+        // still say the indexer files the release as a series (Astra re-review 3, P2 5).
+        var tvdbReported = facts.TvdbId is not null || facts.ConflictingIds?.Contains("tvdb") == true;
+        if (tvdbReported) return movieCategory && !tvCategory && !episodic ? (null, false) : ("series", true);
         if (tvCategory && !movieCategory && (episodic || facts.Parsed.Year is null)) return ("series", true);
         if (episodic) return ("series", false);
         if (movieCategory && !tvCategory) return ("movie", true);

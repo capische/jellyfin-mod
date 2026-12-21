@@ -359,6 +359,19 @@ internal static class TrackerTitleScenarios
             Eligible(idRows, sameId, "bluray-1080p", "verified");
             Rejected(idRows, twoIds, "identity_mismatch");
 
+            // ---- Astra re-review 3, P2 5: two different TVDB ids still say the indexer files the release as a series. A row with no
+            // category, Inception's TMDB number and two TVDB ids is refused for the film; before, the conflict erased the TVDB evidence
+            // and the TMDB number verified it.
+            const string twoTvdb = "Inception.2010.1080p.BluRay.x264-TWOTVDB";
+            feed.MovieItems.Clear();
+            feed.MovieItems.Add(Row(twoTvdb, 2040) with
+            {
+                Categories = [], Attributes = new() { ["tmdbid"] = "27205", ["tvdbid"] = "300", ["TVDBID"] = "301" }
+            });
+            var tvdbRows = (await ReadAsync(await admin.GetAsync($"/JellyfinMod/Releases?entryId={inception}"), 200, "A row with two TVDB ids"))
+                .GetProperty("candidates").EnumerateArray().ToDictionary(row => row.GetProperty("rawTitle").GetString()!);
+            Rejected(tvdbRows, twoTvdb, "identity_mismatch");
+
             // ---- 2026-10-26 (beta, The Matrix): an entry still named after its library folder is searched by its title alone.
             // Every text-only tracker answered "The Matrix (1999) [tmdbid-603]" with nothing.
             var heat = Guid.NewGuid();
