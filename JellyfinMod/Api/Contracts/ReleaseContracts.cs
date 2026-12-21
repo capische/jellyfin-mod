@@ -74,7 +74,7 @@ public sealed record ReleaseProfileDto(
 /// <c>add</c> for another version beside what is held, and <c>replace</c> only while the "Upgrade episodes and allow Replace"
 /// switch is on. A web client that finds no list offers what it did before.
 /// </param>
-/// <param name="HeldFiles">For a movie's another version, how many files the movie holds: what Replace removes. Absent otherwise.</param>
+/// <param name="HeldFiles">For a movie's or an episode's another version, how many files it holds: what Replace removes. Absent otherwise.</param>
 public sealed record GrabAvailabilityDto(
     [property: JsonPropertyName("available")] bool Available,
     [property: JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Reason,
