@@ -836,6 +836,19 @@ internal static partial class Phase5
             $"A goal raised while the release waited sends it back to waiting (Codex delta review 1, P2): {raisedDuringWait.State}/{raisedDuringWait.Reason}");
         (heldB.SeedRatioMode, heldB.SeedRatioLimit) = (2, 2);
 
+        // Hard-coded audit, finding 2: the client puts the torrent on the session's ratio (mode 0), which is 3.0, while it has
+        // seeded 1.5, above the floor of 1.0. The release reads mode 0 through the session, as the seed reader does, and waits;
+        // before, mode 0 read as no client goal and the torrent was detached.
+        transmission.SessionRatioLimit = 3.0;
+        heldB.SeedRatioMode = 0;
+        await Tick();
+        var sessionRatio = await SeedB();
+        transmission.SessionRatioLimit = null;
+        heldB.SeedRatioMode = 2;
+        Assert(sessionRatio is { State: SeedReleaseStates.Waiting, Reason: SeedReleaseReasons.GoalUnmet } &&
+            transmission.Torrents.ContainsKey(hashB) && File.Exists(completedB.SourceLocalPath!),
+            $"A torrent on the session's ratio of 3.0 at 1.5 waits for it (hard-coded audit, finding 2): {sessionRatio.State}/{sessionRatio.Reason}");
+
         // The client refuses the first removal; the retry finds the goal raised meanwhile and goes back to waiting. Two
         // refusals cover a tick of the import monitor's own that may land before the goal is raised.
         transmission.FailRemoves = 2;

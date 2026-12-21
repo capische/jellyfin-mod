@@ -1,3 +1,5 @@
+using JellyfinMod.Services;
+
 namespace JellyfinMod.Services.Acquisition;
 
 /// <summary>A configured client resolved for one call, including its secret. Never logged or serialized.</summary>
@@ -56,8 +58,17 @@ public sealed record ClientTorrentStatus(
     bool HasClientError,
     IReadOnlyList<ClientTorrentFile> Files,
     int BandwidthPriority = 0,
-    int? QueuePosition = null)
+    int? QueuePosition = null,
+    string? IncompleteDirectory = null,
+    bool RenamePartialFiles = false)
 {
+    /// <summary>
+    /// Every client path a file's data can have now: the download directory or the client's incomplete directory, under its own
+    /// name or its partial name (hard-coded audit, finding 1). The final path comes first.
+    /// </summary>
+    public IReadOnlyList<string> DataLocations(ClientTorrentFile file) =>
+        TransmissionSessionSettings.Locations(DownloadDirectory ?? string.Empty, file.Name, IncompleteDirectory, RenamePartialFiles);
+
     /// <summary>Gets a value indicating whether every wanted byte is downloaded.</summary>
     public bool Complete => LeftUntilDone == 0 && PercentDone >= 1 && Files.Where(file => file.Wanted)
         .All(file => file.BytesCompleted >= file.Length);

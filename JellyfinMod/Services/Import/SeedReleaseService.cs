@@ -378,7 +378,7 @@ public sealed class SeedReleaseService(
         var mappings = await database.DownloadClientPathMappings.AsNoTracking()
             .Where(mapping => mapping.DownloadClientId == client.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
         var current = ImportPaths.ResolveTorrentData(torrent, mappings, client, files);
-        if (IsInsideLibrary(seed.SeedingPath) || current is null || current.Any(IsInsideLibrary))
+        if (IsInsideLibrary(seed.SeedingPath) || current is null || current.Any(data => IsInsideLibrary(data.Path)))
         {
             await BlockAsync(seed, SeedReleaseReasons.SeedingInsideLibrary,
                 "The torrent's data is not in a mapped download folder outside every library; removing it could delete library media.")
@@ -386,9 +386,9 @@ public sealed class SeedReleaseService(
             return (null, default, []);
         }
 
-        var verified = TorrentDataRemoval.Inspect(torrent, current, files);
+        var verified = TorrentDataRemoval.Inspect(current, files);
         if (!files.TryInspect(seed.SeedingPath, out var seeding) || seeding.PhysicalIdentity != seed.SeedingPhysicalIdentity ||
-            !current.Contains(seeding.CanonicalPath, StringComparer.Ordinal) || verified is null ||
+            !current.Any(data => string.Equals(data.Path, seeding.CanonicalPath, StringComparison.Ordinal)) || verified is null ||
             !verified.Any(file => file.Path == seeding.CanonicalPath && file.PhysicalIdentity == seed.SeedingPhysicalIdentity))
         {
             await BlockAsync(seed, SeedReleaseReasons.SeedingUnavailable,

@@ -16,9 +16,7 @@ public sealed class TransmissionSeedClient(
     ILogger<TransmissionSeedClient> logger,
     AcquisitionSecretStore? secrets = null)
 {
-    private static readonly string[] SessionFields =
-        ["version", "seedRatioLimited", "seedRatioLimit", "idle-seeding-limit-enabled", "idle-seeding-limit",
-            "incomplete-dir", "incomplete-dir-enabled", "rename-partial-files"];
+    private static readonly string[] SessionFields = ["version", .. TransmissionSessionSettings.Fields];
     private static readonly string[] TorrentFields =
     [
         "id", "hashString", "downloadDir", "files", "fileStats", "leftUntilDone", "percentDone", "status", "uploadRatio",
@@ -140,29 +138,20 @@ public sealed class TransmissionSeedClient(
 
     private static bool Success(JsonElement root, out JsonElement arguments) => TransmissionRpc.Success(root, out arguments);
 
-    private static TransmissionSession ParseSession(JsonElement arguments) => new(
-        arguments.TryGetProperty("seedRatioLimited", out var ratioEnabled) && ratioEnabled.GetBoolean(),
-        arguments.TryGetProperty("seedRatioLimit", out var ratioLimit) ? ratioLimit.GetDouble() : 0,
-        arguments.TryGetProperty("idle-seeding-limit-enabled", out var idleEnabled) && idleEnabled.GetBoolean(),
-        arguments.TryGetProperty("idle-seeding-limit", out var idleLimit) ? idleLimit.GetInt32() : 0,
-        arguments.TryGetProperty("incomplete-dir-enabled", out var incompleteEnabled) && incompleteEnabled.GetBoolean() &&
-            arguments.TryGetProperty("incomplete-dir", out var incompleteDir) && !string.IsNullOrWhiteSpace(incompleteDir.GetString())
-            ? Path.GetFullPath(incompleteDir.GetString()!) : null,
-        arguments.TryGetProperty("rename-partial-files", out var renamePartial) && renamePartial.GetBoolean());
+    private static TransmissionSessionSettings ParseSession(JsonElement arguments) => TransmissionSessionSettings.Parse(arguments);
 
     /// <summary>
     /// Finds a torrent file where Transmission keeps it: the download directory or, while downloading,
     /// the incomplete directory, under its own name or with the partial-file suffix. Daemon paths pass through the
     /// client's path mappings; a path whose best mapping is unverified is never read, so the file stays unresolved.
     /// </summary>
-    private bool TryInspectTorrentFile(TransmissionFile file, string downloadDirectory, TransmissionSession session,
+    private bool TryInspectTorrentFile(TransmissionFile file, string downloadDirectory, TransmissionSessionSettings session,
         PathTranslator paths, out UnixFileSnapshot observed)
     {
-        foreach (var directory in session.IncompleteDirectory is { } incomplete ? [downloadDirectory, incomplete] : new[] { downloadDirectory })
+        foreach (var location in session.Locations(downloadDirectory, file.Name))
         {
-            if (paths.Translate(Path.GetFullPath(file.Name, directory)) is not { } path) continue;
+            if (paths.Translate(Path.GetFullPath(location)) is not { } path) continue;
             if (files.TryInspect(path, out observed)) return true;
-            if (session.RenamePartialFiles && files.TryInspect(path + ".part", out observed)) return true;
         }
 
         observed = default;
@@ -310,7 +299,7 @@ public sealed class TransmissionSeedClient(
 
     private static bool TryParseTorrent(
         JsonElement torrent,
-        TransmissionSession session,
+        TransmissionSessionSettings session,
         out TransmissionFileProtection protection,
         out string downloadDirectory,
         out TransmissionFile[] torrentFiles)
@@ -331,20 +320,8 @@ public sealed class TransmissionSeedClient(
             file.GetProperty("name").GetString()!, file.GetProperty("length").GetUInt64(),
             file.GetProperty("bytesCompleted").GetUInt64(), index >= wanted.Length || wanted[index])).ToArray();
 
-        var ratioMode = torrent.GetProperty("seedRatioMode").GetInt32();
-        var ratioGoal = ratioMode switch
-        {
-            0 when session.RatioLimited => session.RatioLimit,
-            1 => torrent.GetProperty("seedRatioLimit").GetDouble(),
-            _ => (double?)null
-        };
-        var idleMode = torrent.GetProperty("seedIdleMode").GetInt32();
-        var idleGoal = idleMode switch
-        {
-            0 when session.IdleLimited => session.IdleLimitMinutes,
-            1 => torrent.GetProperty("seedIdleLimit").GetInt32(),
-            _ => (int?)null
-        };
+        var ratioGoal = session.RatioGoal(torrent.GetProperty("seedRatioMode").GetInt32(), torrent.GetProperty("seedRatioLimit").GetDouble());
+        var idleGoal = (int?)session.IdleGoalMinutes(torrent.GetProperty("seedIdleMode").GetInt32(), torrent.GetProperty("seedIdleLimit").GetInt32());
         var uploadRatio = torrent.GetProperty("uploadRatio").GetDouble();
         var etaIdle = torrent.GetProperty("etaIdle").GetInt64();
         var ratioSatisfied = ratioGoal.HasValue && uploadRatio >= ratioGoal.Value;
@@ -363,8 +340,6 @@ public sealed class TransmissionSeedClient(
         return true;
     }
 
-    private sealed record TransmissionSession(bool RatioLimited, double RatioLimit, bool IdleLimited, int IdleLimitMinutes,
-        string? IncompleteDirectory, bool RenamePartialFiles);
     private sealed record TransmissionFile(string Name, ulong Length, ulong BytesCompleted, bool Wanted);
 }
 

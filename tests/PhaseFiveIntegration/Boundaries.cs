@@ -207,6 +207,11 @@ internal sealed class HeldTorrent
     /// files move to the download folder then. Null writes straight into the download folder.
     /// </summary>
     public string? IncompleteDir { get; set; }
+    /// <summary>
+    /// Whether the torrent's unfinished files lie in the boundary's session incomplete folder
+    /// (<see cref="TransmissionBoundary.SessionIncompleteDir"/>), as the client reports it in <c>session-get</c>.
+    /// </summary>
+    public bool InSessionIncomplete { get; set; }
     public long Size => Files.Where(file => file.Wanted).Sum(file => file.Length);
     public long Left => Files.Where(file => file.Wanted).Sum(file => file.Length - file.Completed);
 }
@@ -248,6 +253,15 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
     public ConcurrentQueue<(string Method, JsonObject Arguments)> Writes { get; } = new();
     /// <summary>Torrents whose metadata has not arrived, as a magnet before it does: they list no files.</summary>
     public ConcurrentDictionary<string, bool> MetadataPending { get; } = new(StringComparer.Ordinal);
+    /// <summary>
+    /// The client path of the session's incomplete folder, reported as <c>incomplete-dir</c> with <c>incomplete-dir-enabled</c>;
+    /// null reports it off. A torrent that starts downloading while it is set keeps its unfinished files there.
+    /// </summary>
+    public string? SessionIncompleteDir { get; set; }
+    /// <summary>Whether an unfinished file carries the <c>.part</c> suffix (<c>rename-partial-files</c>).</summary>
+    public bool RenamePartialFiles { get; set; }
+    /// <summary>The session's ratio limit (<c>seedRatioLimited</c> and <c>seedRatioLimit</c>), which a torrent in mode 0 follows.</summary>
+    public double? SessionRatioLimit { get; set; }
 
     /// <summary>The download-order writes for one torrent (torrent-set with a priority, and queue-move-top).</summary>
     public IReadOnlyList<(string Method, JsonObject Arguments)> OrderWrites(string hash) => Writes.Where(write =>
@@ -284,11 +298,21 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
         Settle(torrent);
     }
 
+    /// <summary>Where a file's data lies now: the torrent's incomplete folder, the session's (under its partial name while
+    /// unfinished, when partial names are on), or the download folder.</summary>
+    public string DataPath(HeldTorrent torrent, HeldFile file)
+    {
+        if (torrent.IncompleteDir is { } incomplete) return Path.Combine(incomplete, file.Name);
+        if (torrent.InSessionIncomplete && SessionIncompleteDir is { } session)
+            return Local(session + "/" + file.Name) + (RenamePartialFiles && file.Completed < file.Length ? ".part" : string.Empty);
+        return Local(torrent.DownloadDir + "/" + file.Name);
+    }
+
     private void Fill(HeldTorrent torrent, HeldFile file, double fraction)
     {
         var target = (long)Math.Floor(file.Length * Math.Clamp(fraction, 0, 1));
-        var path = torrent.IncompleteDir is { } incomplete ? Path.Combine(incomplete, file.Name)
-            : Local(torrent.DownloadDir + "/" + file.Name);
+        if (torrent.IncompleteDir is null && SessionIncompleteDir is not null && torrent.Left > 0) torrent.InSessionIncomplete = true;
+        var path = DataPath(torrent, file);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using (var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write))
         {
@@ -307,11 +331,27 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
         }
 
         file.Completed = target;
+        // A finished file loses its partial name, as Transmission renames it.
+        if (DataPath(torrent, file) is var current && current != path) File.Move(path, current);
     }
 
     /// <summary>Moves a completed torrent's files out of its incomplete folder, as Transmission does at completion.</summary>
     private void Settle(HeldTorrent torrent)
     {
+        if (torrent.InSessionIncomplete && torrent.Left == 0)
+        {
+            foreach (var file in torrent.Files)
+            {
+                var from = DataPath(torrent, file);
+                if (!File.Exists(from)) continue;
+                var to = Local(torrent.DownloadDir + "/" + file.Name);
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.Move(from, to);
+            }
+
+            torrent.InSessionIncomplete = false;
+        }
+
         if (torrent.IncompleteDir is not { } incomplete || torrent.Left > 0) return;
         foreach (var file in torrent.Files)
         {
@@ -369,9 +409,10 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
             case "session-get":
                 result = new JsonObject
                 {
-                    ["version"] = "4.0.6 (phase 5 boundary)", ["rpc-version"] = 17, ["seedRatioLimited"] = false, ["seedRatioLimit"] = 2.0,
-                    ["idle-seeding-limit-enabled"] = false, ["idle-seeding-limit"] = 30, ["incomplete-dir-enabled"] = false,
-                    ["rename-partial-files"] = false
+                    ["version"] = "4.0.6 (phase 5 boundary)", ["rpc-version"] = 17, ["seedRatioLimited"] = SessionRatioLimit is not null,
+                    ["seedRatioLimit"] = SessionRatioLimit ?? 2.0, ["idle-seeding-limit-enabled"] = false, ["idle-seeding-limit"] = 30,
+                    ["incomplete-dir-enabled"] = SessionIncompleteDir is not null, ["incomplete-dir"] = SessionIncompleteDir ?? "/data/incomplete",
+                    ["rename-partial-files"] = RenamePartialFiles
                 };
                 break;
             case "torrent-get":
@@ -471,8 +512,9 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
     {
         foreach (var file in torrent.Files)
         {
-            var path = Local(torrent.DownloadDir + "/" + file.Name);
-            if (File.Exists(path)) File.Delete(path);
+            // Transmission deletes the data where it lies, an unfinished file's in the incomplete folder included.
+            foreach (var path in new[] { Local(torrent.DownloadDir + "/" + file.Name), DataPath(torrent, file) }.Distinct())
+                if (File.Exists(path)) File.Delete(path);
         }
 
         // Transmission removes the torrent's own folder when it is left empty.

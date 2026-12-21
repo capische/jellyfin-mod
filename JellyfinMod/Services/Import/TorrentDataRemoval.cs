@@ -17,28 +17,23 @@ public sealed record VerifiedTorrentFile(string Path, string PhysicalIdentity, s
 public static class TorrentDataRemoval
 {
     /// <summary>
-    /// Inspects every resolved data path of a torrent now. Returns null when one exists but cannot be inspected; a wanted
-    /// file not yet on disk is left out.
+    /// Inspects every resolved data path of a torrent now. Returns null when one exists but cannot be inspected; a path with
+    /// nothing at it (a wanted file not yet on disk, or the final name of a file still in the incomplete directory) is left out.
     /// </summary>
-    public static IReadOnlyList<VerifiedTorrentFile>? Inspect(ClientTorrentStatus torrent, IReadOnlyList<string> resolved,
-        UnixFileInspector files)
+    public static IReadOnlyList<VerifiedTorrentFile>? Inspect(IReadOnlyList<TorrentDataPath> resolved, UnixFileInspector files)
     {
         var result = new List<VerifiedTorrentFile>(resolved.Count);
-        for (var index = 0; index < resolved.Count; index++)
+        foreach (var (path, depth) in resolved)
         {
-            var path = resolved[index];
             if (!files.TryInspect(path, out var snapshot))
             {
                 if (files.Probe(path) == PathPresence.Absent) continue;
                 return null;
             }
 
-            // The torrent's own relative name, removed from the end of the path, leaves its download folder.
-            var depth = index < torrent.Files.Count
-                ? torrent.Files[index].Name.Split('/', StringSplitOptions.RemoveEmptyEntries).Length
-                : 1;
+            // The torrent's own relative name, removed from the end of the path, leaves its folder.
             var folder = snapshot.CanonicalPath;
-            for (var level = 0; level < depth; level++) folder = System.IO.Path.GetDirectoryName(folder) ?? "/";
+            for (var level = 0; level < Math.Max(1, depth); level++) folder = System.IO.Path.GetDirectoryName(folder) ?? "/";
             result.Add(new VerifiedTorrentFile(snapshot.CanonicalPath, snapshot.PhysicalIdentity, folder, (long)snapshot.LogicalBytes));
         }
 

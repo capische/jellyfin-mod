@@ -134,6 +134,16 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
         IReadOnlyCollection<string> infoHashes, CancellationToken cancellationToken)
     {
         if (infoHashes.Count == 0) return [];
+        // The session decides a torrent's ratio goal in mode 0 and where an unfinished torrent's data lies, so it is read with
+        // every status read (one small call; hard-coded audit, findings 1 and 2).
+        TransmissionSessionSettings session;
+        using (var sessionDocument = await CallAsync(connection, "session-get", new { fields = TransmissionSessionSettings.Fields },
+                   cancellationToken, definite: false).ConfigureAwait(false))
+        {
+            TransmissionRpc.Success(sessionDocument.RootElement, out var sessionArguments);
+            session = TransmissionSessionSettings.Parse(sessionArguments);
+        }
+
         using var document = await CallAsync(connection, "torrent-get", new { ids = infoHashes.ToArray(), fields = StatusFields },
             cancellationToken, definite: false).ConfigureAwait(false);
         TransmissionRpc.Success(document.RootElement, out var arguments);
@@ -147,7 +157,7 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
             {
                 var hash = ReadString(torrent, "hashString")?.ToLowerInvariant();
                 if (hash is null || !wanted.Contains(hash)) continue;
-                result.Add(ParseStatus(hash, torrent));
+                result.Add(ParseStatus(hash, torrent, session));
             }
         }
         catch (Exception error) when (error is InvalidOperationException or FormatException or KeyNotFoundException)
@@ -170,9 +180,10 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
 
     /// <summary>
     /// Reads one torrent. Transmission reports ratio goals per torrent (mode 1) or through the session (mode 0); Phase 4
-    /// sets both to unlimited (mode 2), so a finite per-torrent limit here means someone raised it in the client.
+    /// sets both to unlimited (mode 2), so a finite limit here means someone changed it in the client. The session's own
+    /// reading (<see cref="TransmissionSessionSettings"/>) is the seed reader's, so retention and the seed release agree.
     /// </summary>
-    private static ClientTorrentStatus ParseStatus(string hash, JsonElement torrent)
+    private static ClientTorrentStatus ParseStatus(string hash, JsonElement torrent, TransmissionSessionSettings session)
     {
         var files = torrent.TryGetProperty("files", out var fileArray) && fileArray.ValueKind == JsonValueKind.Array
             ? fileArray.EnumerateArray().ToArray() : [];
@@ -195,10 +206,11 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
             ReadLong(torrent, "rateDownload") ?? 0, eta is >= 0 ? eta : null, StatusName(ReadLong(torrent, "status")),
             torrent.TryGetProperty("isFinished", out var finished) && finished.ValueKind == JsonValueKind.True,
             Math.Max(0, ReadDouble(torrent, "uploadRatio") ?? 0), ReadLong(torrent, "secondsSeeding") ?? 0,
-            ratioMode == 1 ? ReadDouble(torrent, "seedRatioLimit") : null,
-            idleMode == 1 && ReadLong(torrent, "seedIdleLimit") is { } idle ? idle * 60 : null,
+            session.RatioGoal(ratioMode, ReadDouble(torrent, "seedRatioLimit")),
+            session.IdleGoalMinutes(idleMode, ReadLong(torrent, "seedIdleLimit")) is { } idle ? idle * 60 : null,
             ReadLong(torrent, "error") is > 0, parsedFiles, (int)Math.Clamp(ReadLong(torrent, "bandwidthPriority") ?? 0, -1, 1),
-            ReadLong(torrent, "queuePosition") is { } position ? (int)Math.Clamp(position, 0, int.MaxValue) : null);
+            ReadLong(torrent, "queuePosition") is { } position ? (int)Math.Clamp(position, 0, int.MaxValue) : null,
+            session.IncompleteDirectory, session.RenamePartialFiles);
     }
 
     private static string StatusName(long? status) => status switch

@@ -24,6 +24,7 @@ internal static partial class Phase5
             AddEntry(database, ids, "movieFail", "movie", 133, "Failed Movie", 2021, "tt0000133", null, world.Movies.Id);
             AddEntry(database, ids, "movieGone", "movie", 134, "Gone Movie", 2021, "tt0000134", null, world.Movies.Id);
             AddEntry(database, ids, "movieBlk", "movie", 139, "Blocked Movie", 2021, "tt0000139", null, world.Movies.Id);
+            AddEntry(database, ids, "movieInc", "movie", 140, "Incomplete Movie", 2021, "tt0000140", null, world.Movies.Id);
             await database.SaveChangesAsync();
         }
 
@@ -297,6 +298,70 @@ internal static partial class Phase5
             "Remove the imported download from the client, keeping its files");
         Assert(!transmission.Torrents.ContainsKey(hashKeep) && transmission.RemoveDeletedData.Last() == false && File.Exists(seedingKeep) &&
             File.Exists(libraryKeep) && Links(libraryKeep) == linksBefore, "Without deleteFiles nothing is deleted");
+
+        // ---------------- Hard-coded audit, finding 1: the client keeps an unfinished torrent in its incomplete folder under the
+        // partial name, so nothing is at the final path. The checks follow the data where the client says it is: a second name of
+        // the partial file refuses the delete, and so does an incomplete folder this server cannot map. Before, the absent final
+        // path was skipped and the client was asked to delete the partial file unchecked.
+        transmission.SessionIncompleteDir = "/data/torrents/jfmod/.incomplete";
+        transmission.RenamePartialFiles = true;
+        var fixtureInc = Fixture("movieInc", "Incomplete.Movie.2021.1080p.WEB-DL-GRP", "0000140");
+        var (grabInc, hashInc) = await GrabAsync(admin, ids["movieInc"], null, fixtureInc);
+        transmission.Progress(hashInc, 0.4);
+        var waitingInc = await WaitAsync(async () =>
+        {
+            await tick();
+            var operation = await ImportFor(dbPath, grabInc);
+            return operation.State == ImportStates.Waiting && operation.Progress is > 0 and < 1 ? operation : null;
+        }, "Incomplete Movie is downloading");
+        var heldInc = transmission.Torrents[hashInc];
+        var partInc = transmission.DataPath(heldInc, heldInc.Files[0]);
+        Assert(partInc.EndsWith(".part", StringComparison.Ordinal) && File.Exists(partInc) && !File.Exists(DataPath(hashInc, fixtureInc)),
+            "The unfinished file is in the incomplete folder under its partial name, and nothing is at its final path: " + partInc);
+
+        var secondInc = Path.Combine(world.Folder, "media", "downloads", "incomplete-movie-second-name.mkv");
+        using (var link = Process.Start("ln", [partInc, secondInc])!)
+        {
+            await link.WaitForExitAsync();
+            Assert(link.ExitCode == 0 && Links(partInc) == 2, "The partial file in the incomplete folder has a second name");
+        }
+
+        var incDeletesBefore = transmission.RemoveDeletedData.Count;
+        await ExpectAsync(admin.SendAsync(Remove(waitingInc.Id, new { removeFromClient = true, deleteFiles = true })), 409, "delete_not_allowed",
+            "A partial file in the incomplete folder with a second name is never deleted");
+        Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(partInc) && File.Exists(secondInc) &&
+            transmission.RemoveDeletedData.Count == incDeletesBefore, "The refused removal kept the torrent, the partial file and its second name");
+        File.Delete(secondInc);
+
+        // The client's incomplete folder moves where this server has no mapping for it: where the data is cannot be checked.
+        var unmappedInc = transmission.Local("/unmapped/incomplete/" + Path.GetFileName(partInc));
+        Directory.CreateDirectory(Path.GetDirectoryName(unmappedInc)!);
+        File.Move(partInc, unmappedInc);
+        transmission.SessionIncompleteDir = "/unmapped/incomplete";
+        await ExpectAsync(admin.SendAsync(Remove(waitingInc.Id, new { removeFromClient = true, deleteFiles = true })), 409, "delete_not_allowed",
+            "A partial file in an incomplete folder this server cannot map is never deleted");
+        Assert(transmission.Torrents.ContainsKey(hashInc) && File.Exists(unmappedInc) && transmission.RemoveDeletedData.Count == incDeletesBefore,
+            "The refused removal kept the torrent and the partial file in the unmapped folder");
+
+        // Back in the mapped incomplete folder with no other name, the client deletes the partial file where it is.
+        File.Move(unmappedInc, partInc);
+        transmission.SessionIncompleteDir = "/data/torrents/jfmod/.incomplete";
+        var removedInc = await ReadAsync(await admin.SendAsync(Remove(waitingInc.Id, new { removeFromClient = true, deleteFiles = true })),
+            200, "Remove a download kept in the incomplete folder and delete its files");
+        Assert(removedInc.GetProperty("state").GetString() == "cancelled" && !transmission.Torrents.ContainsKey(hashInc) && !File.Exists(partInc) &&
+            transmission.RemoveDeletedData.Skip(incDeletesBefore).SequenceEqual([true]),
+            $"The client forgot the torrent and deleted its partial file in the incomplete folder: torrent {transmission.Torrents.ContainsKey(hashInc)}, " +
+            $"file {File.Exists(partInc)}");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var operation = await database.ImportOperations.AsNoTracking().SingleAsync(value => value.Id == waitingInc.Id);
+            Assert(operation.CleanupManifest?.Contains(".incomplete/", StringComparison.Ordinal) == true &&
+                operation.CleanupManifest.Contains(".part", StringComparison.Ordinal),
+                "The removal recorded the partial file in the incomplete folder as what the client was asked to delete: " + operation.CleanupManifest);
+        }
+
+        transmission.SessionIncompleteDir = null;
+        transmission.RenamePartialFiles = false;
     }
 
     /// <summary>A queue row's <c>canDeleteFiles</c>; null when the row has none.</summary>

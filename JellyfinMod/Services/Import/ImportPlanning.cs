@@ -59,22 +59,45 @@ public static class ImportPaths
     }
 
     /// <summary>
-    /// The files a client's remove-with-data would delete, as this server sees them: each of the torrent's current files at
-    /// its current download directory, mapped and resolved through every symbolic link. Null when any of them cannot be
-    /// mapped or resolved, which must refuse the deletion (whole-review P1 5 and P1 9).
+    /// The files a client's remove-with-data would delete, as this server sees them: each torrent file at every place the client
+    /// can keep its data (its download directory, or the incomplete directory while unfinished, under its own or its partial
+    /// name), mapped and resolved through every symbolic link. The final path is always listed; another place only when
+    /// something is there. Null, which must refuse the deletion, when a place cannot be mapped or resolved, or when a file
+    /// the client holds bytes of is found nowhere (whole-review P1 5 and P1 9; hard-coded audit, finding 1).
     /// </summary>
-    public static IReadOnlyList<string>? ResolveTorrentData(ClientTorrentStatus torrent, IEnumerable<DownloadClientPathMapping> mappings,
+    public static IReadOnlyList<TorrentDataPath>? ResolveTorrentData(ClientTorrentStatus torrent, IEnumerable<DownloadClientPathMapping> mappings,
         AcquisitionDownloadClient client, UnixFileInspector files)
     {
         var mappingList = mappings as IReadOnlyCollection<DownloadClientPathMapping> ?? mappings.ToArray();
-        var result = new List<string>(torrent.Files.Count);
+        var result = new List<TorrentDataPath>(torrent.Files.Count);
         foreach (var file in torrent.Files)
         {
-            if (Normalize((torrent.DownloadDirectory ?? string.Empty) + "/" + file.Name) is not { } clientPath ||
-                Map(clientPath, mappingList, client) is not { } localPath ||
-                !files.TryResolveForDeletion(localPath, out var resolved))
-                return null;
-            result.Add(resolved);
+            var depth = file.Name.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
+            var found = false;
+            var unmapped = false;
+            var locations = torrent.DataLocations(file);
+            for (var index = 0; index < locations.Count; index++)
+            {
+                var localPath = Normalize(locations[index]) is { } clientPath ? Map(clientPath, mappingList, client) : null;
+                if (localPath is null)
+                {
+                    // The final path must map; another place that does not is only a refusal when the data is not found elsewhere.
+                    if (index == 0) return null;
+                    unmapped = true;
+                    continue;
+                }
+
+                var presence = files.Probe(localPath);
+                if (presence == PathPresence.Unknown) return null;
+                if (index > 0 && presence == PathPresence.Absent) continue;
+                if (!files.TryResolveForDeletion(localPath, out var resolved)) return null;
+                result.Add(new TorrentDataPath(resolved, depth));
+                found |= presence == PathPresence.Present;
+            }
+
+            // A file the client holds data of, or one that may lie in a place this server cannot see, is not where any checked
+            // path says: its real location is unknown, so nothing may be deleted.
+            if (!found && (file.BytesCompleted > 0 || unmapped)) return null;
         }
 
         return result;
@@ -107,6 +130,11 @@ public static class ImportPaths
     public static bool Within(string prefix, string path) =>
         prefix == "/" || path == prefix || path.StartsWith(prefix + "/", StringComparison.Ordinal);
 }
+
+/// <summary>One place a torrent file's data lies, and how many path segments the file's own name has below its folder.</summary>
+/// <param name="Path">The canonical local path.</param>
+/// <param name="Depth">The number of segments of the torrent file's name, which taken off the path leave its folder.</param>
+public sealed record TorrentDataPath(string Path, int Depth);
 
 /// <summary>How a client path resolved against a client's path mappings.</summary>
 public enum PathMapOutcome
