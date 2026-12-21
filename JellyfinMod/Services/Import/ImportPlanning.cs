@@ -174,6 +174,7 @@ public sealed record PackMapping(IReadOnlyDictionary<(int Season, int Episode), 
         "multi_episode" => "it holds several episodes in one file.",
         "unnumbered" => "no season and episode number could be read from its name.",
         "duplicate" => "another file of the pack is the same episode.",
+        "sample" => "it is a sample of the episode, not the episode.",
         _ => "it could not be matched to an episode."
     };
 }
@@ -246,11 +247,16 @@ public static partial class ImportFileSelector
                 : !claimedSeasons.Contains(season.Value) ? "other_season"
                 : !claimed.Contains((season.Value, episodes[0])) ? "not_claimed"
                 : null;
-            if (reason is null && !(file.Length < floor && IsExtra(file.Name, torrent.Name)))
+            // A file Jellyfin itself names a sample by its structure (S01E03.sample.mkv, …-sample.mkv) is never the episode, whatever
+            // its size (Astra re-review, P1 2): with the full file missing, a large sample would stand in for it. One a claimed
+            // episode's numbering names, and too large to pass unnoticed, is named as skipped.
+            var sample = IsSample(file.Name);
+            if (reason is null && !sample && !(file.Length < floor && IsExtra(file.Name, torrent.Name)))
             {
                 if (!candidates.TryGetValue((season!.Value, episodes[0]), out var list)) candidates[(season.Value, episodes[0])] = list = [];
                 list.Add(file);
             }
+            else if (reason is null && sample && file.Length >= floor) skipped.Add((file.Name, "sample"));
             // An extra by its name, or a small file, that is no claimed episode is not worth naming.
             else if (reason is not null && file.Length >= floor && !IsExtra(file.Name, torrent.Name)) skipped.Add((file.Name, reason));
         }
@@ -324,6 +330,13 @@ public static partial class ImportFileSelector
             .Any(title => string.Equals(title.Groups[2].Value, match.Groups[2].Value, StringComparison.OrdinalIgnoreCase)));
     }
 
+    /// <summary>
+    /// Whether Jellyfin's own extras rules read the file's name as a sample (a <c>sample</c> name, or a <c>.sample</c>, <c>-sample</c>
+    /// or <c>_sample</c> ending). Only the name is read: a sample folder is <see cref="InExtrasFolder"/>'s, which knows the torrent's root.
+    /// </summary>
+    private static bool IsSample(string name) =>
+        ExtraRuleResolver.GetExtraInfo(Path.GetFileName(name), ImportNaming.JellyfinNaming, null).ExtraType == MediaBrowser.Model.Entities.ExtraType.Sample;
+
     /// <summary>An extra by where it is: below an extras folder of the torrent, whatever its name.</summary>
     private static bool InExtrasFolder(string name, string torrentName)
     {
@@ -374,7 +387,7 @@ public static partial class ImportNaming
     // A budget in UTF-8 bytes, the unit of the filesystem's 255-byte name limit, leaving room for what a file name adds to a
     // folder or series name (" S01E01 - label.ext"); hard-coded audit, finding 32.
     private const int MaxNameBytes = 180;
-    private static readonly NamingOptions JellyfinNaming = new();
+    internal static readonly NamingOptions JellyfinNaming = new();
 
     /// <summary>The folder name of a new movie or series folder: <c>Title (Year) [tmdbid-N]</c>.</summary>
     public static string TitleFolder(string title, int? year, int tmdbId)

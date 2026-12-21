@@ -71,6 +71,7 @@ internal static class PackReviewScenarios
             Show("rmv", 250, "Remove Show", (1, 1), (1, 2), (1, 3));
             Show("race", 260, "Race Show", (1, 1), (1, 2));
             Show("short", 9270, "Short Show", (1, 1), (1, 2), (1, 3));
+            Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3));
             await database.SaveChangesAsync();
         }
 
@@ -739,6 +740,31 @@ internal static class PackReviewScenarios
             shortChildren[ids["shorts1e1"]].SourceLocalPath?.EndsWith("Short.Show.S01E01.1080p.WEB-DL-GRP.mkv", StringComparison.Ordinal) == true,
             "The short episode and the episode titled The Trailer are imported, the first episode from its full file, not its sample: " +
             string.Join(" | ", shortChildren.Values.Select(child => $"{child.State} {child.Reason} {child.SourceLocalPath} {child.DestinationPath}")));
+
+        // ---------------- Astra re-review, P1 2: a file Jellyfin names a sample by its structure (S01E03.sample.mkv, or any file in
+        // a Sample folder) is never an episode, whatever its size. Here the pack lacks E03's full file and its samples are above a
+        // tenth of the largest video; before, a sample was imported as E03, and a Replace would have removed the full episode for it.
+        var sampleName = "Sample.Show.S01.1080p.WEB-DL-GRP";
+        var samplePack = TorrentFixture.Multi(sampleName, ("Sample.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size * 10),
+            ("Sample.Show.S01E02.1080p.WEB-DL-GRP.mkv", Size * 10), ("Sample.Show.S01E03.1080p.WEB-DL-GRP.sample.mkv", Size * 2),
+            ("Sample/Sample.Show.S01E03.1080p.WEB-DL-GRP.mkv", Size * 3));
+        torznab.Torrents["samplepack"] = samplePack.Bytes;
+        transmission.Register(samplePack);
+        lock (torznab.MovieItems)
+            torznab.TvItems.Add(new(sampleName, "guid-samplepack", torznab.Download("samplepack"), Size * 25, 25, new() { ["tvdbid"] = "9380" }));
+        var sampleId = await GrabPackAsync("smpl", "scope=season&seasonNumber=1", sampleName, null, "fill");
+        transmission.Progress(samplePack.InfoHash, 1.0);
+        await SettleAsync(sampleId, 2, "Every import of the Sample Show pack is final");
+        var sampleChildren = await ChildrenAsync(sampleId);
+        var sampleFolder = Path.Combine(world.Tv.Location, "Sample Show (2022) [tmdbid-9280]", "Season 01");
+        Assert(sampleChildren.Where(child => child.EpisodeId == ids["smpls1e1"] || child.EpisodeId == ids["smpls1e2"])
+                .Count(child => child.State == ImportStates.Completed) == 2 &&
+            sampleChildren.All(child => child.SourceLocalPath?.EndsWith(".sample.mkv", StringComparison.Ordinal) != true &&
+                child.SourceLocalPath?.Contains("/Sample/", StringComparison.Ordinal) != true) &&
+            sampleChildren.Where(child => child.EpisodeId == ids["smpls1e3"]).All(child => child.State != ImportStates.Completed) &&
+            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E03.mkv")),
+            "The pack's two full episodes are imported and neither of E03's samples is taken for the episode: " +
+            string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId == ids["smpls1e3"]} {child.State} {child.Reason} {child.SourceLocalPath}")));
     }
 
     private static void Assert(bool condition, string message) => Phase5.Assert(condition, message);
