@@ -91,6 +91,11 @@ public sealed class PackReplaceService(
             return await EndAsync(import, ReplaceStates.Refused,
                 "This Replace was decided before its files were recorded at the grab; nothing more was removed.", cancellationToken)
                 .ConfigureAwait(false);
+        // A new file named as a sample never replaces anything, read again here from the import's own record, so an import an older
+        // build took from a sample is refused too (Astra re-review 3, P1 2).
+        if (ImportFileSelector.IsSample(import.SourceClientPath) || ImportFileSelector.IsSample(import.SourceLocalPath))
+            return await EndAsync(import, ReplaceStates.Refused, "The new file is named as a sample; nothing was removed.", cancellationToken)
+                .ConfigureAwait(false);
         var episodeId = import.EpisodeId;
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(value => value.Id == entryId, cancellationToken)
             .ConfigureAwait(false);

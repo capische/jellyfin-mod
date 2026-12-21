@@ -74,7 +74,8 @@ public sealed record ParsedRelease(
     [property: JsonPropertyName("subtitles")] IReadOnlyList<string>? Subtitles = null,
     [property: JsonPropertyName("audioChannels"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? AudioChannels = null,
     [property: JsonPropertyName("rip"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Rip = null,
-    [property: JsonPropertyName("packEpisodes")] IReadOnlyList<int>? PackEpisodes = null)
+    [property: JsonPropertyName("packEpisodes")] IReadOnlyList<int>? PackEpisodes = null,
+    [property: JsonIgnore] bool SampleTagged = false)
 {
     /// <summary>
     /// The seasons a pack names: a single season, a range <c>first..last</c>, or empty for a complete-series pack that names
@@ -250,11 +251,18 @@ public static partial class ReleaseParser
             ? ripMatch.Groups["kind"].Value.ToUpperInvariant() + "Rip"
             : null;
         var (audio, audioAt, audioEnd) = Audio(tail);
+        // A sample word among the release's tags (Show.S01E03.1080p.sample-GRP, Show.S01E03.1080p [sample]): after the numbering and
+        // the first quality word, where a release names what it is, never in the series' or the episode's own title before them
+        // (Astra re-review 3, P1 2). Only the whole word counts, set apart by any separator or bracket. With no quality word, after
+        // the numbering it counts in brackets (S01E03 [sample]) or right before the group (S01E03.sample-GRP), as Jellyfin's own
+        // .sample ending does; a word of an episode title (S01E03.The.Sample.720p) stays the title's.
+        var tagsAt = FirstQualityIndex(tail);
+        var sampleTagged = tagsAt >= 0 && SampleWordPattern().IsMatch(tail, tagsAt) || SampleMarkPattern().IsMatch(tail);
         return new ParsedRelease(
             name.Length == 0 ? null : name, year, season, episodes, seasonPack, absolute, daily, resolution, source,
             Codec(tail), audio, Hdr(tail), group, ProperPattern().IsMatch(tail), RepackPattern().IsMatch(tail),
             source == "disc" ? null : QualityCatalog.Identify(source, resolution), seasonLast, seriesPack, TitleLanguages(tail),
-            TitleSubtitles(tail), Channels(tail, audioAt, audioEnd), rip, packEpisodes);
+            TitleSubtitles(tail), Channels(tail, audioAt, audioEnd), rip, packEpisodes, sampleTagged);
     }
 
     /// <summary>
@@ -691,6 +699,10 @@ public static partial class ReleaseParser
 
     [GeneratedRegex(@"\.(mkv|mp4|avi|m4v|ts)$", RegexOptions.IgnoreCase)]
     private static partial Regex ExtensionPattern();
+    [GeneratedRegex(B + "sample" + E, RegexOptions.IgnoreCase)]
+    private static partial Regex SampleWordPattern();
+    [GeneratedRegex(@"[\[(][ ._-]*sample[ ._-]*[\])]|" + B + @"sample-[A-Za-z0-9]+$", RegexOptions.IgnoreCase)]
+    private static partial Regex SampleMarkPattern();
     // The range comes first, so S01E01-E09 is the run 1–9 (as Numbering says), not episodes 1 and 9. A further number may
     // repeat the season (S01E01-S01E02, S01E01.S01E02); "again" keeps each repeated season so Numbering can check it. A dash
     // with spaces round it continues the numbering only before an E or a whole SxxEyy (S01E01 - S01E02, S01E01 - E02; Astra

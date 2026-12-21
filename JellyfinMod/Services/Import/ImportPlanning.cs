@@ -251,9 +251,9 @@ public static partial class ImportFileSelector
                 : !claimedSeasons.Contains(season.Value) ? "other_season"
                 : !claimed.Contains((season.Value, episodes[0])) ? "not_claimed"
                 : null;
-            // A file Jellyfin itself names a sample by its structure (S01E03.sample.mkv, …-sample.mkv) is never the episode, whatever
-            // its size (Astra re-review, P1 2): with the full file missing, a large sample would stand in for it. One a claimed
-            // episode's numbering names, and too large to pass unnoticed, is named as skipped.
+            // A file named a sample by its structure (S01E03.sample.mkv, …-sample.mkv, S01E03.1080p.sample-GRP.mkv) is never the
+            // episode, whatever its size (Astra re-reviews, P1 2): with the full file missing, a large sample would stand in for it.
+            // One a claimed episode's numbering names, and too large to pass unnoticed, is named as skipped.
             var sample = IsSample(file.Name);
             if (reason is null && !sample && !(file.Length < floor && IsExtra(file.Name, torrent.Name)))
             {
@@ -335,11 +335,21 @@ public static partial class ImportFileSelector
     }
 
     /// <summary>
-    /// Whether Jellyfin's own extras rules read the file's name as a sample (a <c>sample</c> name, or a <c>.sample</c>, <c>-sample</c>
-    /// or <c>_sample</c> ending). Only the name is read: a sample folder is <see cref="InExtrasFolder"/>'s, which knows the torrent's root.
+    /// Whether a file's name calls it a sample: by Jellyfin's own extras rules (a <c>sample</c> name, or a <c>.sample</c>,
+    /// <c>-sample</c> or <c>_sample</c> ending), or by a sample word among the release's tags after the numbering and the first
+    /// quality word (<c>S01E03.1080p.sample-GRP</c>, <c>S01E03.1080p [sample]</c>), or after the numbering in brackets or right
+    /// before the group (<c>S01E03 [sample]</c>, <c>S01E03.sample-GRP</c>), which Jellyfin 12.4 does not read as one (Astra
+    /// re-review 3, P1 2). A word of the series' or the episode's title (<c>Sample.Show.S01E03</c>,
+    /// <c>S01E03.The.Sample.1080p</c>) is not one. Only the name is read: a sample folder is <see cref="InExtrasFolder"/>'s, which
+    /// knows the torrent's root.
     /// </summary>
-    private static bool IsSample(string name) =>
-        ExtraRuleResolver.GetExtraInfo(Path.GetFileName(name), ImportNaming.JellyfinNaming, null).ExtraType == MediaBrowser.Model.Entities.ExtraType.Sample;
+    public static bool IsSample(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var file = Path.GetFileName(name.Replace('\\', '/'));
+        return ExtraRuleResolver.GetExtraInfo(file, ImportNaming.JellyfinNaming, null).ExtraType == MediaBrowser.Model.Entities.ExtraType.Sample ||
+            ReleaseParser.Parse(Path.GetFileNameWithoutExtension(file)).SampleTagged;
+    }
 
     /// <summary>An extra by where it is: below an extras folder of the torrent, whatever its name.</summary>
     private static bool InExtrasFolder(string name, string torrentName)

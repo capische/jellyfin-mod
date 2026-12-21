@@ -71,7 +71,8 @@ internal static class PackReviewScenarios
             Show("rmv", 250, "Remove Show", (1, 1), (1, 2), (1, 3));
             Show("race", 260, "Race Show", (1, 1), (1, 2));
             Show("short", 9270, "Short Show", (1, 1), (1, 2), (1, 3));
-            Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3));
+            Show("smpl", 9280, "Sample Show", (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8));
+            Show("rchk", 9300, "Recheck Show", (1, 1));
             Show("span", 9290, "Span Show", (1, 1), (1, 2));
             await database.SaveChangesAsync();
         }
@@ -760,7 +761,13 @@ internal static class PackReviewScenarios
         var sampleName = "Sample.Show.S01.1080p.WEB-DL-GRP";
         var samplePack = TorrentFixture.Multi(sampleName, ("Sample.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size * 10),
             ("Sample.Show.S01E02.1080p.WEB-DL-GRP.mkv", Size * 10), ("Sample.Show.S01E03.1080p.WEB-DL-GRP.sample.mkv", Size * 2),
-            ("Sample/Sample.Show.S01E03.1080p.WEB-DL-GRP.mkv", Size * 3));
+            ("Sample/Sample.Show.S01E03.1080p.WEB-DL-GRP.mkv", Size * 3),
+            // Astra re-review 3, P1 2: a sample word among the tags that Jellyfin 12.4 does not read as a sample, set apart by a dash
+            // before the group or by brackets; and an episode whose own title is The Sample, which stays an episode.
+            ("Sample.Show.S01E04.1080p.sample-GRP.mkv", Size * 2), ("Sample.Show.S01E05.1080p [sample].mkv", Size * 2),
+            ("Sample.Show.S01E06.The.Sample.1080p.WEB-DL-GRP.mkv", Size * 10),
+            // The same marks with no quality word in the name: right before the group, and in brackets.
+            ("Sample.Show.S01E07.sample-GRP.mkv", Size * 2), ("Sample.Show.S01E08 [sample].mkv", Size * 2));
         torznab.Torrents["samplepack"] = samplePack.Bytes;
         transmission.Register(samplePack);
         lock (torznab.MovieItems)
@@ -778,6 +785,21 @@ internal static class PackReviewScenarios
             !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E03.mkv")),
             "The pack's two full episodes are imported and neither of E03's samples is taken for the episode: " +
             string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId == ids["smpls1e3"]} {child.State} {child.Reason} {child.SourceLocalPath}")));
+        // Before, S01E04's and S01E05's samples were imported as the episodes, and a Replace would have removed the full ones for them.
+        Assert(sampleChildren.Where(child => child.EpisodeId == ids["smpls1e4"] || child.EpisodeId == ids["smpls1e5"] ||
+                    child.EpisodeId == ids["smpls1e7"] || child.EpisodeId == ids["smpls1e8"])
+                .All(child => child.State != ImportStates.Completed) &&
+            sampleChildren.All(child => child.SourceLocalPath?.Contains("sample-GRP", StringComparison.Ordinal) != true &&
+                child.SourceLocalPath?.Contains("[sample]", StringComparison.Ordinal) != true) &&
+            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E04.mkv")) &&
+            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E05.mkv")) &&
+            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E07.mkv")) &&
+            !File.Exists(Path.Combine(sampleFolder, "Sample Show (2022) S01E08.mkv")) &&
+            sampleChildren.Count(child => child.EpisodeId == ids["smpls1e6"] && child.State == ImportStates.Completed &&
+                child.SourceLocalPath?.EndsWith("Sample.Show.S01E06.The.Sample.1080p.WEB-DL-GRP.mkv", StringComparison.Ordinal) == true) == 1,
+            "The sample-GRP and [sample] files of S01E04, S01E05, S01E07 and S01E08 are not taken for the episodes; S01E06, titled The " +
+            "Sample, is imported: " +
+            string.Join(" | ", sampleChildren.Select(child => $"{child.EpisodeId} {child.State} {child.Reason} {child.SourceLocalPath}")));
 
         // ---------------- Astra re-review, P1 3: Span Show's one file holds S01E01 and S01E02 by Jellyfin's reading (its
         // IndexNumberEnd), and like every such file it is bound to S01E01 alone, S01E02 covered with no binding of its own. A
@@ -824,6 +846,57 @@ internal static class PackReviewScenarios
             $"The two-episode file stays beside the new S01E01: {spanE1Import.ReplaceState} {spanE1Import.ReplaceDetail}");
         world.Native.EpisodeTmdbId = null;
         world.Native.EpisodeLastNumber = null;
+
+        // ---------------- Astra re-review 3, P1 2: a Replace waits for its new file; the import's record names its source a sample, as
+        // an older build's import of a sample would. The replacement reads the record again and removes nothing. Before, it replaced
+        // the full S01E01 with the sample.
+        var recheckFolder = Path.Combine(world.Tv.Location, "Recheck Show (2022) [tmdbid-9300]", "Season 01");
+        Directory.CreateDirectory(recheckFolder);
+        var recheckOld = Path.Combine(recheckFolder, "Recheck Show S01E01.mkv");
+        await File.WriteAllBytesAsync(recheckOld, RandomNumberGenerator.GetBytes(4096));
+        world.Native.EpisodeTmdbId = file => Path.GetDirectoryName(file) == recheckFolder &&
+            Path.GetFileName(file).Contains("S01E01", StringComparison.Ordinal) ? 9300 * 100 + 11 : null;
+        world.Native.Scan(Path.GetDirectoryName(recheckFolder)!);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            await using var database = new ModDbContext(dbPath);
+            var bound = await database.EpisodeBindings.AsNoTracking().Where(binding => binding.EpisodeId == ids["rchks1e1"]).ToListAsync();
+            return bound.Count == 1 && !bound[0].IdentityUnverified && bound[0].MediaPath == recheckOld ? true : (bool?)null;
+        }, "Recheck Show's S01E01 file is bound, verified");
+        var recheckName = "Recheck.Show.S01.1080p.WEB-DL-GRP";
+        var recheckPack = TorrentFixture.Multi(recheckName, ("Recheck.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size));
+        torznab.Torrents["recheckpack"] = recheckPack.Bytes;
+        transmission.Register(recheckPack);
+        lock (torznab.MovieItems)
+            torznab.TvItems.Add(new(recheckName, "guid-recheckpack", torznab.Download("recheckpack"), Size, 25, new() { ["tvdbid"] = "9400" }));
+        var recheckId = await GrabPackAsync("rchk", "scope=season&seasonNumber=1", recheckName, "replace", "replace");
+        transmission.Progress(recheckPack.InfoHash, 1.0);
+        await SettleAsync(recheckId, 1, "Every import of the Recheck Show pack is final");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            // Unprobed, the new file has no video stream yet, so its replacement waits; its record is rewritten as an older build's.
+            var import = await database.ImportOperations.SingleAsync(value => value.GrabId == recheckId && value.EpisodeId == ids["rchks1e1"]);
+            Assert(import.State == ImportStates.Completed && import.ReplaceState == ReplaceStates.Pending,
+                $"Recheck Show's S01E01 replacement waits for its new file: {import.State} {import.ReplaceState} {import.ReplaceDetail}");
+            import.SourceClientPath = import.SourceClientPath!.Replace("WEB-DL-GRP.mkv", "sample-GRP.mkv", StringComparison.Ordinal);
+            import.SourceLocalPath = import.SourceLocalPath!.Replace("WEB-DL-GRP.mkv", "sample-GRP.mkv", StringComparison.Ordinal);
+            await database.SaveChangesAsync();
+        }
+
+        foreach (var child in await ChildrenAsync(recheckId))
+            if (child.DestinationPath is { } probed) world.Native.Probe(probed);
+        await WaitAsync(async () =>
+        {
+            await tick();
+            var child = (await ChildrenAsync(recheckId)).SingleOrDefault(value => value.EpisodeId == ids["rchks1e1"]);
+            return child?.ReplaceState is ReplaceStates.Done or ReplaceStates.Refused ? true : (bool?)null;
+        }, "Recheck Show's S01E01 replacement is decided");
+        var recheckImport = (await ChildrenAsync(recheckId)).Single(value => value.EpisodeId == ids["rchks1e1"]);
+        Assert(recheckImport.ReplaceState == ReplaceStates.Refused &&
+            recheckImport.ReplaceDetail?.Contains("sample", StringComparison.Ordinal) == true && File.Exists(recheckOld),
+            $"A new file recorded as a sample replaces nothing, and the full S01E01 stays: {recheckImport.ReplaceState} {recheckImport.ReplaceDetail}");
+        world.Native.EpisodeTmdbId = null;
     }
 
     private static void Assert(bool condition, string message) => Phase5.Assert(condition, message);
