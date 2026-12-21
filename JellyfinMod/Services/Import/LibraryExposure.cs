@@ -1,3 +1,4 @@
+using JellyfinMod.Services.Placeholders;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 
@@ -216,6 +217,9 @@ public static class LibraryExposure
     {
         private readonly Lock _gate = new();
         private Dictionary<Guid, Seen>? _items;
+        // The plugin's own placeholders (a movie's or an episode's, not virtual and with no file): listed by the id query but never
+        // a file, so they are remembered and not read again for every check of the batch (Astra re-review 3, P2 6).
+        private readonly HashSet<Guid> _placeholders = [];
 
         private volatile bool _closed;
 
@@ -239,8 +243,13 @@ public static class LibraryExposure
         private void ReadAll(ILibraryManager library, UnixFileInspector files)
         {
             var items = new Dictionary<Guid, Seen>();
+            _placeholders.Clear();
             foreach (var item in library.GetItemList(FileItems()))
+            {
                 if (Usable(item) is { } path) items[item.Id] = Seen.Read(files, path);
+                else if (PlaceholderItems.IsOwn(item.Path)) _placeholders.Add(item.Id);
+            }
+
             _items = items;
         }
 
@@ -260,11 +269,13 @@ public static class LibraryExposure
             if (ids is null) return false;
             var current = ids.ToHashSet();
             foreach (var gone in _items!.Keys.Where(id => !current.Contains(id)).ToList()) _items.Remove(gone);
-            foreach (var id in current.Where(id => !_items.ContainsKey(id)).ToList())
+            _placeholders.RemoveWhere(id => !current.Contains(id));
+            foreach (var id in current.Where(id => !_items.ContainsKey(id) && !_placeholders.Contains(id)).ToList())
             {
                 if (library.GetItemById(id) is not { } item) return false;
-                // One with no usable path is not held, so it is read again at the next check.
+                // A placeholder is remembered; any other with no usable path is not held, so it is read again at the next check.
                 if (Usable(item) is { } path) _items[id] = Seen.Read(files, path);
+                else if (PlaceholderItems.IsOwn(item.Path)) _placeholders.Add(id);
             }
 
             return true;
