@@ -167,6 +167,8 @@ public class HealthController : ControllerBase
         "queue",
         // The queue pushed over Jellyfin's websocket as a RefreshProgress message carrying JellyfinModQueue (P5.FU12).
         "queue.push",
+        // The disk downloads land on in the queue and a release search, and what is on it: GET /DiskSpace/Titles.
+        "diskSpace",
         "import",
         "seedRelease",
         "automation",

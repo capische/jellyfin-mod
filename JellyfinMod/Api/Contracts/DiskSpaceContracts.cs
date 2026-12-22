@@ -1,0 +1,67 @@
+using System.Text.Json.Serialization;
+
+namespace JellyfinMod.Api.Contracts;
+
+/// <summary>The disk downloads land on, which also holds the libraries named (disk space).</summary>
+/// <param name="TotalBytes">The disk's size.</param>
+/// <param name="FreeBytes">What Jellyfin's user may still write.</param>
+/// <param name="ToDownloadBytes">What the downloads in the queue still have to fetch.</param>
+/// <param name="Libraries">The names of the movie and TV libraries with a folder on it.</param>
+public sealed record DiskSpaceDto(
+    [property: JsonPropertyName("totalBytes")] long TotalBytes,
+    [property: JsonPropertyName("freeBytes")] long FreeBytes,
+    [property: JsonPropertyName("toDownloadBytes")] long ToDownloadBytes,
+    [property: JsonPropertyName("libraries")] IReadOnlyList<string> Libraries);
+
+/// <summary>One library file of a row of the Free Up Space page.</summary>
+/// <param name="BindingId">The version's binding, which Remove this version takes.</param>
+/// <param name="Episode">The episode's code (<c>S01E02</c>); null for a movie.</param>
+/// <param name="SizeBytes">The file's size.</param>
+/// <param name="Linked">Whether the file has another hardlink, so removing it here frees nothing.</param>
+/// <param name="Kept">Whether an administrator's Keep refuses its removal.</param>
+public sealed record DiskSpaceFileDto(
+    [property: JsonPropertyName("bindingId")] Guid BindingId,
+    [property: JsonPropertyName("episode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Episode,
+    [property: JsonPropertyName("sizeBytes")] long SizeBytes,
+    [property: JsonPropertyName("linked")] bool Linked,
+    [property: JsonPropertyName("kept")] bool Kept);
+
+/// <summary>One movie, or one season of a series, with files on the disk.</summary>
+/// <param name="EntryId">The catalog entry.</param>
+/// <param name="MediaType"><c>movie</c> or <c>series</c>.</param>
+/// <param name="Title">The movie's or the series' title.</param>
+/// <param name="Year">The title's year.</param>
+/// <param name="SeasonNumber">The season; null for a movie.</param>
+/// <param name="ImageItemId">The Jellyfin item whose poster stands for the row.</param>
+/// <param name="Quality">The quality most of its files' names give, or null.</param>
+/// <param name="Resolution">The resolution of that quality, or the picture's own.</param>
+/// <param name="WatchedAt">The newest play of any user, or null when nobody played it.</param>
+/// <param name="AddedAt">When its newest file was added.</param>
+/// <param name="NotFinishedBy">The users who started it and have some of it left.</param>
+/// <param name="Seeding">Whether a linked file is still seeding.</param>
+/// <param name="Files">Its files.</param>
+public sealed record DiskSpaceTitleDto(
+    [property: JsonPropertyName("entryId")] Guid EntryId,
+    [property: JsonPropertyName("mediaType")] string MediaType,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("year"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? Year,
+    [property: JsonPropertyName("seasonNumber"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? SeasonNumber,
+    [property: JsonPropertyName("imageItemId"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] Guid? ImageItemId,
+    [property: JsonPropertyName("quality"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Quality,
+    [property: JsonPropertyName("resolution"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Resolution,
+    [property: JsonPropertyName("watchedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? WatchedAt,
+    [property: JsonPropertyName("addedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? AddedAt,
+    [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
+    [property: JsonPropertyName("seeding")] bool Seeding,
+    [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
+
+/// <summary>The response of <c>GET /JellyfinMod/DiskSpace/Titles</c>.</summary>
+/// <param name="Disk">The disk.</param>
+/// <param name="HeldBytes">What removed files still take on the disk, until their quarantine ends.</param>
+/// <param name="HoldDays">How many days a removed file stays in the quarantine before it is deleted.</param>
+/// <param name="Items">Watched longest ago first, then the never-watched ones, added longest ago first.</param>
+public sealed record DiskSpaceTitlesDto(
+    [property: JsonPropertyName("disk")] DiskSpaceDto Disk,
+    [property: JsonPropertyName("heldBytes")] long HeldBytes,
+    [property: JsonPropertyName("holdDays")] int HoldDays,
+    [property: JsonPropertyName("items")] IReadOnlyList<DiskSpaceTitleDto> Items);

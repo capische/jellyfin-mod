@@ -99,6 +99,10 @@ public sealed record GrabAvailabilityDto(
     /// </summary>
     [JsonPropertyName("forPhones")]
     public bool ForPhones { get; init; }
+
+    /// <summary>Gets how full the disk downloads land on is, so a release that does not fit says so; null when it cannot be read.</summary>
+    [JsonPropertyName("disk")]
+    public DiskSpaceDto? Disk { get; init; }
 }
 
 /// <summary>One per-indexer search outcome.</summary>

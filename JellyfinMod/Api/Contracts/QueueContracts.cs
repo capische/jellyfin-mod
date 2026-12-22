@@ -169,6 +169,10 @@ public sealed record QueueResultDto(
     /// <summary>Gets whether automation runs and why not, for the queue banner (P6.M8); null on a host without automation.</summary>
     [JsonPropertyName("automation"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public QueueAutomationDto? Automation { get; init; }
+
+    /// <summary>Gets how full the disk downloads land on is; null for one title's queue and when it cannot be read.</summary>
+    [JsonPropertyName("disk"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public DiskSpaceDto? Disk { get; init; }
 }
 
 /// <summary>The body of <c>DELETE /JellyfinMod/Queue/{id}</c>.</summary>

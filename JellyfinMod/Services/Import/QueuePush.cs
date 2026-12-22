@@ -291,12 +291,13 @@ public sealed class QueuePush(
     }
 
     /// <summary>
-    /// The queue without the read times, which change on every read, and unless <paramref name="counters"/> without a seeding
+    /// The queue without the read times and the disk's free space, which change on every read, and unless <paramref name="counters"/> without a seeding
     /// copy's ratio and seeding time, which change on every client read while it seeds.
     /// </summary>
     private static QueueResultDto ComparisonForm(QueueResultDto result, bool counters) => result with
     {
         GeneratedAt = default,
+        Disk = null,
         ClientStatus = result.ClientStatus with { CheckedAt = null },
         Items = result.Items.Select(row => row with
         {

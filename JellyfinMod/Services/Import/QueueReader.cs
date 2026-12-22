@@ -19,7 +19,8 @@ public sealed class QueueReader(
     ImportMonitor monitor,
     UnixFileInspector files,
     TimeProvider time,
-    JellyfinMod.Services.Automation.AutomationStatusService? automation = null)
+    JellyfinMod.Services.Automation.AutomationStatusService? automation = null,
+    DiskSpaceReader? disk = null)
 {
     // The verdicts this instance has already reached, per user: the title's own check reads Jellyfin's library, and a pack
     // asked it again for every episode it claimed (about 25 library queries for staging's four rows, P5.FU10).
@@ -150,7 +151,8 @@ public sealed class QueueReader(
         return new QueueResultDto(rows, rows.Count, time.GetUtcNow().UtcDateTime, clientStatus, settings.ImportEnabled,
             settings.SeedReleaseEnabled)
         {
-            Automation = automation is null ? null : await automation.BannerAsync(cancellationToken).ConfigureAwait(false)
+            Automation = automation is null ? null : await automation.BannerAsync(cancellationToken).ConfigureAwait(false),
+            Disk = disk is null || entryId is not null ? null : (await disk.ReadAsync(cancellationToken).ConfigureAwait(false))?.Space
         };
     }
 

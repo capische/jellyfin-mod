@@ -25,7 +25,8 @@ public sealed class ReleasesController(
     GrabService grabs,
     GrabDispatcher dispatcher,
     GrabHoldOptions hold,
-    MediaBrowser.Controller.Library.ILibraryManager? library = null) : ControllerBase
+    MediaBrowser.Controller.Library.ILibraryManager? library = null,
+    DiskSpaceReader? disk = null) : ControllerBase
 {
     /// <summary>
     /// Searches enabled indexers for one movie entry or one episode. Never submits anything. <paramref name="indexerIds"/> (repeated)
@@ -129,7 +130,8 @@ public sealed class ReleasesController(
             forPhones ? [GrabModes.Add] : GrabService.ModesFor(pack, addVersion, state.Settings.EpisodeUpgradesEnabled), held?.Count,
             held is null ? null : JellyfinMod.Services.Import.PackReplaceService.Token(held))
         {
-            ForPhones = forPhones
+            ForPhones = forPhones,
+            Disk = disk is null ? null : (await disk.ReadAsync(cancellationToken))?.Space
         };
     }
 
