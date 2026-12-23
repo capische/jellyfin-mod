@@ -56,6 +56,7 @@ internal static class HomeRowsScenarios
         {
             "GetUserRootFolder" => root,
             "GetItemById" when args?[0] is Guid id => items.GetValueOrDefault(id),
+            "GetCollectionFolders" => new List<Folder>(),
             "add_ItemAdded" => notices.ItemAdded += (EventHandler<ItemChangeEventArgs>)args![0]!,
             // Resume: the user's items with a position, newest played first, as the user may see them.
             "GetItemsResult" when args?[0] is InternalItemsQuery { IsResumable: true } query => new QueryResult<BaseItem>(items.Values
@@ -71,12 +72,17 @@ internal static class HomeRowsScenarios
                 .Take(query.Limit ?? int.MaxValue).ToList(),
             _ => null
         });
+        // An item's own visibility reads its inherited tags through it.
+        var libraryBefore = BaseItem.LibraryManager;
+        BaseItem.LibraryManager = library;
         // Next Up in its own order, paged as Jellyfin pages it, each read noted.
         var nextUpReads = new List<(int Start, int? Limit)>();
+        // Jellyfin 12.4 picks a show's preferred version without asking whether the user may see it.
+        var preferred = new HashSet<Guid>();
         QueryResult<BaseItem> ReadNextUp(NextUpQuery query)
         {
             nextUpReads.Add((query.StartIndex ?? 0, query.Limit));
-            return new QueryResult<BaseItem>(nextUp.Where(item => Visible(item, query.User)).Skip(query.StartIndex ?? 0)
+            return new QueryResult<BaseItem>(nextUp.Where(item => preferred.Contains(item.Id) || Visible(item, query.User)).Skip(query.StartIndex ?? 0)
                 .Take(query.Limit ?? int.MaxValue).ToList());
         }
 
@@ -117,7 +123,7 @@ internal static class HomeRowsScenarios
         };
         var dto = Stub<IDtoService>.Create((method, args) => method.Name switch
         {
-            "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => Dto(item, args[2] as User)).ToList(),
+            "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Where(item => Visible(item, args[2] as User)).Select(item => Dto(item, args[2] as User)).ToList(),
             _ => null
         });
         var localization = Stub<ILocalizationManager>.Create((_, _) => null);
@@ -306,7 +312,21 @@ internal static class HomeRowsScenarios
         nextUp.RemoveRange(30, nextUp.Count - 30);
         row = await ReadRow();
         Assert(row.Length == 30 && nextUpReads.SequenceEqual([(0, 48)]), $"A feed that ends in the first read is read once: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
+        // The fourth of 25 shows with a file is a version hidden from this user: the 25th takes its place (Codex review 2026-12-23, P3 8).
+        nextUp.Clear();
+        var known = NextShows(60, 25, false);
+        known[3].Tags = ["jfmod-home-hidden"];
+        preferred.Add(known[3].Id);
+        row = await ReadRow();
+        Assert(row.SequenceEqual(known.Where(item => item != known[3]).Select(item => item.Id)), $"A hidden version takes no card's place: {row.Length} cards");
+        // Within the first read, one that is hidden is made up for from the rest.
+        nextUp.Remove(known[24]);
+        withoutFile = NextShows(85, 24, true);
+        var last = NextShows(109, 2, false);
+        row = await ReadRow();
+        Assert(row.Count(id => known.Concat(last).Any(item => item.Id == id)) == 24 && row.Contains(last[0].Id), $"Nor in a feed read on past its placeholders: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
         await app.StopAsync();
+        BaseItem.LibraryManager = libraryBefore;
         Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice), grouped library views, and Next Up read on past its placeholders");
     }
 
