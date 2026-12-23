@@ -111,7 +111,7 @@ internal static class HomeRowsScenarios
             "GetUserData" when args?[0] is User user && args[1] is BaseItem item => DataOf(user, item),
             _ => null
         });
-        BaseItemDto Dto(BaseItem item, User? user) => new()
+        BaseItemDto Dto(BaseItem item, User? user) => item is UserView or CollectionFolder ? new() { Id = item.Id, Name = item.Name } : new()
         {
             Id = item.Id, Name = item.Name, Type = item.GetBaseItemKind(), DateCreated = item.DateCreated, ProviderIds = item.ProviderIds,
             SeriesId = (item as Episode)?.SeriesId, IsPlaceHolder = (item as Video)?.IsPlaceHolder,
@@ -123,7 +123,6 @@ internal static class HomeRowsScenarios
         };
         var dto = Stub<IDtoService>.Create((method, args) => method.Name switch
         {
-            "GetBaseItemDto" => new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },
             "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => Dto(item, args[2] as User)).ToList(),
             _ => null
         });
