@@ -286,11 +286,15 @@ public sealed record VersionKeepResult([property: JsonPropertyName("bindingId")]
 /// <param name="PhysicalBytesReleased">Bytes freed; 0 while another link (a seeding copy) holds the file, null when unknown.</param>
 /// <param name="State">The title's file state afterwards: <c>onDisk</c>, or <c>none</c> when the last copy went.</param>
 /// <param name="Monitored">Whether the title is still monitored; removing the last copy stops monitoring.</param>
+/// <param name="Deleted">Whether the file was deleted for good; false while it waits in the quarantine.</param>
+/// <param name="Disk">With <c>deleteNow</c>: the disk downloads land on, read after the removal.</param>
 public sealed record VersionRemoveResult([property: JsonPropertyName("bindingId")] Guid BindingId,
     [property: JsonPropertyName("logicalBytesUnlinked")] long LogicalBytesUnlinked,
     [property: JsonPropertyName("physicalBytesReleased"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? PhysicalBytesReleased,
     [property: JsonPropertyName("state")] string State,
-    [property: JsonPropertyName("monitored")] bool Monitored);
+    [property: JsonPropertyName("monitored")] bool Monitored,
+    [property: JsonPropertyName("deleted")] bool Deleted = false,
+    [property: JsonPropertyName("disk")] DiskSpaceDto? Disk = null);
 
 /// <summary>Explicit stable file-state names; integer serialization is never exposed.</summary>
 public static class FileStates

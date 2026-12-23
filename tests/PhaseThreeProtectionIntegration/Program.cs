@@ -2647,6 +2647,76 @@ static async Task VerifyVersionRemovalAsync(
     File.Delete(otherEntry);
     File.Delete(legacyEntry);
 
+    // The Free Up Space page deletes at once (user, 2026-12-22): the same guarded removal, then only the entry it just made. An older
+    // entry of a file with the very same name, another title's held entry and the sidecars beside the file are not touched.
+    var sameName = Path.Combine(libraryPath, "v1-now - 2.mkv");
+    await File.WriteAllBytesAsync(sameName, new byte[1500]);
+    Assert(inspector.TryInspect(sameName, out var sameNameSeen) &&
+        inspector.QuarantinePinned(sameNameSeen.CanonicalPath, Path.GetDirectoryName(sameNameSeen.CanonicalPath)!, sameNameSeen.WriteStamp).Removed,
+        "An older file of the same name is quarantined");
+    var heldTitle = await TitleAsync("v1-now-held", 900394, true, true);
+    var heldResult = await executor.RemoveVersionAsync(heldTitle.EntryId, heldTitle.Bindings[1]!.Value, default);
+    var olderEntries = Directory.GetFiles(quarantineFolder);
+    Assert(heldResult is { State: "completed", Deleted: false, PhysicalBytesReleased: null } &&
+        olderEntries.Any(entry => entry.EndsWith("-" + Path.GetFileName(heldTitle.Items[1].Path), StringComparison.Ordinal)),
+        $"Without the flag the file still waits in the quarantine: {heldResult}");
+    var atOnce = await TitleAsync("v1-now", 900393, true, true, true, true);
+    var sidecars = new[] { ".nfo", "-poster.jpg", ".en.srt" }.Select(suffix => Path.Combine(libraryPath, "v1-now - 2" + suffix)).ToArray();
+    foreach (var sidecar in sidecars) await File.WriteAllTextAsync(sidecar, "kept " + sidecar);
+    var nowResult = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[1]!.Value, true, default);
+    await using (var database = new ModDbContext(databasePath))
+    {
+        var recorded = await database.RetentionOperations.AsNoTracking().SingleAsync(value => value.Id == nowResult.OperationId);
+        var history = await database.History.AsNoTracking().SingleAsync(value => value.Id == nowResult.OperationId);
+        Assert(nowResult is { State: "completed", Deleted: true, PhysicalBytesReleased: 2049 } && !File.Exists(atOnce.Items[1].Path) &&
+            recorded.PhysicalBytesReleased == 2049 && history.Data!.Contains("\"physicalBytesReleased\":2049", StringComparison.Ordinal) &&
+            Directory.GetFiles(quarantineFolder).Order(StringComparer.Ordinal).SequenceEqual(olderEntries.Order(StringComparer.Ordinal)) &&
+            Directory.GetFileSystemEntries(Path.Combine(quarantineFolder, ".purging")).Length == 0,
+            $"Deleting at once deletes exactly the entry the removal made and records what it freed: {nowResult}");
+        Assert(sidecars.All(sidecar => File.ReadAllText(sidecar) == "kept " + sidecar) && File.Exists(atOnce.Items[0].Path) && File.Exists(atOnce.Items[2].Path),
+            "The sidecars and the other versions stay");
+    }
+
+    // A file with another hardlink frees nothing, and that link stays.
+    var seedingLink = Path.Combine(libraryPath, ".v1-now-seeding");
+    Assert(NativeTestMethods.Link(atOnce.Items[2].Path, seedingLink) == 0, "The third version gets a second hardlink");
+    var linkedResult = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[2]!.Value, true, default);
+    Assert(linkedResult is { State: "completed", Deleted: true, PhysicalBytesReleased: 0 } && !File.Exists(atOnce.Items[2].Path) &&
+        new FileInfo(seedingLink).Length == 2050 && Directory.GetFiles(quarantineFolder).Length == olderEntries.Length,
+        $"Deleting a hardlinked file at once frees nothing and keeps its other link: {linkedResult}");
+    File.Delete(seedingLink);
+
+    // A refusal is the same with the flag: nothing is moved or deleted.
+    var refusedNow = await executor.RemoveVersionAsync(conflict.EntryId, foreignBinding, true, default);
+    Assert(refusedNow is { State: not "completed", Deleted: false } && File.Exists(foreign.Path),
+        $"The flag loosens no check: {refusedNow.State}/{refusedNow.Reason}");
+
+    // The delete fails after the move (a file stands where the private purge folder goes): the removal stands, the file waits like any
+    // other, and the weekly purge deletes it.
+    Directory.Delete(Path.Combine(quarantineFolder, ".purging"));
+    await File.WriteAllTextAsync(Path.Combine(quarantineFolder, ".purging"), "in the way");
+    var fallback = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[3]!.Value, true, default);
+    var waiting = Directory.GetFiles(quarantineFolder, "*-" + Path.GetFileName(atOnce.Items[3].Path)).SingleOrDefault();
+    Assert(fallback is { State: "completed", Deleted: false, PhysicalBytesReleased: null } && !File.Exists(atOnce.Items[3].Path) &&
+        waiting is not null && new FileInfo(waiting).Length == 2051, $"A delete that fails leaves the file in the quarantine and says so: {fallback}");
+    File.Delete(Path.Combine(quarantineFolder, ".purging"));
+    // An entry that its owner check does not claim, and an id nobody recorded, are left where they are.
+    var waitingId = Path.GetFileName(waiting!)[..29];
+    var canonicalLibrary = Path.GetDirectoryName(sameNameSeen.CanonicalPath)!;
+    Assert(inspector.PurgeQuarantineEntry(canonicalLibrary, waitingId, (_, _, _) => false) is null &&
+        inspector.PurgeQuarantineEntry(canonicalLibrary, UnixFileInspector.NewQuarantineEntryId(), (_, _, _) => true) is null &&
+        inspector.PurgeQuarantineEntry(canonicalLibrary, "..", (_, _, _) => true) is null && File.Exists(waiting),
+        "An unclaimed entry goes back to the quarantine and an unknown id deletes nothing");
+    var clockBeforeNow = clock.GetUtcNow().UtcDateTime;
+    clock.Advance(DateTime.UtcNow - clockBeforeNow + TimeSpan.FromDays(8));
+    var laterPurge = await executor.PurgeQuarantineAsync(default);
+    clock.Advance(clockBeforeNow - clock.GetUtcNow().UtcDateTime);
+    var older = Directory.GetFiles(quarantineFolder);
+    Assert(!File.Exists(waiting) && laterPurge.Failed == 0 && older.Length == 1 && new FileInfo(older[0]).Length == 1500,
+        $"The weekly purge deletes the file that could not be deleted at once, and leaves the entry nobody recorded: {laterPurge}");
+    File.Delete(older[0]);
+    foreach (var sidecar in sidecars) File.Delete(sidecar);
+
     // P2-4: the watched 720p is reclaimed first; the 1080p, whose played flag Jellyfin copied without a date, keeps the
     // completion that scheduled both and goes with it.
     var together = await TitleAsync("v1-together", 900305, true, true);

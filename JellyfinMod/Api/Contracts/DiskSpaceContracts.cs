@@ -57,11 +57,9 @@ public sealed record DiskSpaceTitleDto(
 
 /// <summary>The response of <c>GET /JellyfinMod/DiskSpace/Titles</c>.</summary>
 /// <param name="Disk">The disk.</param>
-/// <param name="HeldBytes">What removed files still take on the disk, until their quarantine ends.</param>
-/// <param name="HoldDays">How many days a removed file stays in the quarantine before it is deleted.</param>
+/// <param name="HoldDays">How many days a file that could not be deleted at once waits in the quarantine.</param>
 /// <param name="Items">Watched longest ago first, then the never-watched ones, added longest ago first.</param>
 public sealed record DiskSpaceTitlesDto(
     [property: JsonPropertyName("disk")] DiskSpaceDto Disk,
-    [property: JsonPropertyName("heldBytes")] long HeldBytes,
     [property: JsonPropertyName("holdDays")] int HoldDays,
     [property: JsonPropertyName("items")] IReadOnlyList<DiskSpaceTitleDto> Items);

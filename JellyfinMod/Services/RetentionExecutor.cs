@@ -206,8 +206,11 @@ public sealed class RetentionExecutor(
     /// schedule nor seeding stops it (the seeding copy keeps its own link); a per-file Keep does, and so does the file
     /// playing, a multi-part file, unwritable media, changed storage or a file another binding shares. Removing a title's
     /// last file leaves it Not downloaded and unmonitored (user, 2026-09-28).
+    /// The file is held in the quarantine for a week. With <paramref name="deleteNow"/> (the Free Up Space page; user, 2026-12-22) the
+    /// entry this removal just made there, and only that one, is deleted at once instead; when it cannot be, the removal stands and the
+    /// file waits for the ordinary purge. <see cref="RetentionExecutionResult.Deleted"/> says which.
     /// </summary>
-    public async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, CancellationToken cancellationToken)
+    public async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, bool deleteNow, CancellationToken cancellationToken)
     {
         await using var executionLease = await executionGate.AcquireAsync(cancellationToken).ConfigureAwait(false);
         var target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
@@ -257,8 +260,14 @@ public sealed class RetentionExecutor(
         operation.PhysicalBytesReleased = operation.HardlinkCountBefore > 1 ? 0 : null;
         await SaveAfterUnlinkAsync([operation]).ConfigureAwait(false);
         await TryRemoveNativeAsync(operation).ConfigureAwait(false);
-        return await CompleteUnderLeaseAsync([operation], bindingId, CancellationToken.None).ConfigureAwait(false);
+        // Only after the move is recorded, so an interruption leaves an entry the ordinary purge knows as this server's own.
+        var deleted = deleteNow && DeleteFromQuarantine(operation);
+        return await CompleteUnderLeaseAsync([operation], bindingId, CancellationToken.None).ConfigureAwait(false) with { Deleted = deleted };
     }
+
+    /// <summary>Removes one version's file and holds it in the quarantine for a week.</summary>
+    public Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, CancellationToken cancellationToken) =>
+        RemoveVersionAsync(entryId, bindingId, false, cancellationToken);
 
     /// <summary>
     /// Replaces one version of an episode with the file a pack's <c>replace</c> grab imported for that same episode (season and
@@ -1478,10 +1487,44 @@ public sealed class RetentionExecutor(
     /// <see cref="PurgeQuarantineAsync"/>, a week later. A file no library location holds by its canonical path is not moved.
     /// </summary>
     private PinnedUnlinkResult Quarantine(string mediaPath, string writeStamp, string entryId) =>
-        QuarantineRoots().Where(root => MediaStorageIdentity.Contains(root, mediaPath) && root != mediaPath)
-            .MaxBy(root => root.Length) is { } root
+        QuarantineRoot(mediaPath) is { } root
             ? files.QuarantinePinned(mediaPath, root, writeStamp, entryId)
             : PinnedUnlinkResult.Failed("No library folder holds the file by its canonical path, so it has no quarantine; nothing was moved.");
+
+    /// <summary>The deepest library location that holds the file, whose quarantine it goes to.</summary>
+    private string? QuarantineRoot(string mediaPath) =>
+        QuarantineRoots().Where(root => MediaStorageIdentity.Contains(root, mediaPath) && root != mediaPath).MaxBy(root => root.Length);
+
+    /// <summary>
+    /// Deletes the quarantine entry this operation's own move made, and records what that freed. False when it is still there; what
+    /// goes wrong here never undoes the removal.
+    /// </summary>
+    private bool DeleteFromQuarantine(RetentionOperation operation)
+    {
+        try
+        {
+            if (QuarantineRoot(operation.MediaPath) is { } root && files.PurgeQuarantineEntry(root, operation.QuarantineEntryId!,
+                    (entryId, identity, name) => entryId == operation.QuarantineEntryId &&
+                        Moved(operation.PhysicalIdentity, operation.MediaPath, root, identity, name)) is { } links)
+            {
+                operation.PhysicalBytesReleased = links > 1 ? 0 : operation.LogicalBytes;
+                return true;
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            logger.LogWarning(error, "JellyfinMod could not delete {Path} from the quarantine", operation.MediaPath);
+        }
+
+        logger.LogWarning("JellyfinMod removed {Path} but could not delete it at once; it stays in the quarantine for {Days} days",
+            operation.MediaPath, UnixFileInspector.QuarantineDays.Days);
+        return false;
+    }
+
+    /// <summary>Whether a quarantine entry is the file an operation moved: its identity, its own name and the location that holds its path.</summary>
+    private static bool Moved(string movedIdentity, string movedPath, string root, string identity, string name) =>
+        string.Equals(movedIdentity, identity, StringComparison.Ordinal) && MediaStorageIdentity.Contains(root, movedPath) &&
+        string.Equals(UnixFileInspector.QuarantinedName(Path.GetFileName(movedPath)), name, StringComparison.Ordinal);
 
     /// <summary>
     /// Deletes what the quarantine folders of the library locations received more than <see cref="UnixFileInspector.QuarantineDays"/>
@@ -1505,9 +1548,7 @@ public sealed class RetentionExecutor(
         foreach (var root in QuarantineRoots())
         {
             var result = files.PurgeQuarantine(root, before, (entryId, identity, name) => moved[entryId].Any(operation =>
-                string.Equals(operation.PhysicalIdentity, identity, StringComparison.Ordinal) &&
-                MediaStorageIdentity.Contains(root, operation.MediaPath) &&
-                string.Equals(UnixFileInspector.QuarantinedName(Path.GetFileName(operation.MediaPath)), name, StringComparison.Ordinal)));
+                Moved(operation.PhysicalIdentity, operation.MediaPath, root, identity, name)));
             if (result.Purged > 0)
                 logger.LogInformation("JellyfinMod deleted {Count} files kept for {Days} days in the quarantine of {Location}", result.Purged,
                     UnixFileInspector.QuarantineDays.Days, root);
@@ -1601,6 +1642,9 @@ public sealed record RetentionExecutionResult(
     long LogicalBytesUnlinked,
     long? PhysicalBytesReleased)
 {
+    /// <summary>Gets whether the file itself was deleted, and does not wait in the quarantine.</summary>
+    public bool Deleted { get; init; }
+
     internal static RetentionExecutionResult NotStarted(Guid bindingId, string reason) =>
         new(bindingId, null, RetentionOperationStates.Blocked, reason, 0, null);
 

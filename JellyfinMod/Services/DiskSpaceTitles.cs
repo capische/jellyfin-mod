@@ -16,7 +16,7 @@ namespace JellyfinMod.Services;
 /// bound file's size and link count, never the libraries' folders. The page removes with Remove this version, file by file.
 /// </summary>
 public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reader, LibraryAccess access, IUserManager users,
-    UnixFileInspector files, TimeProvider time, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
+    UnixFileInspector files, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
 {
     private sealed record Bound(Guid EntryId, Guid Target, int? Season, int Episode, Guid BindingId, Guid ItemId, string Path);
 
@@ -94,20 +94,8 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                         group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
                         (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept)).ToArray());
         });
-        return new DiskSpaceTitlesDto(disk.Space, await HeldBytesAsync(disk.Device, cancellationToken).ConfigureAwait(false),
-            UnixFileInspector.QuarantineDays.Days, rows.OrderBy(row => row.WatchedAt is null).ThenBy(row => row.WatchedAt ?? row.AddedAt)
+        return new DiskSpaceTitlesDto(disk.Space, UnixFileInspector.QuarantineDays.Days, rows.OrderBy(row => row.WatchedAt is null).ThenBy(row => row.WatchedAt ?? row.AddedAt)
                 .ThenBy(row => row.Title, StringComparer.OrdinalIgnoreCase).ThenBy(row => row.SeasonNumber).ToArray());
-    }
-
-    /// <summary>What a removal took out of the libraries and the quarantine has not deleted yet; a file with another link frees nothing.</summary>
-    private async Task<long> HeldBytesAsync(string device, CancellationToken cancellationToken)
-    {
-        var since = time.GetUtcNow().UtcDateTime - UnixFileInspector.QuarantineDays;
-        return await database.RetentionOperations.AsNoTracking()
-            .Where(operation => operation.UnlinkedAt >= since && operation.QuarantineEntryId != null && operation.HardlinkCountBefore <= 1 &&
-                operation.PhysicalIdentity.StartsWith(device + ":"))
-            .GroupBy(operation => operation.ActionId).Select(action => action.Max(operation => operation.LogicalBytes))
-            .SumAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The quality a file's name gives, else the size of its picture.</summary>

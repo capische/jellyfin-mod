@@ -370,7 +370,7 @@ public sealed partial class UnixFileInspector
             // What a purge stopped between its move and its unlink left in the private folder, or a failed unlink (TVR12, e5c9651).
             foreach (var name in Names(staging))
             {
-                if (Sealed(name) is { } movedAt && movedAt < olderThan && Purgeable(staging, name, owned))
+                if (Sealed(name) is { } movedAt && movedAt < olderThan && Purgeable(staging, name, owned, out _))
                 {
                     if (NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
                     else failed++;
@@ -400,7 +400,7 @@ public sealed partial class UnixFileInspector
                     continue;
                 }
 
-                if (Purgeable(staging, name, owned))
+                if (Purgeable(staging, name, owned, out _))
                 {
                     if (NativeMethods.UnlinkAt(staging, name, 0) == 0) purged++;
                     else failed++;
@@ -417,6 +417,51 @@ public sealed partial class UnixFileInspector
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             return new(purged, left, failed + 1);
+        }
+        finally
+        {
+            if (directory >= 0) NativeMethods.Close(directory);
+        }
+    }
+
+    /// <summary>
+    /// Deletes one entry of the quarantine folder of <paramref name="canonicalRoot"/> at once, whatever its age: the entry a removal
+    /// just recorded as <paramref name="entryId"/>, for an administrator who asked for the file to be deleted and not held. The same
+    /// checks as <see cref="PurgeQuarantine"/>, in the same private folder: a sealed, regular file, unchanged since its move, that
+    /// <paramref name="owned"/> claims. No other entry is read, moved or deleted. When it cannot be deleted it stays in, or goes back to,
+    /// the quarantine for the ordinary purge.
+    /// </summary>
+    /// <returns>How many hardlinks the file had just before its unlink, or null when nothing was deleted.</returns>
+    public uint? PurgeQuarantineEntry(string canonicalRoot, string entryId, Func<string, string, string, bool> owned)
+    {
+        if (!OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(canonicalRoot) || !IsQuarantineEntryId(entryId)) return null;
+        var segments = canonicalRoot.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0 || segments.Any(segment => segment is "." or "..")) return null;
+        var directory = NativeMethods.Open("/", DirectoryFlags, 0);
+        if (directory < 0) return null;
+        try
+        {
+            foreach (var segment in segments.Append(QuarantineFolderName))
+            {
+                var next = NativeMethods.OpenAt(directory, segment, DirectoryFlags, 0);
+                NativeMethods.Close(directory);
+                directory = next;
+                if (directory < 0) return null;
+            }
+
+            if (Names(directory).Where(name => name.StartsWith(entryId, StringComparison.Ordinal) && Sealed(name) is not null).ToArray() is not [var entry])
+                return null;
+            var staging = OpenQuarantine(directory, PurgeFolderName);
+            if (staging < 0) return null;
+            using var stagingHandle = new SafeFileHandle(staging, true);
+            if (NativeMethods.RenameAt2(directory, entry, staging, entry, RenameNoReplace) != 0) return null;
+            if (Purgeable(staging, entry, owned, out var links) && NativeMethods.UnlinkAt(staging, entry, 0) == 0) return links;
+            NativeMethods.RenameAt2(staging, entry, directory, entry, RenameNoReplace);
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
         finally
         {
@@ -448,9 +493,10 @@ public sealed partial class UnixFileInspector
     /// <summary>
     /// Whether a staged entry is, as read now without following a link, a regular file matching its seal that <paramref name="owned"/>
     /// claims, given the entry's unique prefix (<see cref="NewQuarantineEntryId"/>), its identity and the file's own name.
+    /// <paramref name="links"/> is how many hardlinks the file has.
     /// </summary>
-    private static bool Purgeable(int directory, string name, Func<string, string, string, bool> owned) =>
-        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) && regular &&
+    private static bool Purgeable(int directory, string name, Func<string, string, string, bool> owned, out uint links) =>
+        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular, out links) && regular &&
         string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)], StringComparison.Ordinal) &&
         owned(name[..QuarantinePrefixLength], identity, name[SealedPrefixLength..]);
 
@@ -507,7 +553,7 @@ public sealed partial class UnixFileInspector
 
     /// <summary>Whether a sealed quarantine entry is, as read now without following a link, a regular file that matches its seal.</summary>
     private static bool MatchesSeal(int directory, string name) =>
-        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular) && regular &&
+        TryReadIdentity(directory, name, out var identity, out var contentStamp, out var regular, out _) && regular &&
         string.Equals(QuarantineSeal(identity + "|" + contentStamp), name[(QuarantinePrefixLength + 1)..(SealedPrefixLength - 1)], StringComparison.Ordinal);
 
     /// <summary>
@@ -991,11 +1037,12 @@ public sealed partial class UnixFileInspector
         return $"{deviceMajor:x8}:{deviceMinor:x8}:{inode:x16}:{(hasBirth ? 'b' : 'm')}{seconds:x}.{nanoseconds:x8}";
     }
 
-    private static bool TryReadIdentity(int directory, string name, out string identity, out string contentStamp, out bool isRegular)
+    private static bool TryReadIdentity(int directory, string name, out string identity, out string contentStamp, out bool isRegular, out uint links)
     {
         identity = string.Empty;
         contentStamp = string.Empty;
         isRegular = false;
+        links = 0;
         var buffer = Marshal.AllocHGlobal(256);
         try
         {
@@ -1006,6 +1053,7 @@ public sealed partial class UnixFileInspector
             isRegular = (mode & 0xF000) == 0x8000;
             identity = Identity(buffer);
             contentStamp = ContentStamp(buffer);
+            links = unchecked((uint)Marshal.ReadInt32(buffer, 16));
             return true;
         }
         finally
