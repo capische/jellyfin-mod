@@ -334,6 +334,24 @@ internal static partial class Phase5
                 $"4: data somebody moved is not counted as freed: {state} {answer}");
             File.Delete(moved);
 
+            // ---------------- A library item that is a link to the download appears while the library file goes: the removal's one reading of the
+            // library sees the new item, and the download stays (finding 7).
+            var shared = await MovieAsync("Shared", 160);
+            var links = Path.Combine(world.Folder, "late-links", "Late Film (2018)");
+            Directory.CreateDirectory(links);
+            var late = Path.Combine(links, "Late Film (2018).mkv");
+            MediaBrowser.Controller.Entities.BaseItem? lateItem = null;
+            (state, answer) = await DuringAsync(() => !File.Exists(shared.Binding.MediaPath), () =>
+            {
+                File.CreateSymbolicLink(late, shared.Import.SourceLocalPath!);
+                lateItem = world.Native.AddMovie(world.Movies, late);
+            }, () => DeleteMovieAsync(shared, true));
+            Assert(state == 200 && Reason(answer, "seedingReason") == "delete_not_allowed" && File.Exists(shared.Import.SourceLocalPath) && transmission.Torrents.ContainsKey(shared.Hash),
+                $"7: a download a new library item reaches stays: {state} {answer}");
+            world.Native.Forget(lateItem!);
+            Directory.Delete(Path.GetDirectoryName(links)!, true);
+            await ReadAsync(await QueueRemoveAsync(shared.Import.Id), 200, "The Queue removes it once nothing reaches it");
+
             // ---------------- The other copy the question counted on is gone (web finding 1), before the press and right before this one goes.
             var twin = await MovieAsync("Twin", 159);
             (state, answer) = await DeleteMovieAsync(twin, true, last: false);
