@@ -206,14 +206,14 @@ public sealed class RetentionExecutor(
     /// schedule nor seeding stops it (the seeding copy keeps its own link); a per-file Keep does, and so does the file
     /// playing, a multi-part file, unwritable media, changed storage or a file another binding shares. Removing a title's
     /// last file leaves it Not downloaded and unmonitored (user, 2026-09-28).
-    /// The file is held in the quarantine for a week. With <paramref name="confirmed"/> (<see cref="ConfirmedFile"/>, the Free Up Space
+    /// The file is held in the quarantine for a week. With <paramref name="confirmed"/> (<see cref="RemovalConfirmation"/>, the Free Up Space
     /// page; user, 2026-12-22) it must still be the very file the administrator was shown, since a binding keeps its id when its file is
     /// replaced in place, and the entry this removal just made in the quarantine, and only that one, is deleted at once: unless something
     /// plays the file by then, or that cannot be told, or Jellyfin did not let go of its item. Then the removal stands and the file waits
     /// for the ordinary purge. <see cref="RetentionExecutionResult.Deleted"/> says which.
     /// </summary>
-    private async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, string? confirmed,
-        RetentionPreviewService.SharedOwners? shared, CancellationToken cancellationToken)
+    private async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, RemovalConfirmation? confirmed,
+        IReadOnlySet<Guid>? batch, RetentionPreviewService.SharedOwners? shared, CancellationToken cancellationToken)
     {
         await using var executionLease = await executionGate.AcquireAsync(cancellationToken).ConfigureAwait(false);
         var target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
@@ -227,8 +227,11 @@ public sealed class RetentionExecutor(
         // Read again under the locks: nothing below may act on a binding another writer changed meanwhile.
         target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
         if (target is null) return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.BindingUnavailable);
-        if (confirmed is not null && !string.Equals(confirmed, ConfirmedFile(target.Path, target.Fingerprint), StringComparison.Ordinal))
+        if (confirmed is not null && confirmed.File != RemovalConfirmation.FileOf(target.Path, target.Fingerprint))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MediaIdentityChanged);
+        // Whether another copy stays is what the question said (Codex review 2026-12-23, web P1 1).
+        if (confirmed is not null && confirmed.LastCopy == await OtherCopyAsync(target, batch!, cancellationToken).ConfigureAwait(false))
+            return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.ConfirmationChanged);
         var (reason, observed) = await CheckRemovableAsync(target, cancellationToken, shared).ConfigureAwait(false);
         if (reason is not null) return RetentionExecutionResult.NotStarted(bindingId, reason);
         var policy = await database.RetentionPolicySnapshots.AsNoTracking()
@@ -276,7 +279,7 @@ public sealed class RetentionExecutor(
 
     /// <summary>Removes one version's file and holds it in the quarantine for a week.</summary>
     public Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, CancellationToken cancellationToken) =>
-        RemoveVersionAsync(entryId, bindingId, null, null, cancellationToken);
+        RemoveVersionAsync(entryId, bindingId, null, null, null, cancellationToken);
 
     /// <summary>
     /// Deletes the files of one title an administrator confirmed (the Free Up Space page), one after another, each with every check, lock
@@ -290,13 +293,16 @@ public sealed class RetentionExecutor(
     {
         using var sharedPaths = Import.LibraryExposure.ShareItemPaths();
         var shared = new RetentionPreviewService.SharedOwners();
+        var batch = versions.Select(version => version.BindingId).ToHashSet();
         var results = new List<RetentionExecutionResult>();
         foreach (var (bindingId, confirmed) in versions)
         {
             RetentionExecutionResult result;
             try
             {
-                result = await RemoveVersionAsync(entryId, bindingId, confirmed, shared, cancellationToken).ConfigureAwait(false);
+                result = RemovalConfirmation.Parse(confirmed) is not { } shown
+                    ? RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.ConfirmationChanged)
+                    : await RemoveVersionAsync(entryId, bindingId, shown, batch, shared, cancellationToken).ConfigureAwait(false);
             }
             // The caller left after a file went: the rest stays, and what went is still answered, so its torrent can be ended (ds.t31).
             catch (OperationCanceledException) when (results.Count > 0)
@@ -311,9 +317,13 @@ public sealed class RetentionExecutor(
         return results;
     }
 
-    /// <summary>What names one file as it was shown: its path and the content reconciliation recorded for it, in one opaque value.</summary>
-    internal static string ConfirmedFile(string? path, string? fingerprint) => Convert.ToHexStringLower(
-        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path + "\0" + fingerprint)));
+    /// <summary>Whether the movie, or the episode's season, keeps a copy that is not part of the batch, counted as the page counts them.</summary>
+    private Task<bool> OtherCopyAsync(RemovableVersion target, IReadOnlySet<Guid> batch, CancellationToken cancellationToken) => target.EpisodeId is { } episodeId
+        ? database.EpisodeBindings.AsNoTracking().Where(binding => !batch.Contains(binding.Id))
+            .Join(database.Episodes, binding => binding.EpisodeId, episode => episode.Id, (_, episode) => episode)
+            .AnyAsync(episode => episode.EntryId == target.EntryId && episode.SeasonNumber == database.Episodes.Where(own => own.Id == episodeId)
+                .Select(own => own.SeasonNumber).FirstOrDefault(), cancellationToken)
+        : database.EntryBindings.AsNoTracking().AnyAsync(binding => binding.EntryId == target.EntryId && !batch.Contains(binding.Id), cancellationToken);
 
     /// <summary>
     /// Replaces one version of an episode with the file a pack's <c>replace</c> grab imported for that same episode (season and
@@ -1706,6 +1716,9 @@ internal static class RetentionExecutionReasons
 
     /// <summary>The file at a replacement's target path is bound again since the replacement was decided: another version.</summary>
     public const string BindingChanged = "binding_changed";
+
+    /// <summary>Removing the file would not do what the administrator confirmed any more: another last copy, or another download.</summary>
+    public const string ConfirmationChanged = "confirmation_changed";
 
     /// <summary>The library path is a download JellyfinMod keeps on disk, or another name for one.</summary>
     public const string RetainedDownload = "retained_download";

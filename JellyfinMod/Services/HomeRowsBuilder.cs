@@ -134,6 +134,8 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
                      .Select(pair => pair.Item))
         {
             if (cards == ContinueCards) break;
+            // Jellyfin leaves a card this user may not see out of its answer, so it takes no other's place (Codex review 2026-12-23, P3 8).
+            if (!Shown(user, item)) continue;
             kept.Add(item);
             if (IsOnDisk(item)) cards++;
         }
@@ -286,12 +288,15 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             EnableResumable = false, EnableRewatching = rewatching
         }, options).Items;
         var first = Read(0, Depth);
-        var left = ContinueCards - first.Count(IsOnDisk);
-        return first.Count < Depth || left <= 0 ? first : [.. first, .. Read(Depth, null).Where(IsOnDisk).Take(left)];
+        var left = ContinueCards - first.Count(item => IsOnDisk(item) && Shown(user, item));
+        return first.Count < Depth || left <= 0 ? first : [.. first, .. Read(Depth, null).Where(item => IsOnDisk(item) && Shown(user, item)).Take(left)];
     }
 
     /// <summary>The web leaves out any placeholder card it is told to (IsPlaceHolder), so any one takes no card's place.</summary>
     private static bool IsOnDisk(BaseItem item) => item is not Video { IsPlaceHolder: true };
+
+    /// <summary>Whether this user may see the item: Next Up picks a preferred version without asking. Only a restricted user can have one hidden.</summary>
+    private static bool Shown(User user, BaseItem item) => !LibraryAccess.HasContentRestrictions(user) || item.IsVisible(user);
 
     /// <summary>The value and how long it took, in milliseconds.</summary>
     private static (T Value, long Milliseconds) Timed<T>(Func<T> read)

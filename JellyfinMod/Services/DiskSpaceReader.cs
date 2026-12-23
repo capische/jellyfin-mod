@@ -52,7 +52,8 @@ public sealed class DiskSpaceReader(ModDbContext database, ILibraryManager libra
     /// <summary>
     /// What the queue still has to fetch, each grab once: the rest of its torrent by the latest client read (none is made here), or its
     /// size less what its import last saw while no read says how large the torrent is (a grab just accepted, a magnet without its
-    /// metadata). One statement, so a grab that gets its import meanwhile is neither missed nor counted twice (Astra review, P2 6).
+    /// metadata). A pack whose episodes are all in the library may still fetch other files (Codex review 2026-12-23, P2 6): it is counted by
+    /// its torrent alone. One statement, so a grab that gets its import meanwhile is neither missed nor counted twice (Astra review, P2 6).
     /// </summary>
     private async Task<long> ToDownloadAsync(IReadOnlySet<Guid>? only, CancellationToken cancellationToken)
     {
@@ -61,16 +62,20 @@ public sealed class DiskSpaceReader(ModDbContext database, ILibraryManager libra
         var grabs = await database.GrabOperations.AsNoTracking()
             .Where(grab => fetching.Any(operation => operation.GrabId == grab.Id) || grab.ActiveTarget != null &&
                 GrabStates.Active.Contains(grab.State) &&
-                !database.ImportOperations.Any(operation => operation.GrabId == grab.Id))
+                !database.ImportOperations.Any(operation => operation.GrabId == grab.Id) ||
+                database.ImportOperations.Any(operation => operation.GrabId == grab.Id && ImportStates.Open.Contains(operation.State)) ||
+                database.SeedReleaseOperations.Any(seed => seed.GrabId == grab.Id && SeedReleaseStates.Open.Contains(seed.State)))
             .Select(grab => new
             {
                 grab.Id, grab.Size, Import = fetching.Where(operation => operation.GrabId == grab.Id).OrderBy(operation => operation.CreatedAt)
                     .Select(operation => new { operation.DownloadClientId, operation.InfoHash, operation.SizeBytes, operation.DownloadedBytes })
-                    .FirstOrDefault()
+                    .FirstOrDefault(),
+                Torrent = database.ImportOperations.Where(operation => operation.GrabId == grab.Id).OrderBy(operation => operation.CreatedAt)
+                    .Select(operation => new { operation.DownloadClientId, operation.InfoHash }).FirstOrDefault()
             }).ToListAsync(cancellationToken).ConfigureAwait(false);
         return grabs.Where(grab => only?.Contains(grab.Id) != false).Sum(grab =>
-            grab.Import is { } import && snapshots.Latest(import.DownloadClientId)?.Find(import.InfoHash) is { SizeWhenDone: > 0 } torrent
+            grab.Torrent is { } tracked && snapshots.Latest(tracked.DownloadClientId)?.Find(tracked.InfoHash) is { SizeWhenDone: > 0 } torrent
                 ? torrent.LeftUntilDone
-                : Math.Max(0, (grab.Import?.SizeBytes is > 0 and var size ? size : grab.Size ?? 0) - (grab.Import?.DownloadedBytes ?? 0)));
+                : grab.Import is null && grab.Torrent is not null ? 0 : Math.Max(0, (grab.Import?.SizeBytes is > 0 and var size ? size : grab.Size ?? 0) - (grab.Import?.DownloadedBytes ?? 0)));
     }
 }

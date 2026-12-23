@@ -12,17 +12,22 @@ namespace JellyfinMod.Services.Import;
 public sealed record RemovalRefusal(int Status, string Code, string Title);
 
 /// <summary>What a removal did: the row's import, or why it was refused; neither for one the user may not see.</summary>
-public sealed record RemovalResult(ImportOperation? Operation, RemovalRefusal? Refusal);
+/// <param name="Operation">The row's import.</param>
+/// <param name="Refusal">Why it was refused.</param>
+/// <param name="Deleted">The files the client confirmed it deleted, checked right before it was asked; null when it was not asked, or no
+/// longer had the torrent.</param>
+/// <param name="Left">Whether one of them is still there.</param>
+public sealed record RemovalResult(ImportOperation? Operation, RemovalRefusal? Refusal, IReadOnlyList<VerifiedTorrentFile>? Deleted = null, bool Left = false);
 
 /// <summary>What removing library files does to one torrent that seeds them (ds.t31).</summary>
 /// <param name="ImportId">The import whose row the torrent is removed as.</param>
 /// <param name="InfoHash">The torrent.</param>
 /// <param name="Identities">The library files it seeds that are about to go, by physical identity.</param>
 /// <param name="Verdict"><see cref="Ends"/>, <see cref="Used"/> or <see cref="Stays"/>.</param>
-/// <param name="BeforeGoal">Whether its seeding goal is not met yet, as far as the client said.</param>
+/// <param name="BeforeGoal">Whether its seeding goal is not met yet; null when the client did not answer.</param>
 /// <param name="Reachable">Whether the client could be asked.</param>
 /// <param name="Data">The torrent's checked files, which go with it.</param>
-public sealed record SeedingTorrent(Guid ImportId, string InfoHash, IReadOnlySet<string> Identities, string Verdict, bool BeforeGoal, bool Reachable,
+public sealed record SeedingTorrent(Guid ImportId, string InfoHash, IReadOnlySet<string> Identities, string Verdict, bool? BeforeGoal, bool Reachable,
     IReadOnlyList<VerifiedTorrentFile> Data)
 {
     /// <summary>Nothing else uses it: it is deleted with its copy.</summary>
@@ -45,6 +50,7 @@ public sealed class DownloadRemoval(
     QueueReader reader,
     ImportService imports,
     ImportTickGate gate,
+    ClientSnapshotReader clientReader,
     AcquisitionConfiguration configuration,
     DownloadClientDrivers drivers,
     UnixFileInspector files,
@@ -60,6 +66,9 @@ public sealed class DownloadRemoval(
     /// <summary>A library file of the torrent was removed but still waits in the quarantine, so the torrent was not touched.</summary>
     public const string LibraryFileWaits = "library_file_waits";
 
+    /// <summary>The client no longer had the torrent, so nothing was deleted there.</summary>
+    public const string TorrentGone = "torrent_gone";
+
     // How long a client that confirmed a delete may still be deleting.
     private static readonly TimeSpan DeleteWait = TimeSpan.FromSeconds(10);
 
@@ -67,7 +76,12 @@ public sealed class DownloadRemoval(
     /// Removes a row, never touching a library file: from the queue, with <c>removeFromClient</c> from the client too, and with
     /// <c>deleteFiles</c> with what it downloaded.
     /// </summary>
-    public async Task<RemovalResult> RemoveAsync(User user, Guid id, QueueRemoveRequest request, CancellationToken cancellationToken)
+    public Task<RemovalResult> RemoveAsync(User user, Guid id, QueueRemoveRequest request, CancellationToken cancellationToken) =>
+        RemoveAsync(user, id, request, null, cancellationToken);
+
+    // With `ending`, the torrent an administrator confirmed on the Free Up Space page: only that very download goes, and only while no
+    // import waits for it.
+    private async Task<RemovalResult> RemoveAsync(User user, Guid id, QueueRemoveRequest request, SeedingTorrent? ending, CancellationToken cancellationToken)
     {
         await using var lease = await gate.AcquireAsync(cancellationToken);
         database.ChangeTracker.Clear();
@@ -79,6 +93,10 @@ public sealed class DownloadRemoval(
         // finding 10); every import of it still in the queue, open or failed, and every seed release of it go with it
         // (finding 9).
         if (!await VisibleAsync(user, operation, grab, cancellationToken)) return new(null, null);
+        // An episode retried since the page's checks opened an import this would cancel (Codex review 2026-12-23, P1 3). The queue's own
+        // Remove cancels it on purpose.
+        if (ending is not null && await ImportOpenAsync(operation, cancellationToken))
+            return Refuse(409, DeleteNotAllowed, "An import of this download started meanwhile, so it stays.");
         var removed = pack
             ? await database.ImportOperations.Where(value => value.GrabId == grab!.Id && (ImportStates.Open.Contains(value.State) ||
                 value.State == ImportStates.Failed && !database.ImportOperations.Any(retry => retry.RetryOfId == value.Id)))
@@ -101,7 +119,8 @@ public sealed class DownloadRemoval(
             return Refuse(409, DeleteNotAllowed, "Deleting the downloaded files also removes the torrent from the client.");
 
         var removedFromClient = false;
-        var deletedFiles = false;
+        IReadOnlyList<VerifiedTorrentFile>? deleted = null;
+        var left = false;
         if (request.RemoveFromClient)
         {
             var client = await database.AcquisitionDownloadClients.AsNoTracking()
@@ -110,7 +129,9 @@ public sealed class DownloadRemoval(
                 return Refuse(409, ImportReasons.ClientMissing, "The download client is no longer configured.");
             // The removed row's own torrent is always asked for: a failed row is not among the tracked hashes, and leaving it
             // out would read as the client no longer having it (Codex review 2026-10-26, P2 6).
-            var snapshot = await imports.SnapshotAsync(client.Id, TimeSpan.Zero, cancellationToken, operation.InfoHash);
+            // One of a page's torrents is read live by itself, not with every other one again (P2 7).
+            var snapshot = ending is null ? await imports.SnapshotAsync(client.Id, TimeSpan.Zero, cancellationToken, operation.InfoHash)
+                : await clientReader.ReadAsync(client, client.Id, [operation.InfoHash], cancellationToken);
             if (!snapshot.Reachable)
                 return Refuse(503, ImportReasons.ClientUnreachable, "The download client cannot be reached; nothing was changed.");
             // A torrent the client no longer has is not deleted, so the row goes with nothing refused (Codex review 2026-10-26,
@@ -125,6 +146,9 @@ public sealed class DownloadRemoval(
                         "Part of this download is already in your library, so its files cannot be deleted; remove it without deleting them.");
                 var (verified, refused) = await CheckAsync(torrent, grab, client, request.DeleteFiles, [], true, cancellationToken);
                 if (refused is not null) return new(null, refused);
+                // The page's torrent deletes the very files it was confirmed with: one replaced or moved since stays (P1 1).
+                if (ending is not null && RemovalConfirmation.TorrentOf(ending with { Data = verified }) != RemovalConfirmation.TorrentOf(ending))
+                    return Refuse(409, RetentionExecutionReasons.ConfirmationChanged, "The downloaded files are not the ones that were confirmed.");
                 // Without deleteFiles the client only forgets the torrent and nothing is deleted: the checked files are recorded
                 // on the operation first, so a restart keeps them, and stay on disk for the administrator to remove (Codex delta
                 // reviews 1 and 5; user decisions 2026-10-02). With it, the same record names what the client was asked to delete.
@@ -135,13 +159,19 @@ public sealed class DownloadRemoval(
                     var connection = await configuration.ConnectAsync(client, cancellationToken);
                     await driver.RemoveAsync(connection, operation.InfoHash, deleteData: request.DeleteFiles, cancellationToken);
                     removedFromClient = true;
-                    deletedFiles = request.DeleteFiles;
+                    if (request.DeleteFiles) deleted = verified;
                 }
                 catch (Exception error) when (error is DownloadClientRejectedException or DownloadClientUnavailableException or
                     HttpRequestException or TaskCanceledException)
                 {
                     return Refuse(503, ImportReasons.ClientUnreachable, "The download client did not confirm the removal; check it in the client.");
                 }
+
+                // What is said to be deleted is what is gone, not what was asked for (P2 4).
+                bool There() => deleted?.Any(file => files.Probe(file.Path) != PathPresence.Absent) == true;
+                var started = time.GetTimestamp();
+                while (There() && time.GetElapsedTime(started) < DeleteWait) await Task.Delay(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+                left = There();
             }
         }
 
@@ -174,14 +204,15 @@ public sealed class DownloadRemoval(
             database.History.Add(new HistoryRecord
             {
                 EntryId = entryId, EventType = "queue_removed", CreatedAt = now,
-                Summary = ImportService.Bound("Removed from the queue" + (deletedFiles
+                Summary = ImportService.Bound("Removed from the queue" + (left ? " and from the download client, which left downloaded files on the disk: "
+                        : deleted is not null
                         ? " and from the download client, and its downloaded files were deleted: "
                         : removedFromClient ? " and from the download client; its files are kept on disk: "
                         : request.DeleteFiles ? "; the download client no longer had the torrent, so nothing was deleted: " : ": ") +
                     operation.ReleaseTitle),
                 Data = JsonSerializer.Serialize(new
                 {
-                    operationId = operation.Id, operation.EpisodeId, removeFromClient = removedFromClient, deleteFiles = deletedFiles, request.Blocklist,
+                    operationId = operation.Id, operation.EpisodeId, removeFromClient = removedFromClient, deleteFiles = deleted is not null && !left, request.Blocklist,
                     grabId = pack ? grab!.Id : (Guid?)null, removedImports = removed.Select(child => child.Id).ToArray()
                 })
             });
@@ -203,8 +234,12 @@ public sealed class DownloadRemoval(
         }
 
         await database.SaveChangesAsync(CancellationToken.None);
-        return new(operation, null);
+        return new(operation, null, deleted, left);
     }
+
+    private Task<bool> ImportOpenAsync(ImportOperation operation, CancellationToken cancellationToken) =>
+        database.ImportOperations.AnyAsync(value => (value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash) &&
+            ImportStates.Open.Contains(value.State), cancellationToken);
 
     private static RemovalResult Refuse(int status, string code, string title) => new(null, new(status, code, title));
 
@@ -224,11 +259,12 @@ public sealed class DownloadRemoval(
         if (seeds.Count == 0) return [];
         var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken).ConfigureAwait(false);
         var result = new List<SeedingTorrent>();
+        var snapshots = new Dictionary<Guid, ClientSnapshot>();
         foreach (var torrentSeeds in seeds.GroupBy(seed => (seed.DownloadClientId, seed.InfoHash)))
         {
             var seed = torrentSeeds.First();
             var going = torrentSeeds.Select(value => value.SeedingPhysicalIdentity).ToHashSet(StringComparer.Ordinal);
-            SeedingTorrent Verdict(string verdict, bool beforeGoal = false, bool reachable = true, IReadOnlyList<VerifiedTorrentFile>? data = null) =>
+            SeedingTorrent Verdict(string verdict, bool? beforeGoal = false, bool reachable = true, IReadOnlyList<VerifiedTorrentFile>? data = null) =>
                 new(seed.ImportOperationId, seed.InfoHash, going, verdict, beforeGoal, reachable, data ?? []);
 
             var operation = await database.ImportOperations.AsNoTracking().SingleAsync(value => value.Id == seed.ImportOperationId, cancellationToken)
@@ -245,23 +281,25 @@ public sealed class DownloadRemoval(
 
             // An episode still to come from the same pack is one the library waits for.
             if (await LibraryUsesAsync(operation, going, cancellationToken).ConfigureAwait(false) ||
-                await database.ImportOperations.AnyAsync(value => (value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash) &&
-                    ImportStates.Open.Contains(value.State), cancellationToken).ConfigureAwait(false))
+                await ImportOpenAsync(operation, cancellationToken).ConfigureAwait(false))
             {
                 result.Add(Verdict(SeedingTorrent.Used));
                 continue;
             }
 
-            var snapshot = await imports.SnapshotAsync(client.Id, freshness, cancellationToken, seed.InfoHash).ConfigureAwait(false);
+            // One read of a client for all of them: it holds every torrent an open release seeds.
+            if (!snapshots.TryGetValue(client.Id, out var snapshot))
+                snapshots[client.Id] = snapshot = await imports.SnapshotAsync(client.Id, freshness, cancellationToken, seed.InfoHash).ConfigureAwait(false);
             if (!snapshot.Reachable)
             {
-                result.Add(Verdict(SeedingTorrent.Ends, reachable: false));
+                result.Add(Verdict(SeedingTorrent.Ends, null, false));
                 continue;
             }
 
             if (snapshot.Find(seed.InfoHash) is not { } torrent) continue;
             var (data, refusal) = await CheckAsync(torrent, grab, client, true, leaving, false, cancellationToken).ConfigureAwait(false);
-            result.Add(refusal is not null ? Verdict(SeedingTorrent.Stays) : Verdict(SeedingTorrent.Ends,
+            // It must still hold the files it seeds: with another one in their place it is not the download that was imported (P1 1).
+            result.Add(refusal is not null || !going.IsSubsetOf(data.Select(file => file.PhysicalIdentity)) ? Verdict(SeedingTorrent.Stays) : Verdict(SeedingTorrent.Ends,
                 torrentSeeds.Any(value => !SeedReleaseService.Evaluate(torrent, value.IndexerRatio, value.IndexerSeconds, settings).Met), data: data));
         }
 
@@ -274,21 +312,19 @@ public sealed class DownloadRemoval(
     }
 
     /// <summary>
-    /// Deletes a torrent whose library files have just gone, with its data, through the queue's own removal and every check of it. What
-    /// it freed is counted only once the client confirmed and the files are really not there.
+    /// Deletes a torrent whose library files have just gone, with its data, through the queue's own removal and every check of it, while it
+    /// is still what was confirmed. What it freed is counted only once the client confirmed and the files are really not there.
     /// </summary>
     /// <returns>The bytes freed, and why a copy is still there or null.</returns>
     public async Task<(long Released, string? Reason)> EndAsync(User user, SeedingTorrent torrent)
     {
-        var result = await RemoveAsync(user, torrent.ImportId, new QueueRemoveRequest { RemoveFromClient = true, DeleteFiles = true }, CancellationToken.None)
-            .ConfigureAwait(false);
+        var result = await RemoveAsync(user, torrent.ImportId, new QueueRemoveRequest { RemoveFromClient = true, DeleteFiles = true }, torrent,
+            CancellationToken.None).ConfigureAwait(false);
         if (result.Refusal is { } refusal) return (0, refusal.Code);
         if (result.Operation is null) return (0, DeleteNotAllowed);
-        bool Left() => torrent.Data.Any(file => files.Probe(file.Path) != PathPresence.Absent);
-        var started = time.GetTimestamp();
-        while (Left() && time.GetElapsedTime(started) < DeleteWait) await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
-        return (torrent.Data.Where(file => files.Probe(file.Path) == PathPresence.Absent).DistinctBy(file => file.PhysicalIdentity).Sum(file => file.Size ?? 0),
-            Left() ? CopyLeft : null);
+        if (result.Deleted is not { } deleted) return (0, TorrentGone);
+        return (deleted.Where(file => files.Probe(file.Path) == PathPresence.Absent).DistinctBy(file => file.PhysicalIdentity).Sum(file => file.Size ?? 0),
+            result.Left ? CopyLeft : null);
     }
 
     /// <summary>

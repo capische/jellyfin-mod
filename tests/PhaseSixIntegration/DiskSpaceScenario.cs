@@ -27,6 +27,7 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         await QuarantineFolderAsync();
         await NativeCleanupAsync();
         await HiddenEpisodeAsync();
+        await HiddenCopyAsync();
         await FiguresAsync();
         Console.WriteLine("PASS: disk space: a replaced file, late playback, a writable quarantine, a failed native cleanup and a hidden episode keep their files; " +
             "the queue's figures count each download once, name the downloads' own disk only, and show each user their own part");
@@ -142,6 +143,29 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         Check(response.IsSuccessStatusCode && !paths.Any(File.Exists), "Seen, both are deleted: " + await response.Content.ReadAsStringAsync());
     }
 
+    /// <summary>A second copy of the movie that Jellyfin files as an item of its own, hidden from this administrator, answers as none (Codex
+    /// review 2026-12-23, P1 2).</summary>
+    private async Task HiddenCopyAsync()
+    {
+        int tmdb;
+        await using (var database = new ModDbContext(dbPath)) tmdb = (await database.Entries.AsNoTracking().SingleAsync(value => value.Id == movieId)).TmdbId;
+        var path = Path.Combine(world.Movies.Location, "Disk space second copy", "Disk space second copy.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var copy = await VersionAsync(path, tmdb);
+        var item = world.Native.Items.Single(value => value.Id == copy.JellyfinItemId);
+        Check(item is MediaBrowser.Controller.Entities.Video { PrimaryVersionId: null }, "The copy is an item of its own");
+        item.Tags = ["jfmod-space-hidden"];
+        world.Admin.SetPreference(PreferenceKind.BlockedTags, ["jfmod-space-hidden"]);
+        int status, removed;
+        using (var refused = await admin.PostAsJsonAsync(Address(movieId), Body(copy))) status = (int)refused.StatusCode;
+        using (var refused = await admin.PostAsync($"/JellyfinMod/Entries/{movieId}/Versions/{copy.Id}/Remove", null)) removed = (int)refused.StatusCode;
+        world.Admin.SetPreference(PreferenceKind.BlockedTags, []);
+        item.Tags = [];
+        Check(status == 404 && removed == 404 && File.Exists(copy.MediaPath), $"A hidden copy of a visible movie answers 404, deleted at once or not, and stays: {status} {removed}");
+        var (seen, answer) = await DeleteAsync(movieId, copy);
+        Check(seen == 200 && !File.Exists(copy.MediaPath), $"Seen, it goes: {seen} {answer}");
+    }
+
     /// <summary>Findings 5, 6 and 8: what is still to download, on which disk, and who sees it.</summary>
     private async Task FiguresAsync()
     {
@@ -234,11 +258,11 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
     private static string[] Libraries(JsonElement disk) => disk.GetProperty("libraries").EnumerateArray().Select(name => name.GetString()!).ToArray();
 
     /// <summary>One more version of the movie, on disk, in Jellyfin and bound.</summary>
-    private async Task<EntryBinding> VersionAsync()
+    private async Task<EntryBinding> VersionAsync(string? at = null, int? tmdb = null)
     {
-        var path = Path.Combine(_folder, $"Disk space {++_made}.mkv");
+        var path = at ?? Path.Combine(_folder, $"Disk space {++_made}.mkv");
         await File.WriteAllTextAsync(path, "disk space version " + _made);
-        world.Native.AddMovie(world.Movies, path);
+        world.Native.AddMovie(world.Movies, path, tmdb);
         EntryBinding? bound = null;
         await UntilAsync(async () =>
         {
@@ -283,8 +307,10 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
 
     private static object Body(EpisodeBinding[] files) => new { files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) };
 
-    // As GET /DiskSpace/Titles names a file, which this host cannot answer: it has no Jellyfin database.
-    private static string Confirm(string? path, string? fingerprint) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint)));
+    // As GET /DiskSpace/Titles names a file, which this host cannot answer: it has no Jellyfin database. Every case here leaves other copies
+    // of the movie and of the season.
+    private static string Confirm(string? path, string? fingerprint) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint))) + ".more.";
 
     private async Task<(int, JsonElement)> DeleteAsync(Guid entryId, params EntryBinding[] files)
     {

@@ -18,7 +18,8 @@ public sealed record DiskSpaceDto(
 
 /// <summary>One library file of a row of the Free Up Space page.</summary>
 /// <param name="BindingId">The version's binding.</param>
-/// <param name="Confirm">Names this very file, for <c>POST /Entries/{id}/Versions/Delete</c>.</param>
+/// <param name="Confirm">Names what the page shows of it, for <c>POST /Entries/{id}/Versions/Delete</c>: this very file, whether it is the last
+/// copy, and the torrent data that goes with it.</param>
 /// <param name="Episode">The episode's code (<c>S01E02</c>); null for a movie.</param>
 /// <param name="SizeBytes">The file's size.</param>
 /// <param name="Linked">Whether the file has another hardlink, so removing it here frees nothing unless its torrent goes with it.</param>
@@ -51,7 +52,8 @@ public sealed record DiskSpaceFileDto(
 /// <param name="WatchedAt">The newest play of any user, or null when nobody played it.</param>
 /// <param name="AddedAt">When its newest file was added.</param>
 /// <param name="NotFinishedBy">The users who started it and have some of it left.</param>
-/// <param name="BeforeGoal">Whether a torrent that ends with the row has not met its seeding goal yet.</param>
+/// <param name="BeforeGoal">Whether a torrent that ends with the row has not met its seeding goal yet; null when the
+/// download client does not answer, so that is not known.</param>
 /// <param name="LastCopy">Whether removing its files that are not kept leaves the movie, or the season, without any file: false when a
 /// version stays, one on another disk or one this user may not see included.</param>
 /// <param name="Files">Its files.</param>
@@ -67,7 +69,7 @@ public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("watchedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? WatchedAt,
     [property: JsonPropertyName("addedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? AddedAt,
     [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
-    [property: JsonPropertyName("beforeGoal")] bool BeforeGoal,
+    [property: JsonPropertyName("beforeGoal"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] bool? BeforeGoal,
     [property: JsonPropertyName("lastCopy")] bool LastCopy,
     [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
 

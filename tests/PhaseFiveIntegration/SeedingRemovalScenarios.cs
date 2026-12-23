@@ -50,17 +50,27 @@ internal static partial class Phase5
             return (ids["seed" + key], binding, import, hash);
         }
 
-        static string Confirm(string? path, string? fingerprint) =>
-            Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint)));
-        async Task<(int Status, JsonElement Body)> DeleteAsync(Guid entryId, bool endsSeeding, params (Guid Id, string? Path, string? Fingerprint)[] files)
+        // As GET /DiskSpace/Titles names what was shown, which this host cannot answer (it has no Jellyfin database): the file, whether no
+        // other copy stays, and the torrent that goes with it: its data and what was known of its goal.
+        static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        string Torrent(string goal, params string?[] data) => Hash(goal + string.Concat(data.Where(path => path is not null && File.Exists(path))
+            .Select(path => inspector.TryInspect(path!, out var file) ? "\n" + file.CanonicalPath + "\0" + file.PhysicalIdentity : "").Order(StringComparer.Ordinal)));
+        async Task<(int Status, JsonElement Body)> DeleteAsync(Guid entryId, bool endsSeeding, bool last, params (Guid Id, string? Path, string? Fingerprint, string? Torrent)[] files)
         {
             using var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
-                new { files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.Path, file.Fingerprint), endsSeeding }) });
+                new
+                {
+                    files = files.Select(file => new
+                    {
+                        bindingId = file.Id, confirm = $"{Hash(file.Path + "\0" + file.Fingerprint)}.{(last ? "last" : "more")}.{file.Torrent}", endsSeeding
+                    })
+                });
             return ((int)response.StatusCode, Json.Parse(await response.Content.ReadAsStringAsync()));
         }
 
-        Task<(int Status, JsonElement Body)> DeleteMovieAsync((Guid EntryId, EntryBinding Binding, ImportOperation Import, string Hash) movie, bool endsSeeding) =>
-            DeleteAsync(movie.EntryId, endsSeeding, (movie.Binding.Id, movie.Binding.MediaPath, movie.Binding.FileFingerprint));
+        Task<(int Status, JsonElement Body)> DeleteMovieAsync((Guid EntryId, EntryBinding Binding, ImportOperation Import, string Hash) movie, bool endsSeeding,
+            string? torrent = null, bool last = true) => DeleteAsync(movie.EntryId, endsSeeding, last, (movie.Binding.Id, movie.Binding.MediaPath, movie.Binding.FileFingerprint,
+                torrent ?? Torrent("before", movie.Import.SourceLocalPath)));
         static string? Reason(JsonElement body, string name = "reason") => body.GetProperty(name).GetString();
         void Untouched((Guid EntryId, EntryBinding Binding, ImportOperation Import, string Hash) movie, string when) =>
             Assert(File.Exists(movie.Binding.MediaPath) && File.Exists(movie.Import.SourceLocalPath) && transmission.Torrents.ContainsKey(movie.Hash), when + ": nothing changed");
@@ -188,6 +198,9 @@ internal static partial class Phase5
         Assert(status == 200 && !transmission.Torrents.ContainsKey(stuck.Hash) && File.Exists(stuck.Import.SourceLocalPath) &&
             body.GetProperty("seedingBytesReleased").GetInt64() == 0 && Reason(body, "seedingReason") == "copy_left",
             $"A copy the client left behind is not counted as freed, and is said: {status} {body}");
+        await using (var database = new ModDbContext(dbPath))
+            Assert((await database.History.AsNoTracking().SingleAsync(value => value.EntryId == stuck.EntryId && value.EventType == "queue_removed")).Summary!
+                .StartsWith("Removed from the queue and from the download client, which left downloaded files on the disk: ", StringComparison.Ordinal), "The history says they were left");
         File.Delete(stuck.Import.SourceLocalPath!);
 
         // ---------------- The library file is removed but not deleted yet, since Jellyfin keeps its item: the torrent is not touched.
@@ -231,14 +244,221 @@ internal static partial class Phase5
         }
 
         world.Native.Playing[singles[2].Binding.JellyfinItemId] = true;
-        (status, body) = await DeleteAsync(ids["seedSingles"], true, singles.Select(single => (single.Binding.Id, single.Binding.MediaPath, single.Binding.FileFingerprint)).ToArray());
+        // Only the final checks ask for one torrent alone; the monitor asks for all it follows.
+        var (walks, alone) = (world.Native.WholeReads, 0);
+        transmission.AfterGet = hashes =>
+        {
+            if (hashes?.Count == 1 && singles.Any(single => hashes.Contains(single.Hash))) alone++;
+            return Task.CompletedTask;
+        };
+        (status, body) = await DeleteAsync(ids["seedSingles"], true, true, singles.Select(single => (single.Binding.Id, single.Binding.MediaPath, single.Binding.FileFingerprint,
+            (string?)Torrent("before", single.Import.SourceLocalPath))).ToArray());
         world.Native.Playing.TryRemove(singles[2].Binding.JellyfinItemId, out _);
+        transmission.AfterGet = null;
+        Assert(world.Native.WholeReads - walks == 1 && alone == 2, $"7: one walk of the library for the whole removal, and each torrent read live before it goes: {world.Native.WholeReads - walks} {alone}");
         Assert(status == 409 && Reason(body) == "active_session" && body.GetProperty("seedingBytesReleased").GetInt64() == 2 * Size && Reason(body, "seedingReason") is null &&
             singles.Take(2).All(single => !transmission.Torrents.ContainsKey(single.Hash) && !File.Exists(single.Import.SourceLocalPath) && !File.Exists(single.Binding.MediaPath)) &&
             transmission.Torrents.ContainsKey(singles[2].Hash) && File.Exists(singles[2].Import.SourceLocalPath) && File.Exists(singles[2].Binding.MediaPath),
             $"Each finished episode's torrent goes, and the one that plays seeds on: {status} {body}");
 
-        await SeedingPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, DeleteAsync, QueueRemoveAsync, QueueRowAsync);
+        await ConfirmedRemovalAsync();
+        await SeedingPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, DeleteAsync, data => Torrent("before", data), QueueRemoveAsync, QueueRowAsync);
+        SeedingRemovalPassed();
+        return;
+
+        // The Codex review of 2026-12-23: only what was confirmed goes, checked again before each step that cannot be undone.
+        async Task ConfirmedRemovalAsync()
+        {
+            // Acts once at the first reading of the sessions after `when` holds: inside the removal of the library files.
+            async Task<(int Status, JsonElement Body)> DuringAsync(Func<bool> when, Action act, Func<Task<(int Status, JsonElement Body)>> request)
+            {
+                var acted = false;
+                world.Native.SessionsRead = () =>
+                {
+                    if (acted || !Environment.StackTrace.Contains(nameof(RetentionExecutor.DeleteVersionsAsync), StringComparison.Ordinal) || !when()) return;
+                    acted = true;
+                    act();
+                };
+                try
+                {
+                    var answer = await request();
+                    Assert(acted, "The change came while the files were being removed");
+                    return answer;
+                }
+                finally
+                {
+                    world.Native.SessionsRead = null;
+                }
+            }
+
+            void Swap(string path)
+            {
+                File.WriteAllText(path + ".new", "another file, never shown");
+                File.Move(path + ".new", path, true);
+            }
+
+            // ---------------- The download was replaced after it was shown (finding 1): nothing goes. Replaced after the library file went:
+            // the new file stays, and that is said.
+            var swapped = await MovieAsync("Swapped", 157);
+            var source = swapped.Import.SourceLocalPath!;
+            var shown = Torrent("before", source);
+            File.Move(source, source + ".kept");
+            File.WriteAllText(source, "another file, never shown");
+            var (state, answer) = await DeleteMovieAsync(swapped, true, shown);
+            Assert(state == 409 && File.Exists(source) && File.Exists(swapped.Binding.MediaPath) && transmission.Torrents.ContainsKey(swapped.Hash),
+                $"1: a download replaced after it was shown stays, and nothing goes: {state} {answer}");
+            File.Delete(source);
+            File.Move(source + ".kept", source);
+            (state, answer) = await DuringAsync(() => !File.Exists(swapped.Binding.MediaPath), () => Swap(source), () => DeleteMovieAsync(swapped, true, shown));
+            Assert(state == 200 && File.Exists(source) && transmission.Torrents.ContainsKey(swapped.Hash) && Reason(answer, "seedingReason") == "confirmation_changed" &&
+                answer.GetProperty("seedingBytesReleased").GetInt64() == 0, $"1: one replaced while the library file went stays too: {state} {answer}");
+            await ReadAsync(await QueueRemoveAsync(swapped.Import.Id), 200, "The Queue removes it when asked there");
+
+            // ---------------- Shown while the client did not answer, or as past its goal, and it is not (finding 5): asked again.
+            var goal = await MovieAsync("Goal", 158);
+            foreach (var word in new[] { "unknown", "met" })
+            {
+                (state, answer) = await DeleteMovieAsync(goal, true, word == "met" ? Torrent("met", goal.Import.SourceLocalPath) : Torrent("unknown"));
+                Assert(state == 409 && Reason(answer) == "confirmation_changed", $"5: a goal shown as {word} that is not met refuses: {state} {answer}");
+                Untouched(goal, "5: the goal was shown as " + word);
+            }
+
+            // ---------------- The torrent left the client and its data moved while the library file went (finding 4): nothing is counted.
+            var moved = goal.Import.SourceLocalPath + ".moved";
+            (state, answer) = await DuringAsync(() => !File.Exists(goal.Binding.MediaPath), () =>
+            {
+                transmission.Torrents.TryRemove(goal.Hash, out _);
+                File.Move(goal.Import.SourceLocalPath!, moved);
+            }, () => DeleteMovieAsync(goal, true));
+            Assert(state == 200 && File.Exists(moved) && answer.GetProperty("seedingBytesReleased").GetInt64() == 0 && Reason(answer, "seedingReason") == "torrent_gone",
+                $"4: data somebody moved is not counted as freed: {state} {answer}");
+            File.Delete(moved);
+
+            // ---------------- A library item that is a link to the download appears while the library file goes: the removal's one reading of the
+            // library sees the new item, and the download stays (finding 7).
+            var shared = await MovieAsync("Shared", 160);
+            var links = Path.Combine(world.Folder, "late-links", "Late Film (2018)");
+            Directory.CreateDirectory(links);
+            var late = Path.Combine(links, "Late Film (2018).mkv");
+            MediaBrowser.Controller.Entities.BaseItem? lateItem = null;
+            (state, answer) = await DuringAsync(() => !File.Exists(shared.Binding.MediaPath), () =>
+            {
+                File.CreateSymbolicLink(late, shared.Import.SourceLocalPath!);
+                lateItem = world.Native.AddMovie(world.Movies, late);
+            }, () => DeleteMovieAsync(shared, true));
+            Assert(state == 200 && Reason(answer, "seedingReason") == "delete_not_allowed" && File.Exists(shared.Import.SourceLocalPath) && transmission.Torrents.ContainsKey(shared.Hash),
+                $"7: a download a new library item reaches stays: {state} {answer}");
+            world.Native.Forget(lateItem!);
+            Directory.Delete(Path.GetDirectoryName(links)!, true);
+            await ReadAsync(await QueueRemoveAsync(shared.Import.Id), 200, "The Queue removes it once nothing reaches it");
+
+            // ---------------- The other copy the question counted on is gone (web finding 1), before the press and right before this one goes.
+            var twin = await MovieAsync("Twin", 159);
+            (state, answer) = await DeleteMovieAsync(twin, true, last: false);
+            Assert(state == 409 && Reason(answer) == "confirmation_changed" && answer.GetProperty("files").GetArrayLength() == 0, $"W1: the last copy, shown as one of several, stays: {state} {answer}");
+            Untouched(twin, "W1: the last copy");
+            var further = Path.Combine(Path.GetDirectoryName(twin.Binding.MediaPath)!, "Seeding Twin Movie (2021) - second.mkv");
+            File.WriteAllText(further, "a second copy");
+            world.Native.AddMovie(world.Movies, further);
+            var second = await WaitAsync(async () =>
+            {
+                await tick();
+                await using var database = new ModDbContext(dbPath);
+                return await database.EntryBindings.AsNoTracking().SingleOrDefaultAsync(value => value.EntryId == twin.EntryId && value.MediaPath == further && value.FileFingerprint != null);
+            }, "The second copy is bound");
+            (state, answer) = await DeleteMovieAsync(twin, true);
+            Assert(state == 409 && Reason(answer) == "confirmation_changed", $"W1: a copy shown as the last one that is not refuses as well: {state} {answer}");
+            Untouched(twin, "W1: two copies");
+            (state, answer) = await DeleteAsync(twin.EntryId, false, false, (second.Id, second.MediaPath, second.FileFingerprint, null));
+            Assert(state == 200 && !File.Exists(further) && File.Exists(twin.Binding.MediaPath), $"Shown as one of two, it goes: {state} {answer}");
+            (state, answer) = await DeleteMovieAsync(twin, true);
+            Assert(state == 200 && !transmission.Torrents.ContainsKey(twin.Hash), $"Shown as the last one, the other goes with its torrent: {state} {answer}");
+
+            // ---------------- One of the season's episodes failed to import and is retried while the library files go (finding 3).
+            await using (var database = new ModDbContext(dbPath))
+            {
+                AddEntry(database, ids, "seedRetry", "series", 253, "Retry Show", 2023, null, 353, world.Tv.Id);
+                for (var number = 1; number <= 3; number++)
+                {
+                    var episode = new Episode { EntryId = ids["seedRetry"], TmdbId = 25300 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "Episode " + number,
+                        RuntimeMinutes = 45, AirDate = new DateTime(2023, 1, number, 0, 0, 0, DateTimeKind.Utc) };
+                    database.Episodes.Add(episode);
+                    ids["seedRetry" + number] = episode.Id;
+                }
+
+                await database.SaveChangesAsync();
+            }
+
+            const string RetryRelease = "Retry.Show.S01.1080p.WEB-DL-GRP";
+            var pack = TorrentFixture.Multi(RetryRelease, ("Retry.Show.S01E01.1080p.WEB-DL-GRP.mkv", Size), ("Retry.Show.S01E02.1080p.WEB-DL-GRP.mkv", Size), ("Retry.Show.S01E03.1080p.WEB-DL-GRP.mkv", 2 * Size));
+            torznab.Torrents["seedRetry"] = pack.Bytes;
+            transmission.Register(pack);
+            lock (torznab.TvItems)
+                torznab.TvItems.Add(new(RetryRelease, "guid-seedRetry", torznab.Download("seedRetry"), pack.Files.Sum(file => file.Length), 25, new() { ["tvdbid"] = "353", ["season"] = "1" }));
+            var search = Json.Parse(await admin.GetStringAsync($"/JellyfinMod/Releases?entryId={ids["seedRetry"]}&scope=season&seasonNumber=1"));
+            var retryGrab = (await ReadAsync(await admin.PostAsJsonAsync("/JellyfinMod/Releases/Grab", new
+            {
+                searchId = search.GetProperty("searchId").AsGuid(), idempotencyKey = "p5-" + Guid.NewGuid().ToString("N"), mode = "fill",
+                releaseId = search.GetProperty("candidates").EnumerateArray().Single(value => value.GetProperty("rawTitle").GetString() == RetryRelease).GetProperty("releaseId").GetString()
+            }), 202, "Administrator grabs the season")).GetProperty("id").AsGuid();
+            await WaitAsync(async () => transmission.Torrents.ContainsKey(pack.InfoHash) ? true : await Task.FromResult((bool?)null), "The client has the season");
+            async Task<List<ImportOperation>> ChildrenAsync()
+            {
+                await using var database = new ModDbContext(dbPath);
+                return await database.ImportOperations.AsNoTracking().Where(value => value.GrabId == retryGrab).ToListAsync();
+            }
+
+            // Two episodes are in the library while the third still downloads, and its import failed.
+            transmission.ProgressFile(pack.InfoHash, 0, 1.0);
+            transmission.ProgressFile(pack.InfoHash, 1, 1.0);
+            transmission.ProgressFile(pack.InfoHash, 2, 0.25);
+            var children = await WaitAsync(async () =>
+            {
+                await tick();
+                var all = await ChildrenAsync();
+                return all.Count == 3 && all.Count(child => child.State == ImportStates.Completed) == 2 ? all : null;
+            }, "Two of the season's episodes are imported");
+            var failed = children.Single(child => child.State != ImportStates.Completed);
+            async Task<long> ToDownloadAsync() =>
+                Json.Parse(await admin.GetStringAsync("/JellyfinMod/Queue")).GetProperty("disk").GetProperty("toDownloadBytes").GetInt64();
+            var fetching = await ToDownloadAsync();
+            await using (var database = new ModDbContext(dbPath))
+            {
+                await database.ImportOperations.Where(value => value.Id == failed.Id).ExecuteUpdateAsync(set => set.SetProperty(value => value.State, ImportStates.Failed)
+                    .SetProperty(value => value.Reason, ImportReasons.TargetMissing).SetProperty(value => value.OpenGrabKey, (string?)null).SetProperty(value => value.CompletedAt, DateTime.UtcNow));
+                await database.GrabClaims.Where(claim => claim.GrabId == retryGrab).ExecuteUpdateAsync(set => set.SetProperty(claim => claim.ActiveKey, (string?)null));
+                await database.GrabOperations.Where(value => value.Id == retryGrab).ExecuteUpdateAsync(set => set.SetProperty(value => value.ActiveTarget, (string?)null));
+            }
+
+            await tick();
+            var after = await ToDownloadAsync();
+            Assert(fetching == transmission.Torrents[pack.InfoHash].Left && after == fetching && after == 2 * Size - Size / 2,
+                $"6: what a torrent still fetches counts once none of its imports waits for it: {fetching} then {after}");
+
+            var completed = children.Where(child => child.State == ImportStates.Completed).ToArray();
+            EpisodeBinding[] episodes;
+            await using (var database = new ModDbContext(dbPath))
+                episodes = await database.EpisodeBindings.AsNoTracking().Where(value => completed.Select(child => child.BindingId).Contains(value.Id)).OrderBy(value => value.MediaPath).ToArrayAsync();
+            var data = Directory.GetFiles(Path.GetDirectoryName(completed[0].SourceLocalPath!)!);
+            (state, answer) = await DuringAsync(() => !File.Exists(episodes[0].MediaPath), () =>
+            {
+                using var retry = admin.PostAsync($"/JellyfinMod/Imports/{failed.Id}/Retry", null).GetAwaiter().GetResult();
+                Assert(retry.IsSuccessStatusCode, "The failed episode is retried: " + (int)retry.StatusCode);
+            }, () => DeleteAsync(ids["seedRetry"], true, true, episodes.Select(file => (file.Id, file.MediaPath, file.FileFingerprint, (string?)Torrent("before", data))).ToArray()));
+            children = await ChildrenAsync();
+            Assert(state == 200 && transmission.Torrents.ContainsKey(pack.InfoHash) && data.All(File.Exists) && Reason(answer, "seedingReason") == "delete_not_allowed" &&
+                children.Any(child => child.RetryOfId == failed.Id && child.State != ImportStates.Cancelled),
+                $"3: an episode retried meanwhile keeps its download and its import: {state} {answer} {string.Join(",", children.Select(child => child.State))}");
+            var retried = children.Single(child => child.RetryOfId == failed.Id);
+            await ReadAsync(await QueueRemoveAsync(retried.Id), 200, "The Queue still cancels an open import with its download");
+            Assert(!transmission.Torrents.ContainsKey(pack.InfoHash), "And that takes the download");
+            Console.WriteLine("PASS: only what was confirmed goes: the download that was shown, its goal, the last copy, and no import started meanwhile (review 2026-12-23)");
+        }
+    }
+
+    /// <summary>The scenario's last line.</summary>
+    private static void SeedingRemovalPassed()
+    {
         Console.WriteLine("PASS: seeding does not keep an administrator from removing: the torrent and its copy go with the library files, only when confirmed, " +
             "ours, reachable, linked nowhere else and used by nothing that stays; the Queue deletes a seeding row the library has nothing of (ds.t31)");
     }
@@ -246,7 +466,7 @@ internal static partial class Phase5
     /// <summary>A season pack: whole, with a file that stays, with one still to import, and shared with another title.</summary>
     private static async Task SeedingPackAsync(Func<Task> tick, HttpClient admin, World world, string dbPath, Dictionary<string, Guid> ids,
         TorznabBoundary torznab, TransmissionBoundary transmission,
-        Func<Guid, bool, (Guid Id, string? Path, string? Fingerprint)[], Task<(int Status, JsonElement Body)>> delete,
+        Func<Guid, bool, bool, (Guid Id, string? Path, string? Fingerprint, string? Torrent)[], Task<(int Status, JsonElement Body)>> delete, Func<string?[], string> torrent,
         Func<Guid, Task<HttpResponseMessage>> queueRemove, Func<Guid, Task<JsonElement>> queueRow)
     {
         const string Release = "Seeding.Show.S01.1080p.WEB-DL-GRP";
@@ -285,25 +505,25 @@ internal static partial class Phase5
             var children = await database.ImportOperations.AsNoTracking().Where(value => value.GrabId == grabId).ToListAsync();
             return children.Count == 3 && children.All(child => child.State == ImportStates.Completed) ? children : null;
         }, "The season is imported");
-        (Guid Id, string? Path, string? Fingerprint)[] files;
+        (Guid Id, string? Path, string? Fingerprint, string? Torrent)[] files;
         await using (var database = new ModDbContext(dbPath))
         {
             var bindingIds = imports.Select(import => import.BindingId!.Value).ToArray();
             files = (await database.EpisodeBindings.AsNoTracking().Where(value => bindingIds.Contains(value.Id)).OrderBy(value => value.MediaPath).ToListAsync())
-                .Select(value => (value.Id, value.MediaPath, value.FileFingerprint)).ToArray();
+                .Select(value => (value.Id, value.MediaPath, value.FileFingerprint, (string?)torrent(Directory.GetFiles(Path.GetDirectoryName(imports[0].SourceLocalPath!)!)))).ToArray();
         }
 
         var folder = Path.GetDirectoryName(imports[0].SourceLocalPath!)!;
         bool Whole() => transmission.Torrents.ContainsKey(pack.InfoHash) && Directory.GetFiles(folder).Length == 4;
 
         // One file stays (kept, or not chosen): the whole torrent stays, whatever was confirmed.
-        var (status, body) = await delete(ids["seedShow"], true, files[..2]);
+        var (status, body) = await delete(ids["seedShow"], true, false, files[..2]);
         Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && files.All(file => File.Exists(file.Path)) && Whole(),
             $"A season with a file that stays keeps its torrent, and nothing goes: {status} {body}");
         // An episode still to import holds it as well.
         await using (var database = new ModDbContext(dbPath))
             await database.ImportOperations.Where(value => value.Id == imports[0].Id).ExecuteUpdateAsync(set => set.SetProperty(value => value.State, ImportStates.Blocked));
-        (status, body) = await delete(ids["seedShow"], true, files);
+        (status, body) = await delete(ids["seedShow"], true, true, files);
         Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && files.All(file => File.Exists(file.Path)) && Whole(),
             $"A season with an episode still importing keeps its torrent: {status} {body}");
         await using (var database = new ModDbContext(dbPath))
@@ -327,7 +547,7 @@ internal static partial class Phase5
             await database.SaveChangesAsync();
         }
 
-        (status, body) = await delete(ids["seedShow"], true, files);
+        (status, body) = await delete(ids["seedShow"], true, true, files);
         Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && files.All(file => File.Exists(file.Path)) && Whole(),
             $"A torrent another title uses stays: {status} {body}");
         await using (var database = new ModDbContext(dbPath))
@@ -339,7 +559,7 @@ internal static partial class Phase5
         File.Delete(otherPath);
 
         // One episode alone, its copy left; the Queue still refuses, since the library has the others.
-        (status, body) = await delete(ids["seedShow"], false, files[..1]);
+        (status, body) = await delete(ids["seedShow"], false, false, files[..1]);
         Assert(status == 200 && !File.Exists(files[0].Path) && Whole(), $"One episode goes and the season seeds on: {status} {body}");
         await ExpectAsync(queueRemove(imports[0].Id), 409, "delete_not_allowed", "The Queue deletes nothing of a season the library uses");
 
@@ -348,13 +568,13 @@ internal static partial class Phase5
         await using (var database = new ModDbContext(dbPath))
             playing = (await database.EpisodeBindings.AsNoTracking().SingleAsync(value => value.Id == files[2].Id)).JellyfinItemId;
         world.Native.Playing[playing] = true;
-        (status, body) = await delete(ids["seedShow"], true, files[1..]);
+        (status, body) = await delete(ids["seedShow"], true, true, files[1..]);
         world.Native.Playing.TryRemove(playing, out _);
         Assert(status == 409 && body.GetProperty("reason").GetString() == "active_session" && !File.Exists(files[1].Path) && File.Exists(files[2].Path) && Whole() &&
             body.GetProperty("seedingReason").ValueKind == JsonValueKind.Null, $"A season that stops half way keeps its torrent, with no word of a failure: {status} {body}");
 
         // The rest: now nothing uses it, and the whole torrent goes, the episodes removed before and what was never imported included.
-        (status, body) = await delete(ids["seedShow"], true, files[2..]);
+        (status, body) = await delete(ids["seedShow"], true, true, files[2..]);
         Assert(status == 200 && !files.Any(file => File.Exists(file.Path)) && !transmission.Torrents.ContainsKey(pack.InfoHash) &&
             (!Directory.Exists(folder) || Directory.GetFiles(folder).Length == 0) && body.GetProperty("seedingBytesReleased").GetInt64() == pack.Files.Sum(file => file.Length),
             $"The last of a season takes the whole torrent with it: {status} {body}");
