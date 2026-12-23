@@ -37,9 +37,9 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
     private static readonly ImageType[] ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb];
 
     /// <summary>
-    /// Resume (24, video, newest played first, placeholders left out) and Next Up (48, the user's Next Up cutoff and rewatching,
-    /// placeholders kept), merged: a resumed item wins, then newest first by the user's latest watch activity (the user, 2026-12-10:
-    /// finish episode 5 and episode 6 comes first), a resumed item by when it was last played, a Next Up episode by when the user last
+    /// Resume (24, video, newest played first, placeholders left out) and Next Up (48, and on when placeholders took too many places;
+    /// the user's Next Up cutoff and rewatching, placeholders kept), merged: a resumed item wins, then newest first by the user's
+    /// latest watch activity (the user, 2026-12-10: finish episode 5 and episode 6 comes first), a resumed item by when it was last played, a Next Up episode by when the user last
     /// played any episode of its show, each falling back to when the item was added; the first 24 cards with a file. A placeholder
     /// next episode is kept where it sorts but not counted, since the row leaves out a show's placeholder when New Releases shows that
     /// show (D284 narrowed, 2026-11-28), and one it keeps is drawn beside the 24.
@@ -135,8 +135,7 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
         {
             if (cards == ContinueCards) break;
             kept.Add(item);
-            // The web leaves out any placeholder card it is told to (IsPlaceHolder), so any one rides along uncounted.
-            if (item is not Video { IsPlaceHolder: true }) cards++;
+            if (IsOnDisk(item)) cards++;
         }
 
         var items = dto.GetBaseItemDtos(kept, options, user);
@@ -274,15 +273,25 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
 
     /// <summary>
     /// TvShowsController.GetNextUp as jfmodPlaceholders=true asks it: placeholders kept for display. Read twice the row's depth, so
-    /// placeholder next episodes the row may leave out do not take the places of shows with a file.
+    /// placeholder next episodes the row may leave out do not take the places of shows with a file. Only when they still took too many
+    /// and the feed has more, the rest is read once, for its shows with a file (the web's <c>readNextUp</c>).
     /// </summary>
-    private IReadOnlyList<BaseItem> NextUp(User user, bool nextUp, DateTime? cutoff, bool rewatching, DtoOptions options) => nextUp
-        ? tv.GetNextUp(new NextUpQuery
+    private IReadOnlyList<BaseItem> NextUp(User user, bool nextUp, DateTime? cutoff, bool rewatching, DtoOptions options)
+    {
+        if (!nextUp) return [];
+        const int Depth = ContinueCards * 2;
+        IReadOnlyList<BaseItem> Read(int startIndex, int? limit) => tv.GetNextUp(new NextUpQuery
         {
-            User = user, Limit = ContinueCards * 2, EnableTotalRecordCount = false, NextUpDateCutoff = cutoff ?? DateTime.MinValue,
+            User = user, StartIndex = startIndex, Limit = limit, EnableTotalRecordCount = false, NextUpDateCutoff = cutoff ?? DateTime.MinValue,
             EnableResumable = false, EnableRewatching = rewatching
-        }, options).Items
-        : [];
+        }, options).Items;
+        var first = Read(0, Depth);
+        var left = ContinueCards - first.Count(IsOnDisk);
+        return first.Count < Depth || left <= 0 ? first : [.. first, .. Read(Depth, null).Where(IsOnDisk).Take(left)];
+    }
+
+    /// <summary>The web leaves out any placeholder card it is told to (IsPlaceHolder), so any one takes no card's place.</summary>
+    private static bool IsOnDisk(BaseItem item) => item is not Video { IsPlaceHolder: true };
 
     /// <summary>The value and how long it took, in milliseconds.</summary>
     private static (T Value, long Milliseconds) Timed<T>(Func<T> read)
