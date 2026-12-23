@@ -55,7 +55,7 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         // user with such restrictions can have one (Astra review of disk space, P2 7).
         var restricted = LibraryAccess.HasContentRestrictions(user);
         var seriesEpisodes = new Dictionary<Guid, HashSet<Guid>>();
-        bool Visible(Bound file) => readable.Contains(file.EntryId) && (!restricted || access.CanSeeVersion(user, file.ItemId) &&
+        bool Visible(Bound file) => readable.Contains(file.EntryId) && (!restricted || access.CanSeeFile(user, file.ItemId) &&
             (file.Season is null || access.CanReadEpisode(user, new Episode { JellyfinItemId = file.EpisodeItemId }, seriesEpisodes)));
 
         // Only files on this disk; one that is not there now frees nothing and is no row.

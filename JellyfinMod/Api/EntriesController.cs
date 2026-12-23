@@ -764,7 +764,7 @@ public sealed class EntriesController(
                 .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
             : await database.EntryBindings.AsNoTracking().Where(binding => binding.Id == bindingId && binding.EntryId == id)
                 .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        return versionItemId is not { } versionItem || access.CanSeeVersion(user, versionItem);
+        return versionItemId is not { } versionItem || access.CanSeeFile(user, versionItem);
     }
 
     /// <summary>The disk after a removal; the removal is done, so a read that fails is only left out of the answer.</summary>

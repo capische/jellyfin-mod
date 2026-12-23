@@ -497,6 +497,22 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
         return CanSeeVersion(user, item);
     }
 
+    /// <summary>
+    /// Whether the user may see the item of this one file, whichever item Jellyfin files it under: a second file of a title can be a main
+    /// item of its own, which reading the title through its first one says nothing about (Codex review 2026-12-23, P1 2).
+    /// </summary>
+    public bool CanSeeFile(User user, Guid itemId)
+    {
+        try
+        {
+            return library.GetItemById(itemId) is not { } item || item.IsVisible(user);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>The same rule for a version already read.</summary>
     public static bool CanSeeVersion(User user, BaseItem? item)
     {
