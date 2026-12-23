@@ -250,6 +250,16 @@ internal static class HomeRowsScenarios
         // A grouped view is the user's own: Start Watching reads it as the web's Latest read did.
         starting = await Read($"/JellyfinMod/Home/StartWatching?libraryIds={grouped.Id:N}");
         Assert(starting.Select(IdOf).SequenceEqual([older.Id]), $"A library grouped into a view keeps its titles in Start Watching: {string.Join(",", starting.Select(IdOf))}");
+
+        // More titles in progress than the row holds: the 24 played last are its cards, newest first, and the show's placeholder next
+        // episode, played later than all of them, is there without taking a card's place (the user, 2026-12-10).
+        var inProgress = Enumerable.Range(0, 30).Select(index => MakeMovie($"JellyfinMod Home Progress {index}", movies.Id, 100, 9400 + index)).ToList();
+        foreach (var (movie, index) in inProgress.Select((movie, index) => (movie, index)))
+            data[(viewer.Id, movie.Id)] = new UserItemData { Key = "p" + index, PlaybackPositionTicks = 100, LastPlayedDate = now.AddHours(-10 - index) };
+        notices.Progress(viewer, inProgress[0]);
+        watching = await Read(continuePath);
+        Assert(watching.Select(IdOf).SequenceEqual(inProgress.Take(24).Select(movie => movie.Id).Prepend(second.Id)),
+            $"Continue Watching is the 24 titles played last, a placeholder beside them: {watching.Length} cards");
         await app.StopAsync();
         Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice) and grouped library views");
     }
