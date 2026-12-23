@@ -180,6 +180,31 @@ public sealed class QueueReader(
         return access.CanReadEpisode(user, episode, listed);
     }
 
+    /// <summary>Whether the user may see an import's title and episode.</summary>
+    public async Task<bool> CanSeeAsync(User user, bool administrator, ImportOperation operation, CancellationToken cancellationToken)
+    {
+        var entry = operation.EntryId is { } entryId
+            ? await database.Entries.AsNoTracking().SingleOrDefaultAsync(value => value.Id == entryId, cancellationToken).ConfigureAwait(false)
+            : null;
+        var episode = operation.EpisodeId is { } episodeId
+            ? await database.Episodes.AsNoTracking().SingleOrDefaultAsync(value => value.Id == episodeId, cancellationToken).ConfigureAwait(false)
+            : null;
+        return CanSee(user, administrator, entry, episode);
+    }
+
+    /// <summary>Whether the user may see the pack's title and every episode it claimed, as the queue lists it.</summary>
+    public async Task<bool> CanSeePackAsync(User user, bool administrator, GrabOperation grab, CancellationToken cancellationToken)
+    {
+        var entry = grab.EntryId is { } entryId
+            ? await database.Entries.AsNoTracking().SingleOrDefaultAsync(value => value.Id == entryId, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (!CanSee(user, administrator, entry, null)) return false;
+        var claimed = await database.GrabClaims.AsNoTracking().Where(claim => claim.GrabId == grab.Id)
+            .Join(database.Episodes.AsNoTracking(), claim => claim.EpisodeId, value => value.Id, (_, value) => value)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        return claimed.All(value => CanSee(user, administrator, entry, value));
+    }
+
     /// <summary>Whether the seeding copy's library link is still the file it seeds.</summary>
     public bool LibraryLinkPresent(SeedReleaseOperation seed) =>
         files.TryInspect(seed.LibraryPath, out var file) && file.PhysicalIdentity == seed.SeedingPhysicalIdentity;
@@ -254,14 +279,15 @@ public sealed class QueueReader(
         var related = await database.ImportOperations.AsNoTracking()
             .Where(value => grabIds.Contains(value.GrabId) || hashes.Contains(value.InfoHash)).ToListAsync(cancellationToken).ConfigureAwait(false);
         var seeded = await database.SeedReleaseOperations.AsNoTracking()
-            .Where(value => grabIds.Contains(value.GrabId) || hashes.Contains(value.InfoHash))
-            .Select(value => new { value.GrabId, value.InfoHash }).ToListAsync(cancellationToken).ConfigureAwait(false);
+            .Where(value => grabIds.Contains(value.GrabId) || hashes.Contains(value.InfoHash)).ToListAsync(cancellationToken).ConfigureAwait(false);
         return rows.Select(row =>
         {
             if (!byId.TryGetValue(row.Id, out var operation)) return row;
-            var imported = seeded.Any(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash) ||
-                Imported(related.Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash), files);
-            return row with { CanDeleteFiles = !imported };
+            return row with
+            {
+                CanDeleteFiles = !DownloadRemoval.LibraryUses(related.Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash),
+                    seeded.Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash).ToArray(), files)
+            };
         }).ToList();
     }
 }

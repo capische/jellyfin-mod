@@ -301,16 +301,23 @@ public sealed record VersionsDeleteRequest([property: JsonPropertyName("files")]
 /// <summary>One file to delete.</summary>
 /// <param name="BindingId">The version's binding.</param>
 /// <param name="Confirmed">The file's <c>confirm</c> from <c>GET /DiskSpace/Titles</c>: another file bound there since is refused.</param>
+/// <param name="EndsSeeding">Whether the torrent that seeds it was confirmed to go with it (<c>seeding: "ends"</c>); without it the torrent
+/// and its copy are left alone.</param>
 public sealed record VersionToDelete([property: JsonPropertyName("bindingId")] Guid BindingId,
-    [property: JsonPropertyName("confirm")] string? Confirmed);
+    [property: JsonPropertyName("confirm")] string? Confirmed, [property: JsonPropertyName("endsSeeding")] bool EndsSeeding = false);
 
 /// <summary>What deleting a title's files did.</summary>
 /// <param name="Files">The files removed, in order; one with <c>deleted: false</c> waits in the quarantine.</param>
 /// <param name="Reason">Why it stopped before the rest, or null. After <c>reclaimed_native_cleanup_failed</c> the last file was removed
-/// and waits in the quarantine, and Jellyfin still lists its item.</param>
+/// and waits in the quarantine, and Jellyfin still lists its item. <c>client_unreachable</c> and <c>seeding_copy_stays</c> come before
+/// anything went: the client did not answer, or a torrent that was to go may not be deleted.</param>
+/// <param name="SeedingBytesReleased">What deleting the torrents freed: the client confirmed and the files are gone.</param>
+/// <param name="SeedingReason">Why a torrent that was to go is still there after its library files went, or null.</param>
 /// <param name="Disk">The disk downloads land on, read after it.</param>
 public sealed record VersionsDeleteResult([property: JsonPropertyName("files")] IReadOnlyList<VersionRemoveResult> Files,
     [property: JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Reason,
+    [property: JsonPropertyName("seedingBytesReleased")] long SeedingBytesReleased,
+    [property: JsonPropertyName("seedingReason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? SeedingReason,
     [property: JsonPropertyName("disk")] DiskSpaceDto? Disk);
 
 /// <summary>Explicit stable file-state names; integer serialization is never exposed.</summary>

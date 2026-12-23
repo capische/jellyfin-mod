@@ -5,6 +5,7 @@ using Jellyfin.Database.Implementations.Enums;
 using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using JellyfinMod.Services.Automation;
+using JellyfinMod.Services.Import;
 using MediaBrowser.Controller.Library;
 using Microsoft.EntityFrameworkCore;
 
@@ -16,7 +17,7 @@ namespace JellyfinMod.Services;
 /// bound file's size and link count, never the libraries' folders. Only files the user may see, by the removal's own rules.
 /// </summary>
 public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reader, LibraryAccess access, IUserManager users,
-    UnixFileInspector files, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
+    UnixFileInspector files, DownloadRemoval downloads, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
 {
     private sealed record Bound(Guid EntryId, Guid Target, int? Season, int Episode, Guid? EpisodeItemId,
         Guid BindingId, Guid ItemId, string? Path, string? Fingerprint);
@@ -81,12 +82,27 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             .ToLookup(data => data.ItemId);
         var names = users.GetUsers().ToDictionary(known => known.Id, known => known.Username);
         var seeding = (await database.SeedReleaseOperations.AsNoTracking().Where(seed => SeedReleaseStates.Open.Contains(seed.State))
-            .Select(seed => seed.SeedingPhysicalIdentity).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+            .Select(seed => new { seed.SeedingPhysicalIdentity, seed.InfoHash }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(seed => seed.SeedingPhysicalIdentity, seed => seed.InfoHash, StringComparer.Ordinal);
 
         // Every binding counts as a copy, as the removal counts them, whatever disk or user it is hidden from (P2 12).
         var copies = bound.CountBy(file => (file.EntryId, file.Season)).ToDictionary();
-        var rows = held.GroupBy(file => (file.Bound.EntryId, file.Bound.Season)).Select(group =>
+        var groups = held.GroupBy(file => (file.Bound.EntryId, file.Bound.Season)).ToList();
+        // What removing a row's files would do to the torrents that seed them (ds.t31), asked only for the rows that have one.
+        var torrents = new Dictionary<(Guid, int?), IReadOnlyList<SeedingTorrent>>();
+        foreach (var group in groups.Where(group => group.Any(file => !file.Kept && seeding.Contains(file.File.PhysicalIdentity))))
+            torrents[group.Key] = await downloads.JudgeAsync(user, group.Where(file => !file.Kept).Select(file => file.File).ToArray(),
+                QueuePush.Freshness, false, cancellationToken).ConfigureAwait(false);
+        var rows = groups.Select(group =>
         {
+            var ending = torrents.GetValueOrDefault(group.Key) ?? [];
+            string? Seeding(Held file)
+            {
+                if (file.Kept || ending.FirstOrDefault(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity)) is not { } torrent) return null;
+                return torrent.Verdict == SeedingTorrent.Used && group.Any(other => other.Kept && seeding[other.File.PhysicalIdentity].Contains(torrent.InfoHash))
+                    ? DiskSpaceFileDto.SeedingKept : torrent.Verdict;
+            }
+
             var entry = entries[group.Key.EntryId];
             var played = group.SelectMany(file => plays[file.Bound.ItemId].Select(play => (file.Bound.Target, Play: play))).ToList();
             var targets = group.Select(file => file.Bound.Target).Distinct().Count();
@@ -102,12 +118,12 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                 played.GroupBy(play => play.Play.UserId)
                     .Where(own => own.Where(play => play.Play.Played).Select(play => play.Target).Distinct().Count() < targets)
                     .Select(own => names.GetValueOrDefault(own.Key)).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray(),
-                group.Any(file => seeding.Contains(file.File.PhysicalIdentity)), group.Count(file => !file.Kept) == copies[group.Key],
+                ending.Any(torrent => torrent is { Verdict: SeedingTorrent.Ends, BeforeGoal: true }), group.Count(file => !file.Kept) == copies[group.Key],
                 group.OrderBy(file => file.Bound.Episode).ThenBy(file => file.Bound.Path, StringComparer.Ordinal)
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
                         RetentionExecutor.ConfirmedFile(file.Bound.Path, file.Bound.Fingerprint),
                         group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
-                        (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept)).ToArray());
+                        (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept, Seeding(file))).ToArray());
         });
         return new DiskSpaceTitlesDto(disk.Space, UnixFileInspector.QuarantineDays.Days, rows.OrderBy(row => row.WatchedAt is null).ThenBy(row => row.WatchedAt ?? row.AddedAt)
                 .ThenBy(row => row.Title, StringComparer.OrdinalIgnoreCase).ThenBy(row => row.SeasonNumber).ToArray());

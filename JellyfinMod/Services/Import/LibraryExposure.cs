@@ -76,9 +76,11 @@ public static class LibraryExposure
     /// Whether a Jellyfin item's file, resolved through every link, is one of <paramref name="torrentFiles"/> (Codex round 3, P1 2;
     /// user, 2026-12-08): <c>/media/Legacy/Show -&gt; /downloads/…/Show</c> shows downloaded files that no location, mount or folder
     /// inode does. A file counts by canonical path or by inode (another name for it, a bind mount); an item that is a folder (a
-    /// disc) counts when it holds one of them. True also when an item's file exists but cannot be read.
+    /// disc) counts when it holds one of them. True also when an item's file exists but cannot be read. An item whose own file is one of <paramref name="leaving"/>, by
+    /// canonical path, does not count: those library files are about to be removed (ds.t31).
     /// </summary>
-    public static bool ItemReaches(ILibraryManager library, UnixFileInspector files, IReadOnlyList<VerifiedTorrentFile> torrentFiles)
+    public static bool ItemReaches(ILibraryManager library, UnixFileInspector files, IReadOnlyList<VerifiedTorrentFile> torrentFiles,
+        IReadOnlySet<string>? leaving = null)
     {
         try
         {
@@ -101,7 +103,8 @@ public static class LibraryExposure
 
                 if (files.TryInspect(resolved, out var file))
                 {
-                    if (paths.Contains(file.CanonicalPath) || identities.Contains(file.PhysicalIdentity)) return true;
+                    if (leaving?.Contains(file.CanonicalPath) != true &&
+                        (paths.Contains(file.CanonicalPath) || identities.Contains(file.PhysicalIdentity))) return true;
                     continue;
                 }
 

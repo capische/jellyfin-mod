@@ -16,6 +16,7 @@ public static class ImportServices
         services.AddTransient<SeedReleaseService>();
         services.AddTransient<ImportService>();
         services.AddTransient<QueueReader>();
+        services.AddTransient<DownloadRemoval>();
         services.AddSingleton<ImportMonitor>();
     }
 

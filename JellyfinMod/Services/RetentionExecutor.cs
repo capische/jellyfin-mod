@@ -293,7 +293,17 @@ public sealed class RetentionExecutor(
         var results = new List<RetentionExecutionResult>();
         foreach (var (bindingId, confirmed) in versions)
         {
-            var result = await RemoveVersionAsync(entryId, bindingId, confirmed, shared, cancellationToken).ConfigureAwait(false);
+            RetentionExecutionResult result;
+            try
+            {
+                result = await RemoveVersionAsync(entryId, bindingId, confirmed, shared, cancellationToken).ConfigureAwait(false);
+            }
+            // The caller left after a file went: the rest stays, and what went is still answered, so its torrent can be ended (ds.t31).
+            catch (OperationCanceledException) when (results.Count > 0)
+            {
+                break;
+            }
+
             results.Add(result);
             if (result.State != RetentionOperationStates.Completed || result.Reason != RetentionExecutionReasons.Reclaimed) break;
         }

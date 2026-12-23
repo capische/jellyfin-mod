@@ -2,6 +2,7 @@ using System.Text.Json;
 using JellyfinMod.Api.Contracts;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Import;
 using MediaBrowser.Common.Api;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -645,11 +646,14 @@ public sealed class EntriesController(
     /// Deletes files of one title for good, at once (the Free Up Space page; user, 2026-12-22). Administrators only. Each is removed as
     /// Remove this version removes it, with the same refusals, and then deleted from the quarantine. A file must still be the one the
     /// page showed (<c>confirm</c>), and every one must be visible to the user before the first goes. It stops at the first that is not
-    /// removed: a 409 with the files removed before it and the <c>reason</c>.
+    /// removed: a 409 with the files removed before it and the <c>reason</c>. A torrent that seeds only files of this request, and was
+    /// confirmed to go (<c>endsSeeding</c>), is deleted from the client with its copy once they are gone (user, 2026-12-23;
+    /// <see cref="DownloadRemoval"/>): whether it may is checked before the first file goes, and again before the client is asked.
     /// </summary>
     [HttpPost("{id:guid}/Versions/Delete"), Authorize(Policy = Policies.RequiresElevation)]
     public async Task<ActionResult<VersionsDeleteResult>> DeleteVersions(Guid id, [FromBody] VersionsDeleteRequest request,
-        [FromServices] RetentionExecutor executor, [FromServices] DiskSpaceReader disk, CancellationToken cancellationToken)
+        [FromServices] RetentionExecutor executor, [FromServices] DiskSpaceReader disk, [FromServices] DownloadRemoval downloads, [FromServices] UnixFileInspector inspector,
+        CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
@@ -662,14 +666,68 @@ public sealed class EntriesController(
         foreach (var file in files)
             if (!await CanSeeVersionAsync(user, entry, file.BindingId, seriesEpisodes, cancellationToken).ConfigureAwait(false)) return NotFound();
 
+        var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, downloads, inspector, cancellationToken).ConfigureAwait(false);
+        if (refusal is not null)
+            return Conflict(new VersionsDeleteResult([], refusal, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
         var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken)
             .ConfigureAwait(false);
         var removed = new List<VersionRemoveResult>();
         foreach (var result in results.Where(result => result.State == RetentionOperationStates.Completed))
             removed.Add(await RemovedAsync(id, result, CancellationToken.None).ConfigureAwait(false));
+        // The library files are gone for good; what follows is finished whether the caller still waits or not.
+        var (released, seedingReason) = (0L, (string?)null);
+        var gone = removed.Select(file => file.BindingId).ToHashSet();
+        var waiting = removed.Where(file => !file.Deleted).Select(file => file.BindingId).ToHashSet();
+        foreach (var (torrent, bindings) in torrents.Where(torrent => torrent.Bindings.All(gone.Contains)))
+        {
+            if (bindings.Any(waiting.Contains))
+            {
+                seedingReason ??= DownloadRemoval.LibraryFileWaits;
+                continue;
+            }
+
+            var ended = await downloads.EndAsync(user, torrent).ConfigureAwait(false);
+            released += ended.Released;
+            seedingReason ??= ended.Reason;
+        }
+
         var answer = new VersionsDeleteResult(removed, results[^1].Reason is var reason && reason != RetentionExecutionReasons.Reclaimed ? reason : null,
-            await ReadDiskAsync(disk).ConfigureAwait(false));
+            released, seedingReason, await ReadDiskAsync(disk).ConfigureAwait(false));
         return answer.Reason is null ? answer : Conflict(answer);
+    }
+
+    /// <summary>
+    /// The torrents that go with these files, each with the bindings it seeds, or why one that was confirmed to go may not: then nothing is
+    /// removed. A torrent that was not confirmed is left alone.
+    /// </summary>
+    private async Task<(IReadOnlyList<(SeedingTorrent Torrent, IReadOnlyList<Guid> Bindings)> Torrents, string? Refusal)> TorrentsToEndAsync(
+        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, DownloadRemoval downloads,
+        UnixFileInspector inspector, CancellationToken cancellationToken)
+    {
+        if (!requested.Any(file => file.EndsSeeding)) return ([], null);
+        var ids = requested.Select(file => file.BindingId).ToArray();
+        var paths = entry.MediaType == "series"
+            ? await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.Id))
+                .ToDictionaryAsync(binding => binding.Id, binding => binding.MediaPath, cancellationToken).ConfigureAwait(false)
+            : await database.EntryBindings.AsNoTracking().Where(binding => ids.Contains(binding.Id))
+                .ToDictionaryAsync(binding => binding.Id, binding => binding.MediaPath, cancellationToken).ConfigureAwait(false);
+        var leaving = new Dictionary<Guid, UnixFileSnapshot>();
+        foreach (var file in requested)
+            if (paths.GetValueOrDefault(file.BindingId) is { } path && inspector.TryInspect(path, out var found)) leaving[file.BindingId] = found;
+        var torrents = await downloads.JudgeAsync(user, leaving.Values, TimeSpan.Zero, true, cancellationToken).ConfigureAwait(false);
+        var ending = new List<(SeedingTorrent, IReadOnlyList<Guid>)>();
+        foreach (var file in requested.Where(file => file.EndsSeeding && leaving.ContainsKey(file.BindingId)))
+        {
+            var torrent = torrents.FirstOrDefault(torrent => torrent.Identities.Contains(leaving[file.BindingId].PhysicalIdentity));
+            // It stopped seeding since it was shown: with its copy gone too there is nothing left to end.
+            if (torrent is null && leaving[file.BindingId].HardlinkCount == 1) continue;
+            if (torrent is { Reachable: false }) return ([], ImportReasons.ClientUnreachable);
+            if (torrent?.Verdict != SeedingTorrent.Ends) return ([], "seeding_copy_stays");
+            if (ending.All(value => value.Item1 != torrent))
+                ending.Add((torrent, leaving.Where(value => torrent.Identities.Contains(value.Value.PhysicalIdentity)).Select(value => value.Key).ToArray()));
+        }
+
+        return (ending, null);
     }
 
     private async Task<VersionRemoveResult> RemovedAsync(Guid id, RetentionExecutionResult result, CancellationToken cancellationToken)

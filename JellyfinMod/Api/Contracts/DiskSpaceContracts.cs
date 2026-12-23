@@ -21,15 +21,23 @@ public sealed record DiskSpaceDto(
 /// <param name="Confirm">Names this very file, for <c>POST /Entries/{id}/Versions/Delete</c>.</param>
 /// <param name="Episode">The episode's code (<c>S01E02</c>); null for a movie.</param>
 /// <param name="SizeBytes">The file's size.</param>
-/// <param name="Linked">Whether the file has another hardlink, so removing it here frees nothing.</param>
+/// <param name="Linked">Whether the file has another hardlink, so removing it here frees nothing unless its torrent goes with it.</param>
 /// <param name="Kept">Whether an administrator's Keep refuses its removal.</param>
+/// <param name="Seeding">What removing the row does to the torrent that still seeds this file: <c>ends</c> (it is deleted with its copy),
+/// <c>kept</c> (a kept file of the row uses it, so the whole torrent stays), <c>used</c> (the library uses another file of it, or waits for
+/// one), <c>stays</c> (it may not be deleted); null when no torrent seeds it.</param>
 public sealed record DiskSpaceFileDto(
     [property: JsonPropertyName("bindingId")] Guid BindingId,
     [property: JsonPropertyName("confirm")] string Confirm,
     [property: JsonPropertyName("episode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Episode,
     [property: JsonPropertyName("sizeBytes")] long SizeBytes,
     [property: JsonPropertyName("linked")] bool Linked,
-    [property: JsonPropertyName("kept")] bool Kept);
+    [property: JsonPropertyName("kept")] bool Kept,
+    [property: JsonPropertyName("seeding"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Seeding)
+{
+    /// <summary>The <c>seeding</c> of a file whose torrent a kept file of the row holds.</summary>
+    public const string SeedingKept = "kept";
+}
 
 /// <summary>One movie, or one season of a series, with files on the disk.</summary>
 /// <param name="EntryId">The catalog entry.</param>
@@ -43,7 +51,7 @@ public sealed record DiskSpaceFileDto(
 /// <param name="WatchedAt">The newest play of any user, or null when nobody played it.</param>
 /// <param name="AddedAt">When its newest file was added.</param>
 /// <param name="NotFinishedBy">The users who started it and have some of it left.</param>
-/// <param name="Seeding">Whether a linked file is still seeding.</param>
+/// <param name="BeforeGoal">Whether a torrent that ends with the row has not met its seeding goal yet.</param>
 /// <param name="LastCopy">Whether removing its files that are not kept leaves the movie, or the season, without any file: false when a
 /// version stays, one on another disk or one this user may not see included.</param>
 /// <param name="Files">Its files.</param>
@@ -59,7 +67,7 @@ public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("watchedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? WatchedAt,
     [property: JsonPropertyName("addedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? AddedAt,
     [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
-    [property: JsonPropertyName("seeding")] bool Seeding,
+    [property: JsonPropertyName("beforeGoal")] bool BeforeGoal,
     [property: JsonPropertyName("lastCopy")] bool LastCopy,
     [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
 
