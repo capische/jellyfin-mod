@@ -390,6 +390,22 @@ public sealed class EntriesController(
         return await BuildDetail(entry, cancellationToken);
     }
 
+    /// <summary>
+    /// The plugin's part of a Jellyfin title's page in one answer (ip.23): the entry of the item, as <c>Entries?jellyfinItemId=</c>
+    /// finds it, and its detail, as <c>Entries/{id}</c> answers it, which a page used to ask one after the other. A title the user may
+    /// not see, one that is not there and one without an entry answer alike: no entry.
+    /// </summary>
+    [HttpGet("/JellyfinMod/Title/{itemId:guid}")]
+    public async Task<ActionResult<TitleResult>> Title(Guid itemId, CancellationToken cancellationToken)
+    {
+        var found = await List(null, null, itemId, null, null, limit: 1, cancellationToken: cancellationToken);
+        if (found.Value is not { } entries) return found.Result!;
+        if (entries.Items is not [{ Id: var id }, ..]) return new TitleResult(null);
+        var detail = await Detail(id, cancellationToken);
+        // Gone since it was found.
+        return new TitleResult(detail.Value);
+    }
+
     /// <summary>Updates admin-controlled future monitoring; unsupported settings are rejected.</summary>
     [HttpPatch("{id:guid}"), Authorize(Policy = Policies.RequiresElevation)]
     public async Task<ActionResult<EntryDto>> Patch(Guid id, PatchEntryRequest request, CancellationToken cancellationToken)

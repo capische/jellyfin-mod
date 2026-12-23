@@ -103,7 +103,8 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         // UserViewsController.GetUserViews and its fields.
         var options = new DtoOptions();
         options.Fields = [.. options.Fields, ItemFields.PrimaryImageAspectRatio, ItemFields.DisplayPreferencesId];
-        var libraries = (views.GetUserViews(new UserViewQuery { User = user }) ?? []).Select(view => dto.GetBaseItemDto(view, options, user)).ToArray();
+        // One call for them all, as there: their child counts are then one read, not one a library.
+        var libraries = dto.GetBaseItemDtos(views.GetUserViews(new UserViewQuery { User = user }) ?? [], options, user);
         var answer = new FirstScreenResult
         {
             PublicInfo = system.GetPublicSystemInfo(Request), SystemInfo = system.GetSystemInfo(Request),

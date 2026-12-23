@@ -485,13 +485,27 @@ internal static class ApiSmoke
             Assert(missingEntries.IsSuccessStatusCode && missingEntriesJson.RootElement.GetProperty("totalRecordCount").GetInt32() == 0 &&
                 missingEntriesJson.RootElement.GetProperty("items").GetArrayLength() == 0, "Native lookup composes with existing filters and never falls back to unrelated entries");
         }
+        // The same lookup with the entry's detail in one answer (ip.23), for a title's page.
+        var titlePath = $"/JellyfinMod/Title/{nativeSeries.Id}";
+        async Task<string> TitleOf(string path)
+        {
+            using var title = await client.GetAsync(path);
+            Assert(title.IsSuccessStatusCode, $"{path} answers: {(int)title.StatusCode}");
+            using var titleJson = JsonDocument.Parse(await title.Content.ReadAsStringAsync());
+            return titleJson.RootElement.GetProperty("entry").GetRawText();
+        }
+
+        Assert(await TitleOf(titlePath) == await client.GetStringAsync($"/JellyfinMod/Entries/{seriesId}"), "A title's entry in one answer is the entry's own detail");
+        Assert(await TitleOf($"/JellyfinMod/Title/{Guid.NewGuid()}") == "null", "A title that is not there has no entry");
         client.DefaultRequestHeaders.Remove("X-Smoke-User");
         Assert((await client.GetAsync(nativeLookup)).StatusCode == HttpStatusCode.Unauthorized, "Native entry lookup requires authentication");
+        Assert((await client.GetAsync(titlePath)).StatusCode == HttpStatusCode.Unauthorized, "A title's entry requires authentication");
         client.DefaultRequestHeaders.Add("X-Smoke-User", otherUser.Id.ToString());
         using var inaccessibleEntries = await client.GetAsync(nativeLookup);
         using var inaccessibleEntriesJson = JsonDocument.Parse(await inaccessibleEntries.Content.ReadAsStringAsync());
         Assert(inaccessibleEntries.IsSuccessStatusCode && inaccessibleEntriesJson.RootElement.GetProperty("totalRecordCount").GetInt32() == 0 &&
             inaccessibleEntriesJson.RootElement.GetProperty("items").GetArrayLength() == 0, "Native entry lookup does not expose another user's inaccessible library");
+        Assert(await TitleOf(titlePath) == "null", "A title the user may not see answers like a missing one");
         client.DefaultRequestHeaders.Remove("X-Smoke-User");
         client.DefaultRequestHeaders.Add("X-Smoke-User", user.Id.ToString());
         using var detail = await client.GetAsync($"/JellyfinMod/Entries/{seriesId}");
@@ -1594,6 +1608,8 @@ internal static class ApiSmoke
             using var json = JsonDocument.Parse(await lookup.Content.ReadAsStringAsync());
             Assert(lookup.IsSuccessStatusCode && json.RootElement.GetProperty("items").EnumerateArray()
                 .Any(row => Guid.Parse(row.GetProperty("id").GetString()!) == expected), message);
+            using var title = JsonDocument.Parse(await client.GetStringAsync($"/JellyfinMod/Title/{nativeId}"));
+            Assert(Guid.Parse(title.RootElement.GetProperty("entry").GetProperty("entry").GetProperty("id").GetString()!) == expected, message + ", its detail in the same answer");
         }
 
         client.DefaultRequestHeaders.Remove("X-Smoke-User");
