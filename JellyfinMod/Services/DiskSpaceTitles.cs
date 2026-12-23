@@ -103,6 +103,12 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                     ? DiskSpaceFileDto.SeedingKept : torrent.Verdict;
             }
 
+            string? Torrent(Held file) => Seeding(file) == SeedingTorrent.Ends
+                ? RemovalConfirmation.TorrentOf(ending.First(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity))) : null;
+
+            var ends = ending.Where(torrent => torrent.Verdict == SeedingTorrent.Ends).ToArray();
+            // As the removal counts it (RetentionExecutor.OtherCopyAsync): every binding, whatever disk or user it is hidden from.
+            var lastCopy = group.Count(file => !file.Kept) == copies[group.Key];
             var entry = entries[group.Key.EntryId];
             var played = group.SelectMany(file => plays[file.Bound.ItemId].Select(play => (file.Bound.Target, Play: play))).ToList();
             var targets = group.Select(file => file.Bound.Target).Distinct().Count();
@@ -118,10 +124,10 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                 played.GroupBy(play => play.Play.UserId)
                     .Where(own => own.Where(play => play.Play.Played).Select(play => play.Target).Distinct().Count() < targets)
                     .Select(own => names.GetValueOrDefault(own.Key)).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray(),
-                ending.Any(torrent => torrent is { Verdict: SeedingTorrent.Ends, BeforeGoal: true }), group.Count(file => !file.Kept) == copies[group.Key],
+                ends.Any(torrent => torrent.BeforeGoal == true) ? true : ends.Any(torrent => torrent.BeforeGoal is null) ? null : false, lastCopy,
                 group.OrderBy(file => file.Bound.Episode).ThenBy(file => file.Bound.Path, StringComparer.Ordinal)
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
-                        RetentionExecutor.ConfirmedFile(file.Bound.Path, file.Bound.Fingerprint),
+                        new RemovalConfirmation(RemovalConfirmation.FileOf(file.Bound.Path, file.Bound.Fingerprint), lastCopy, Torrent(file)).ToString(),
                         group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
                         (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept, Seeding(file))).ToArray());
         });

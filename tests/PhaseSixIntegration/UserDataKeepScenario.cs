@@ -197,7 +197,7 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         Check(new UnixFileInspector().TryInspect(survivor.MediaPath!, out var survivorFile) && survivorFile.HardlinkCount > 1, "The survivor is a hardlinked import");
         var heldEntries = Quarantined(null, survivor.MediaPath!);
         var confirm = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(survivor.MediaPath + "\0" + survivor.FileFingerprint)));
+            System.Text.Encoding.UTF8.GetBytes(survivor.MediaPath + "\0" + survivor.FileFingerprint))) + ".more.";
         using (var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
             new { files = new[] { new { bindingId = survivor.Id, confirm } } }))
         {

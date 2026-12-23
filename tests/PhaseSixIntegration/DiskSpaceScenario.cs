@@ -283,8 +283,10 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
 
     private static object Body(EpisodeBinding[] files) => new { files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) };
 
-    // As GET /DiskSpace/Titles names a file, which this host cannot answer: it has no Jellyfin database.
-    private static string Confirm(string? path, string? fingerprint) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint)));
+    // As GET /DiskSpace/Titles names a file, which this host cannot answer: it has no Jellyfin database. Every case here leaves other copies
+    // of the movie and of the season.
+    private static string Confirm(string? path, string? fingerprint) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint))) + ".more.";
 
     private async Task<(int, JsonElement)> DeleteAsync(Guid entryId, params EntryBinding[] files)
     {

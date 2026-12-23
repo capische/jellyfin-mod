@@ -77,7 +77,9 @@ public static class LibraryExposure
     /// user, 2026-12-08): <c>/media/Legacy/Show -&gt; /downloads/…/Show</c> shows downloaded files that no location, mount or folder
     /// inode does. A file counts by canonical path or by inode (another name for it, a bind mount); an item that is a folder (a
     /// disc) counts when it holds one of them. True also when an item's file exists but cannot be read. An item whose own file is one of <paramref name="leaving"/>, by
-    /// canonical path, does not count: those library files are about to be removed (ds.t31).
+    /// canonical path, does not count: those library files are about to be removed (ds.t31). Inside <see cref="ShareItemPaths"/> only the
+    /// items that may show one of these files are read, live, as <see cref="OtherItemShowsEntry"/> reads them; another name for the same
+    /// bytes in a folder of its own is no candidate there, so the caller has checked the files' link count first.
     /// </summary>
     public static bool ItemReaches(ILibraryManager library, UnixFileInspector files, IReadOnlyList<VerifiedTorrentFile> torrentFiles,
         IReadOnlySet<string>? leaving = null)
@@ -87,12 +89,12 @@ public static class LibraryExposure
             if (torrentFiles.Count == 0) return false;
             var paths = torrentFiles.Select(file => file.Path).ToHashSet(StringComparer.Ordinal);
             var identities = torrentFiles.Select(file => file.PhysicalIdentity).ToHashSet(StringComparer.Ordinal);
-            foreach (var item in library.GetItemList(new InternalItemsQuery
-                     {
-                         IsFolder = false, IsVirtualItem = false, Recursive = true, IncludeAlternateVersions = true, IncludeOwnedItems = true
-                     }))
+            var items = SharedPaths.Value is { Closed: false } shared
+                ? shared.Candidates(library, files, torrentFiles.Select(file => file.Path).ToArray()).Select(item => item.Path)
+                : library.GetItemList(FileItems()).Select(item => item.Path);
+            foreach (var path in items)
             {
-                if (item.Path is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)) continue;
+                if (path is not { Length: > 0 } || !Path.IsPathFullyQualified(path)) continue;
                 // Resolved first, so an item that is itself a link (to a file anywhere) is judged by its target (Codex round 3 delta).
                 if (!files.TryCanonicalize(path, out var resolved))
                 {
@@ -144,7 +146,7 @@ public static class LibraryExposure
             if (Path.GetDirectoryName(canonicalPath) is not { } folder || !files.TryGetDirectoryId(folder, out var folderId)) return true;
             var name = Path.GetFileName(canonicalPath);
             var items = SharedPaths.Value is { Closed: false } shared
-                ? shared.Candidates(library, files, canonicalPath, name)
+                ? shared.Candidates(library, files, [canonicalPath])
                 : library.GetItemList(FileItems()).Select(item => (item.Id, Path: Usable(item)));
             foreach (var (id, path) in items)
                 if (path is not null && !itemIds.Contains(id) && Shows(files, path, canonicalPath, name, folderId)) return true;
@@ -233,13 +235,13 @@ public static class LibraryExposure
             set => _closed = value;
         }
 
-        /// <summary>The items a check of the entry must read live, every other one shown by its earlier reading not to show it.</summary>
-        public List<(Guid Id, string? Path)> Candidates(ILibraryManager library, UnixFileInspector files, string canonicalPath, string name)
+        /// <summary>The items a check of these entries must read live, every other one shown by its earlier reading not to show any.</summary>
+        public List<(Guid Id, string? Path)> Candidates(ILibraryManager library, UnixFileInspector files, IReadOnlyList<string> canonicalPaths)
         {
             lock (_gate)
             {
                 if (_items is null || !Refresh(library, files)) ReadAll(library, files);
-                return _items!.Where(item => item.Value.MayShow(canonicalPath, name)).Select(item => (item.Key, (string?)item.Value.Path)).ToList();
+                return _items!.Where(item => canonicalPaths.Any(item.Value.MayShow)).Select(item => (item.Key, (string?)item.Value.Path)).ToList();
             }
         }
 
@@ -296,9 +298,9 @@ public static class LibraryExposure
             return new(path, resolved, present && string.Equals(resolved, path, StringComparison.Ordinal), present && Directory.Exists(resolved));
         }
 
-        public bool MayShow(string canonicalPath, string name) => !Settled ||
+        public bool MayShow(string canonicalPath) => !Settled ||
             string.Equals(Resolved, canonicalPath, StringComparison.Ordinal) ||
-            string.Equals(System.IO.Path.GetFileName(Resolved), name, StringComparison.Ordinal) ||
+            string.Equals(System.IO.Path.GetFileName(Resolved), System.IO.Path.GetFileName(canonicalPath), StringComparison.Ordinal) ||
             Folder && MediaStorageIdentity.Contains(Resolved!, canonicalPath);
     }
 

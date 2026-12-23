@@ -176,6 +176,9 @@ internal sealed partial class NativeWorld
     /// <summary>Runs whenever the plugin reads the sessions, before they are returned; a run uses it to act at that moment.</summary>
     public Action? SessionsRead { get; set; }
 
+    /// <summary>How often every file item of every library was listed.</summary>
+    public int WholeReads;
+
     /// <summary>Items whose read fails while this says so, as an unreadable database row would (V1 re-review P-3).</summary>
     public Func<Guid, bool>? FailingRead { get; set; }
     public int Scans;
@@ -532,7 +535,9 @@ internal sealed partial class NativeWorld
                 if (FailingRead?.Invoke(id) == true) throw new InvalidOperationException("injected: the item could not be read");
                 var found = Libraries.FirstOrDefault(library => library.Id == id) as BaseItem ?? _items.GetValueOrDefault(id);
                 return method.Name == "RetrieveItem" && found is not null && ItemRetrieved is { } retrieve ? retrieve(found) : found;
-            case "GetItemList": return Query((InternalItemsQuery)arguments![0]!);
+            case "GetItemList":
+                if (arguments![0] is InternalItemsQuery { IsFolder: false, IncludeOwnedItems: true, ParentId: var under } && under == Guid.Empty) Interlocked.Increment(ref WholeReads);
+                return Query((InternalItemsQuery)arguments![0]!);
             // An ids-only library listing (LibraryAccess.GetNativeItemIds) answers what that library's own listing answers.
             case "GetItemIds":
                 var idsQuery = (InternalItemsQuery)arguments![0]!;

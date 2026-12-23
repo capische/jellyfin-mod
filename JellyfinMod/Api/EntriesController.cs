@@ -648,7 +648,8 @@ public sealed class EntriesController(
     /// page showed (<c>confirm</c>), and every one must be visible to the user before the first goes. It stops at the first that is not
     /// removed: a 409 with the files removed before it and the <c>reason</c>. A torrent that seeds only files of this request, and was
     /// confirmed to go (<c>endsSeeding</c>), is deleted from the client with its copy once they are gone (user, 2026-12-23;
-    /// <see cref="DownloadRemoval"/>): whether it may is checked before the first file goes, and again before the client is asked.
+    /// <see cref="DownloadRemoval"/>): whether it may is checked before the first file goes, and again before the client is asked. What the
+    /// page said removing them does (<see cref="RemovalConfirmation"/>) must still be so at each of those steps.
     /// </summary>
     [HttpPost("{id:guid}/Versions/Delete"), Authorize(Policy = Policies.RequiresElevation)]
     public async Task<ActionResult<VersionsDeleteResult>> DeleteVersions(Guid id, [FromBody] VersionsDeleteRequest request,
@@ -666,6 +667,8 @@ public sealed class EntriesController(
         foreach (var file in files)
             if (!await CanSeeVersionAsync(user, entry, file.BindingId, seriesEpisodes, cancellationToken).ConfigureAwait(false)) return NotFound();
 
+        // One reading of the library's items for the whole removal: the torrents' checks before it, each file's, and each torrent's after it.
+        using var sharedPaths = LibraryExposure.ShareItemPaths();
         var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, downloads, inspector, cancellationToken).ConfigureAwait(false);
         if (refusal is not null)
             return Conflict(new VersionsDeleteResult([], refusal, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
@@ -723,6 +726,8 @@ public sealed class EntriesController(
             if (torrent is null && leaving[file.BindingId].HardlinkCount == 1) continue;
             if (torrent is { Reachable: false }) return ([], ImportReasons.ClientUnreachable);
             if (torrent?.Verdict != SeedingTorrent.Ends) return ([], "seeding_copy_stays");
+            // What goes with it, and whether that is before its goal, is what was shown (Codex review 2026-12-23, P1 1 and P2 5).
+            if (RemovalConfirmation.Parse(file.Confirmed)?.Torrent != RemovalConfirmation.TorrentOf(torrent)) return ([], RetentionExecutionReasons.ConfirmationChanged);
             if (ending.All(value => value.Item1 != torrent))
                 ending.Add((torrent, leaving.Where(value => torrent.Identities.Contains(value.Value.PhysicalIdentity)).Select(value => value.Key).ToArray()));
         }

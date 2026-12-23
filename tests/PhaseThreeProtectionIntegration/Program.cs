@@ -2647,13 +2647,14 @@ static async Task VerifyVersionRemovalAsync(
     File.Delete(otherEntry);
     File.Delete(legacyEntry);
 
-    // Names the file as the page listed it: its bound path and recorded content.
+    // Names the file as the page listed it: its bound path and recorded content, and whether another copy stays.
     async Task<RetentionExecutionResult> DeleteNowAsync(Guid entryId, Guid bindingId)
     {
         await using var database = new ModDbContext(databasePath);
         var listed = await database.EntryBindings.AsNoTracking().SingleAsync(value => value.Id == bindingId);
+        var last = await database.EntryBindings.CountAsync(value => value.EntryId == entryId) == 1;
         var confirmed = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(listed.MediaPath + "\0" + listed.FileFingerprint)));
+            System.Text.Encoding.UTF8.GetBytes(listed.MediaPath + "\0" + listed.FileFingerprint))) + (last ? ".last." : ".more.");
         return (await executor.DeleteVersionsAsync(entryId, [(bindingId, confirmed)], default)).Single();
     }
 
