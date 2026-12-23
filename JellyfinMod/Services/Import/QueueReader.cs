@@ -92,6 +92,8 @@ public sealed class QueueReader(
             .Join(database.Episodes.AsNoTracking(), claim => claim.EpisodeId, value => value.Id, (claim, value) => new { claim.GrabId, claim.Held, Episode = value })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         var packsShown = new HashSet<Guid>();
+        // The downloads this user may see, whatever states were asked for.
+        var visible = new HashSet<Guid>();
         foreach (var operation in operations)
         {
             var entry = operation.EntryId is { } id ? entries.GetValueOrDefault(id) : null;
@@ -102,6 +104,7 @@ public sealed class QueueReader(
                 var claimed = packClaims.Where(claim => claim.GrabId == pack.Id).Select(claim => claim.Episode)
                     .OrderBy(value => value.SeasonNumber).ThenBy(value => value.EpisodeNumber).ToArray();
                 if (!CanSee(user, administrator, entry, null) || claimed.Any(value => !CanSee(user, administrator, entry, value))) continue;
+                visible.Add(pack.Id);
                 // The row stands for the pack as a whole (Codex review of the pack plugin, finding 9): an episode still
                 // downloading first, then one importing, then a failed one, and only then a seeding one, so the row's state and
                 // its Retry match what the pack still needs. Downloading comes before importing (P4.FU12): a pack episode imports
@@ -129,6 +132,7 @@ public sealed class QueueReader(
             }
 
             if (!CanSee(user, administrator, entry, episode)) continue;
+            visible.Add(operation.GrabId);
             var seed = seeds.FirstOrDefault(value => value.ImportOperationId == operation.Id);
             var row = QueueReadModel.Row(operation, seed, entry, episode, clients.GetValueOrDefault(operation.DownloadClientId),
                 clientSnapshots.GetValueOrDefault(operation.DownloadClientId), settings, administrator,
@@ -145,14 +149,21 @@ public sealed class QueueReader(
         if (administrator) rows = await WithDeleteFlagsAsync(rows, operations, cancellationToken).ConfigureAwait(false);
 
         held = held.Where(grab => !grabs.ContainsKey(grab.Id)).ToList();
-        if (held.Count > 0 && (states is not { Length: > 0 } || states.Contains("queued", StringComparer.Ordinal)))
-            rows.AddRange(await HeldRowsAsync(held, user, administrator, clients, cancellationToken).ConfigureAwait(false));
+        if (held.Count > 0)
+        {
+            var heldRows = await HeldRowsAsync(held, user, administrator, clients, cancellationToken).ConfigureAwait(false);
+            visible.UnionWith(heldRows.Select(row => row.GrabId));
+            if (states is not { Length: > 0 } || states.Contains("queued", StringComparer.Ordinal)) rows.AddRange(heldRows);
+        }
 
         return new QueueResultDto(rows, rows.Count, time.GetUtcNow().UtcDateTime, clientStatus, settings.ImportEnabled,
             settings.SeedReleaseEnabled)
         {
             Automation = automation is null ? null : await automation.BannerAsync(cancellationToken).ConfigureAwait(false),
-            Disk = disk is null || entryId is not null ? null : (await disk.ReadAsync(cancellationToken).ConfigureAwait(false))?.Space
+            // An administrator's figures are the whole disk's, which what fits is decided with; another user's name only their libraries
+            // and count only the downloads they see (Astra review of disk space, P2 8).
+            Disk = disk is null || entryId is not null ? null : (await (administrator ? disk.ReadAsync(cancellationToken)
+                : disk.ReadAsync(cancellationToken, id => access.CanUseLibrary(user, id), visible)).ConfigureAwait(false))?.Space
         };
     }
 

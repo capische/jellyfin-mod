@@ -7,20 +7,25 @@ namespace JellyfinMod.Api.Contracts;
 /// <param name="FreeBytes">What Jellyfin's user may still write.</param>
 /// <param name="ToDownloadBytes">What the downloads in the queue still have to fetch.</param>
 /// <param name="Libraries">The names of the movie and TV libraries with a folder on it.</param>
+/// <param name="Downloads">Whether downloads land on it. False when the download client's folder, or a library on its disk, cannot be
+/// found: the figures are the fullest library disk's then, to show only, and say nothing about what fits.</param>
 public sealed record DiskSpaceDto(
     [property: JsonPropertyName("totalBytes")] long TotalBytes,
     [property: JsonPropertyName("freeBytes")] long FreeBytes,
     [property: JsonPropertyName("toDownloadBytes")] long ToDownloadBytes,
-    [property: JsonPropertyName("libraries")] IReadOnlyList<string> Libraries);
+    [property: JsonPropertyName("libraries")] IReadOnlyList<string> Libraries,
+    [property: JsonPropertyName("downloads")] bool Downloads);
 
 /// <summary>One library file of a row of the Free Up Space page.</summary>
-/// <param name="BindingId">The version's binding, which Remove this version takes.</param>
+/// <param name="BindingId">The version's binding.</param>
+/// <param name="Confirm">Names this very file, for <c>POST /Entries/{id}/Versions/Delete</c>.</param>
 /// <param name="Episode">The episode's code (<c>S01E02</c>); null for a movie.</param>
 /// <param name="SizeBytes">The file's size.</param>
 /// <param name="Linked">Whether the file has another hardlink, so removing it here frees nothing.</param>
 /// <param name="Kept">Whether an administrator's Keep refuses its removal.</param>
 public sealed record DiskSpaceFileDto(
     [property: JsonPropertyName("bindingId")] Guid BindingId,
+    [property: JsonPropertyName("confirm")] string Confirm,
     [property: JsonPropertyName("episode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Episode,
     [property: JsonPropertyName("sizeBytes")] long SizeBytes,
     [property: JsonPropertyName("linked")] bool Linked,
@@ -39,7 +44,8 @@ public sealed record DiskSpaceFileDto(
 /// <param name="AddedAt">When its newest file was added.</param>
 /// <param name="NotFinishedBy">The users who started it and have some of it left.</param>
 /// <param name="Seeding">Whether a linked file is still seeding.</param>
-/// <param name="Elsewhere">Whether it also has files on another disk, which are not listed.</param>
+/// <param name="LastCopy">Whether removing its files that are not kept leaves the movie, or the season, without any file: false when a
+/// version stays, one on another disk or one this user may not see included.</param>
 /// <param name="Files">Its files.</param>
 public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("entryId")] Guid EntryId,
@@ -54,13 +60,14 @@ public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("addedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? AddedAt,
     [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
     [property: JsonPropertyName("seeding")] bool Seeding,
-    [property: JsonPropertyName("elsewhere")] bool Elsewhere,
+    [property: JsonPropertyName("lastCopy")] bool LastCopy,
     [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
 
 /// <summary>The response of <c>GET /JellyfinMod/DiskSpace/Titles</c>.</summary>
 /// <param name="Disk">The disk.</param>
 /// <param name="HoldDays">How many days a file that could not be deleted at once waits in the quarantine.</param>
-/// <param name="Items">Watched longest ago first, then the never-watched ones, added longest ago first.</param>
+/// <param name="Items">Watched longest ago first, then the never-watched ones, added longest ago first. Empty when the disk downloads land
+/// on is not known: removing from another disk makes no room for them.</param>
 public sealed record DiskSpaceTitlesDto(
     [property: JsonPropertyName("disk")] DiskSpaceDto Disk,
     [property: JsonPropertyName("holdDays")] int HoldDays,

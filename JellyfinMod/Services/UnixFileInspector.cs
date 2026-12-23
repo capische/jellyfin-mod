@@ -428,8 +428,9 @@ public sealed partial class UnixFileInspector
     /// Deletes one entry of the quarantine folder of <paramref name="canonicalRoot"/> at once, whatever its age: the entry a removal
     /// just recorded as <paramref name="entryId"/>, for an administrator who asked for the file to be deleted and not held. The same
     /// checks as <see cref="PurgeQuarantine"/>, in the same private folder: a sealed, regular file, unchanged since its move, that
-    /// <paramref name="owned"/> claims. No other entry is read, moved or deleted. When it cannot be deleted it stays in, or goes back to,
-    /// the quarantine for the ordinary purge.
+    /// <paramref name="owned"/> claims. No other entry is read, moved or deleted. The check and the unlink are two steps, so both folders
+    /// must be this process's own and writable by nobody else, or another writer could put its file at the name between them (Astra review
+    /// of disk space, P1 3). When it cannot be deleted it stays in, or goes back to, the quarantine for the ordinary purge.
     /// </summary>
     /// <returns>How many hardlinks the file had just before its unlink, or null when nothing was deleted.</returns>
     public uint? PurgeQuarantineEntry(string canonicalRoot, string entryId, Func<string, string, string, bool> owned)
@@ -454,6 +455,7 @@ public sealed partial class UnixFileInspector
             var staging = OpenQuarantine(directory, PurgeFolderName);
             if (staging < 0) return null;
             using var stagingHandle = new SafeFileHandle(staging, true);
+            if (!IsPrivate(directory) || !IsPrivate(staging)) return null;
             if (NativeMethods.RenameAt2(directory, entry, staging, entry, RenameNoReplace) != 0) return null;
             if (Purgeable(staging, entry, owned, out var links) && NativeMethods.UnlinkAt(staging, entry, 0) == 0) return links;
             NativeMethods.RenameAt2(staging, entry, directory, entry, RenameNoReplace);
@@ -524,6 +526,27 @@ public sealed partial class UnixFileInspector
         if (NativeMethods.MakeDirectoryAt(directory, name, 0x1c0) != 0 && Marshal.GetLastPInvokeError() != ErrorExists) return -1;
         return NativeMethods.OpenAt(directory, name, DirectoryFlags, 0);
     }
+
+    /// <summary>Whether a folder held by descriptor belongs to this process's user and nobody else may write to it.</summary>
+    private static bool IsPrivate(int directory)
+    {
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            // struct statx: the mask at 0, the owner at 20 and the mode at 28.
+            return NativeMethods.Statx(directory, string.Empty, AtEmptyPath, StatxBasicStats, buffer) == 0 &&
+                (unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxBasicStats) == StatxBasicStats &&
+                unchecked((uint)Marshal.ReadInt32(buffer, 20)) == NativeMethods.EffectiveUser() &&
+                (Marshal.ReadInt16(buffer, 28) & GroupOrOthersWrite) == 0;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    // S_IWGRP | S_IWOTH; with an access list the group bits are the most any of its entries gives.
+    private const int GroupOrOthersWrite = 0x12;
 
     /// <summary>The private folder inside a quarantine an entry is moved into before the purge checks and deletes it.</summary>
     private const string PurgeFolderName = ".purging";
@@ -1104,6 +1127,9 @@ public sealed partial class UnixFileInspector
 
         [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
         internal static partial int Close(int fileDescriptor);
+
+        [LibraryImport("libc", EntryPoint = "geteuid")]
+        internal static partial uint EffectiveUser();
 
         [LibraryImport("libc", EntryPoint = "link", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
         internal static partial int Link(string existing, string created);

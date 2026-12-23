@@ -2647,6 +2647,16 @@ static async Task VerifyVersionRemovalAsync(
     File.Delete(otherEntry);
     File.Delete(legacyEntry);
 
+    // Names the file as the page listed it: its bound path and recorded content.
+    async Task<RetentionExecutionResult> DeleteNowAsync(Guid entryId, Guid bindingId)
+    {
+        await using var database = new ModDbContext(databasePath);
+        var listed = await database.EntryBindings.AsNoTracking().SingleAsync(value => value.Id == bindingId);
+        var confirmed = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(listed.MediaPath + "\0" + listed.FileFingerprint)));
+        return (await executor.DeleteVersionsAsync(entryId, [(bindingId, confirmed)], default)).Single();
+    }
+
     // The Free Up Space page deletes at once (user, 2026-12-22): the same guarded removal, then only the entry it just made. An older
     // entry of a file with the very same name, another title's held entry and the sidecars beside the file are not touched.
     var sameName = Path.Combine(libraryPath, "v1-now - 2.mkv");
@@ -2663,7 +2673,7 @@ static async Task VerifyVersionRemovalAsync(
     var atOnce = await TitleAsync("v1-now", 900393, true, true, true, true);
     var sidecars = new[] { ".nfo", "-poster.jpg", ".en.srt" }.Select(suffix => Path.Combine(libraryPath, "v1-now - 2" + suffix)).ToArray();
     foreach (var sidecar in sidecars) await File.WriteAllTextAsync(sidecar, "kept " + sidecar);
-    var nowResult = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[1]!.Value, true, default);
+    var nowResult = await DeleteNowAsync(atOnce.EntryId, atOnce.Bindings[1]!.Value);
     await using (var database = new ModDbContext(databasePath))
     {
         var recorded = await database.RetentionOperations.AsNoTracking().SingleAsync(value => value.Id == nowResult.OperationId);
@@ -2680,14 +2690,14 @@ static async Task VerifyVersionRemovalAsync(
     // A file with another hardlink frees nothing, and that link stays.
     var seedingLink = Path.Combine(libraryPath, ".v1-now-seeding");
     Assert(NativeTestMethods.Link(atOnce.Items[2].Path, seedingLink) == 0, "The third version gets a second hardlink");
-    var linkedResult = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[2]!.Value, true, default);
+    var linkedResult = await DeleteNowAsync(atOnce.EntryId, atOnce.Bindings[2]!.Value);
     Assert(linkedResult is { State: "completed", Deleted: true, PhysicalBytesReleased: 0 } && !File.Exists(atOnce.Items[2].Path) &&
         new FileInfo(seedingLink).Length == 2050 && Directory.GetFiles(quarantineFolder).Length == olderEntries.Length,
         $"Deleting a hardlinked file at once frees nothing and keeps its other link: {linkedResult}");
     File.Delete(seedingLink);
 
     // A refusal is the same with the flag: nothing is moved or deleted.
-    var refusedNow = await executor.RemoveVersionAsync(conflict.EntryId, foreignBinding, true, default);
+    var refusedNow = await DeleteNowAsync(conflict.EntryId, foreignBinding);
     Assert(refusedNow is { State: not "completed", Deleted: false } && File.Exists(foreign.Path),
         $"The flag loosens no check: {refusedNow.State}/{refusedNow.Reason}");
 
@@ -2695,7 +2705,7 @@ static async Task VerifyVersionRemovalAsync(
     // other, and the weekly purge deletes it.
     Directory.Delete(Path.Combine(quarantineFolder, ".purging"));
     await File.WriteAllTextAsync(Path.Combine(quarantineFolder, ".purging"), "in the way");
-    var fallback = await executor.RemoveVersionAsync(atOnce.EntryId, atOnce.Bindings[3]!.Value, true, default);
+    var fallback = await DeleteNowAsync(atOnce.EntryId, atOnce.Bindings[3]!.Value);
     var waiting = Directory.GetFiles(quarantineFolder, "*-" + Path.GetFileName(atOnce.Items[3].Path)).SingleOrDefault();
     Assert(fallback is { State: "completed", Deleted: false, PhysicalBytesReleased: null } && !File.Exists(atOnce.Items[3].Path) &&
         waiting is not null && new FileInfo(waiting).Length == 2051, $"A delete that fails leaves the file in the quarantine and says so: {fallback}");

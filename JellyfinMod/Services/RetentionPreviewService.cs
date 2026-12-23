@@ -583,7 +583,8 @@ public sealed class RetentionPreviewService(
     /// merged version, or Jellyfin plays a copy of the title that the plugin has not bound, so whether this is the last
     /// copy cannot be told until reconciliation binds it. Anything that cannot be read refuses.
     /// </summary>
-    internal string? RemovalGuard(Video video, Guid libraryId, IReadOnlySet<string> boundPaths, IEnumerable<Guid> trackedItemIds)
+    internal string? RemovalGuard(Video video, Guid libraryId, IReadOnlySet<string> boundPaths, IEnumerable<Guid> trackedItemIds,
+        SharedOwners? shared = null)
     {
         try
         {
@@ -595,7 +596,7 @@ public sealed class RetentionPreviewService(
             if (!set.Versions.Any(version => version.Item.Id.Equals(video.Id))) return RetentionPreviewReasons.VersionsUnverified;
             if (set.Versions.Select(version => version.Path).Concat(LivePaths(main)).Any(path => !boundPaths.Contains(path)))
                 return RetentionPreviewReasons.VersionsUntracked;
-            if (LinkedVersionOwners(trackedItemIds) is not { } owners) return RetentionPreviewReasons.VersionsUntracked;
+            if (LinkedVersionOwners(trackedItemIds, shared) is not { } owners) return RetentionPreviewReasons.VersionsUntracked;
             return set.Versions.Any(version => owners.TryGetValue(version.Path, out var by) && by.Any(owner => !owner.Equals(main.Id)))
                 ? RetentionPreviewReasons.VersionsUntracked
                 : null;
@@ -607,16 +608,26 @@ public sealed class RetentionPreviewService(
     }
 
     /// <summary>
+    /// The owners one batch of removals has read (<see cref="LinkedVersionOwners"/>). Reading every tracked title's own merges is what
+    /// costs, so a batch does it once; which items have merged versions is read from Jellyfin again for each file, and what an earlier
+    /// file found only ever adds an owner, which refuses.
+    /// </summary>
+    internal sealed class SharedOwners
+    {
+        public Dictionary<string, HashSet<Guid>>? ByPath { get; set; }
+    }
+
+    /// <summary>
     /// For every file Jellyfin plays as part of a merged (linked) version of another movie or episode, with that version's
     /// own file versions, the main items that list it, by path (RET4-R2). Found from the whole library, not only from tracked titles: a merge
     /// into a title the plugin does not bind would otherwise go unseen once a scan clears the merged item's
     /// <c>PrimaryVersionId</c>. Null when the library cannot be read, which blocks every title with versions.
     /// </summary>
-    private Dictionary<string, HashSet<Guid>>? LinkedVersionOwners(IEnumerable<Guid> trackedItemIds)
+    private Dictionary<string, HashSet<Guid>>? LinkedVersionOwners(IEnumerable<Guid> trackedItemIds, SharedOwners? shared = null)
     {
         try
         {
-            var result = new Dictionary<string, HashSet<Guid>>(StringComparer.Ordinal);
+            var result = shared?.ByPath ?? new Dictionary<string, HashSet<Guid>>(StringComparer.Ordinal);
             // Jellyfin plays a linked version with its own file versions: its path, the paths its item names and the files
             // of the items its library manager links to it (RET4-R2).
             void Add(Video owner, Video linked)
@@ -631,7 +642,7 @@ public sealed class RetentionPreviewService(
             }
 
             // Every tracked title's own merges, from the list on its item and from its linked children (RET3-R2 C2).
-            foreach (var trackedId in trackedItemIds.Distinct())
+            foreach (var trackedId in shared?.ByPath is null ? trackedItemIds.Distinct() : [])
             {
                 if (library.GetItemById(trackedId) is not Video tracked) continue;
                 var owner = NativeVersions.MainOf(library, tracked);
@@ -657,6 +668,7 @@ public sealed class RetentionPreviewService(
                 }
             }
 
+            if (shared is not null) shared.ByPath = result;
             return result;
         }
         catch (Exception error) when (error is not OutOfMemoryException)

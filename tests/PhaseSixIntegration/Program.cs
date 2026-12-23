@@ -2344,9 +2344,10 @@ internal static class Phase6
         Assert((await SetAutomationSwitchAsync("episodeUpgradesEnabled", switchesBefore["episodeUpgradesEnabled"]!.GetValue<bool>())).IsSuccessStatusCode,
             "The Replace switch is put back after the race");
 
-        await UserDataKeepScenario.RemoveDefaultAsync(world, host, admin, ordinary, dbPath, ids["mrepl"], logs);
+        await UserDataKeepScenario.RemoveDefaultAsync(world, host, admin, dbPath, ids["mrepl"], logs);
         await UserDataKeepScenario.RemoveEpisodeAsync(world, host, admin, dbPath, ids["s1e2"]);
         Console.WriteLine("PASS: D279 multi-user data survives Replace and movie/episode default-version removal; newer data, resume bounds, same content and failed copies");
+        await new DiskSpaceScenario(world, host, admin, ordinary, dbPath, ids["mrepl"], ids["series"]).RunAsync();
 
         // ---- Settings survive a restart; the whole run wrote no media_missing.
         await host.DisposeAsync();

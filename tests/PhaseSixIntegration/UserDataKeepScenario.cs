@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
 using JellyfinMod.Services.Placeholders;
@@ -78,7 +79,7 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         Check(!File.Exists(old.Path) && File.Exists(remaining.Path), "Only the requested old file was removed");
     }
 
-    public static async Task RemoveDefaultAsync(World world, PluginHost host, HttpClient admin, HttpClient ordinary, string dbPath, Guid entryId,
+    public static async Task RemoveDefaultAsync(World world, PluginHost host, HttpClient admin, string dbPath, Guid entryId,
         CapturingLoggerProvider logs)
     {
         EntryBinding source;
@@ -190,15 +191,15 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
             world.Native.UserDataSaving = null;
         }
 
-        // Once the write works again the same removal copies the failed user too and goes ahead.
-        // Asked to delete at once (user, 2026-12-22), by an administrator only: this file is gone for good, and the copy removed before it
-        // still waits in the quarantine.
-        using (var refused = await ordinary.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{survivor.Id}/Remove?deleteNow=true", null))
-            Check(refused.StatusCode == System.Net.HttpStatusCode.Forbidden && File.Exists(survivor.MediaPath), "An ordinary user cannot delete a file at once");
+        // Once the write works again the same removal copies the failed user too and goes ahead. Deleted at once (user, 2026-12-22), this
+        // file is gone for good, and the copy removed before it still waits in the quarantine.
         // Its download still holds the file through a hardlink, so nothing is freed.
         Check(new UnixFileInspector().TryInspect(survivor.MediaPath!, out var survivorFile) && survivorFile.HardlinkCount > 1, "The survivor is a hardlinked import");
         var heldEntries = Quarantined(null, survivor.MediaPath!);
-        using (var response = await admin.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{survivor.Id}/Remove?deleteNow=true", null))
+        var confirm = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(survivor.MediaPath + "\0" + survivor.FileFingerprint)));
+        using (var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
+            new { files = new[] { new { bindingId = survivor.Id, confirm } } }))
         {
             var body = await response.Content.ReadAsStringAsync();
             Check(response.IsSuccessStatusCode && !File.Exists(survivor.MediaPath) && File.Exists(last.MediaPath),
@@ -206,7 +207,7 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
             Check(body.Contains("\"deleted\":true", StringComparison.Ordinal) &&
                 body.Contains("\"physicalBytesReleased\":0,", StringComparison.Ordinal) && body.Contains("\"freeBytes\":", StringComparison.Ordinal) &&
                 Quarantined(null, survivor.MediaPath!).SequenceEqual(heldEntries),
-                "deleteNow deletes only this removal's file and answers with the disk: " + body);
+                "Only this removal's file is deleted, and the answer has the disk: " + body);
             var retried = host.Service<IUserDataManager>().GetUserData(world.Admin,
                 world.Native.Items.Single(item => item.Id == last.JellyfinItemId))!;
             Check(retried.Played && retried.IsFavorite, "The retry puts the failed user's data on the survivor");

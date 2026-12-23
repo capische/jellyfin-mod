@@ -13,12 +13,13 @@ namespace JellyfinMod.Services;
 /// <summary>
 /// Lists what is on the disk for the Free Up Space page (disk space): one row per movie and per season, watched longest ago first
 /// by any user's newest play, then the never-watched ones by the date added. Read-only: it reads both databases once each and each
-/// bound file's size and link count, never the libraries' folders. The page removes with Remove this version, file by file.
+/// bound file's size and link count, never the libraries' folders. Only files the user may see, by the removal's own rules.
 /// </summary>
 public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reader, LibraryAccess access, IUserManager users,
     UnixFileInspector files, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
 {
-    private sealed record Bound(Guid EntryId, Guid Target, int? Season, int Episode, Guid BindingId, Guid ItemId, string Path);
+    private sealed record Bound(Guid EntryId, Guid Target, int? Season, int Episode, Guid? EpisodeItemId,
+        Guid BindingId, Guid ItemId, string? Path, string? Fingerprint);
 
     private sealed record Held(Bound Bound, UnixFileSnapshot File, bool Kept);
 
@@ -26,13 +27,16 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
     public async Task<DiskSpaceTitlesDto?> BuildAsync(User user, CancellationToken cancellationToken)
     {
         if (jellyfin is null || await reader.ReadAsync(cancellationToken).ConfigureAwait(false) is not { } disk) return null;
-        var bound = await database.EntryBindings.AsNoTracking().Where(binding => binding.MediaPath != null)
+        if (!disk.Space.Downloads) return new DiskSpaceTitlesDto(disk.Space, UnixFileInspector.QuarantineDays.Days, []);
+        var bound = await database.EntryBindings.AsNoTracking()
             .Join(database.Entries.Where(entry => entry.MediaType == "movie"), binding => binding.EntryId, entry => entry.Id,
-                (binding, _) => new Bound(binding.EntryId, binding.EntryId, null, 0, binding.Id, binding.JellyfinItemId, binding.MediaPath!))
+                (binding, _) => new Bound(binding.EntryId, binding.EntryId, null, 0, null, binding.Id, binding.JellyfinItemId, binding.MediaPath,
+                    binding.FileFingerprint))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
-        bound.AddRange(await database.EpisodeBindings.AsNoTracking().Where(binding => binding.MediaPath != null)
+        bound.AddRange(await database.EpisodeBindings.AsNoTracking()
             .Join(database.Episodes, binding => binding.EpisodeId, episode => episode.Id, (binding, episode) => new Bound(episode.EntryId,
-                episode.Id, episode.SeasonNumber, episode.EpisodeNumber, binding.Id, binding.JellyfinItemId, binding.MediaPath!))
+                episode.Id, episode.SeasonNumber, episode.EpisodeNumber, episode.JellyfinItemId, binding.Id, binding.JellyfinItemId,
+                binding.MediaPath, binding.FileFingerprint))
             .ToListAsync(cancellationToken).ConfigureAwait(false));
 
         var entryIds = bound.Select(file => file.EntryId).ToHashSet();
@@ -46,13 +50,18 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         var readable = access.ReadableEntryIds(user, entries.Values);
         var keeps = (await database.VersionKeeps.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false)).ToLookup(keep => keep.EntryId);
 
+        // An episode or a further version hidden from this user by its own tags or rating is no row, as its removal would answer; only a
+        // user with such restrictions can have one (Astra review of disk space, P2 7).
+        var restricted = LibraryAccess.HasContentRestrictions(user);
+        var seriesEpisodes = new Dictionary<Guid, HashSet<Guid>>();
+        bool Visible(Bound file) => readable.Contains(file.EntryId) && (!restricted || access.CanSeeVersion(user, file.ItemId) &&
+            (file.Season is null || access.CanReadEpisode(user, new Episode { JellyfinItemId = file.EpisodeItemId }, seriesEpisodes)));
+
         // Only files on this disk; one that is not there now frees nothing and is no row.
         var held = new List<Held>();
-        var elsewhere = new HashSet<(Guid, int?)>();
-        foreach (var file in bound.Where(file => readable.Contains(file.EntryId)))
-            if (!files.TryInspect(file.Path, out var found)) continue;
-            else if (!found.PhysicalIdentity.StartsWith(disk.Device + ":", StringComparison.Ordinal)) elsewhere.Add((file.EntryId, file.Season));
-            else
+        foreach (var file in bound.Where(Visible))
+            if (file.Path is not null && files.TryInspect(file.Path, out var found) &&
+                found.PhysicalIdentity.StartsWith(disk.Device + ":", StringComparison.Ordinal))
                 held.Add(new Held(file, found, keeps[file.EntryId].Any(keep => keep.MediaPath == file.Path || keep.MediaPath == found.CanonicalPath ||
                     keep.PhysicalIdentity == found.PhysicalIdentity)));
 
@@ -74,6 +83,8 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         var seeding = (await database.SeedReleaseOperations.AsNoTracking().Where(seed => SeedReleaseStates.Open.Contains(seed.State))
             .Select(seed => seed.SeedingPhysicalIdentity).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
 
+        // Every binding counts as a copy, as the removal counts them, whatever disk or user it is hidden from (P2 12).
+        var copies = bound.CountBy(file => (file.EntryId, file.Season)).ToDictionary();
         var rows = held.GroupBy(file => (file.Bound.EntryId, file.Bound.Season)).Select(group =>
         {
             var entry = entries[group.Key.EntryId];
@@ -81,7 +92,7 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             var targets = group.Select(file => file.Bound.Target).Distinct().Count();
             var natives = group.Select(file => items.GetValueOrDefault(file.Bound.ItemId)).ToList();
             var item = natives.FirstOrDefault(known => known is not null);
-            var quality = group.Select(file => Quality(file.Bound.Path, items.GetValueOrDefault(file.Bound.ItemId) is { } picture
+            var quality = group.Select(file => Quality(file.Bound.Path!, items.GetValueOrDefault(file.Bound.ItemId) is { } picture
                     ? (picture.Width, picture.Height) : default))
                 .GroupBy(value => value).OrderByDescending(value => value.Count()).First().Key;
             return new DiskSpaceTitleDto(entry.Id, entry.MediaType, entry.Title, entry.Year, group.Key.Season,
@@ -91,9 +102,10 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                 played.GroupBy(play => play.Play.UserId)
                     .Where(own => own.Where(play => play.Play.Played).Select(play => play.Target).Distinct().Count() < targets)
                     .Select(own => names.GetValueOrDefault(own.Key)).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray(),
-                group.Any(file => seeding.Contains(file.File.PhysicalIdentity)), elsewhere.Contains(group.Key),
+                group.Any(file => seeding.Contains(file.File.PhysicalIdentity)), group.Count(file => !file.Kept) == copies[group.Key],
                 group.OrderBy(file => file.Bound.Episode).ThenBy(file => file.Bound.Path, StringComparer.Ordinal)
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
+                        RetentionExecutor.ConfirmedFile(file.Bound.Path, file.Bound.Fingerprint),
                         group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
                         (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept)).ToArray());
         });

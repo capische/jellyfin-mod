@@ -615,39 +615,21 @@ public sealed class EntriesController(
     /// and every other version stay; removing the last copy leaves the title (or episode) Not downloaded and unmonitored.
     /// A refusal is a 409 whose <c>reason</c> names why: <c>version_kept</c>, <c>active_session</c>,
     /// <c>multi_part_unsupported</c>, <c>media_not_writable</c>, <c>shared_path_not_all_eligible</c>, and the storage and
-    /// identity reasons of the retention preview. The file waits a week in the quarantine; with <c>deleteNow</c> (the Free Up Space
-    /// page; user, 2026-12-22) it is deleted for good at once, and the answer carries the disk as it is after it.
+    /// identity reasons of the retention preview. The file waits a week in the quarantine.
     /// </summary>
     [HttpPost("{id:guid}/Versions/{bindingId:guid}/Remove"), Authorize(Policy = Policies.RequiresElevation)]
     public async Task<ActionResult<VersionRemoveResult>> RemoveVersion(Guid id, Guid bindingId, [FromServices] RetentionExecutor executor,
-        CancellationToken cancellationToken, [FromQuery] bool deleteNow = false, [FromServices] DiskSpaceReader? disk = null)
+        CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken)
             .ConfigureAwait(false);
-        if (entry is null || !access.CanManage(user, entry) || !access.CanRead(user, entry)) return NotFound();
-        // A series' version belongs to one episode, which this user must be able to read as well (review P2-5).
-        if (entry.MediaType == "series")
-        {
-            var episode = await database.EpisodeBindings.AsNoTracking().Where(binding => binding.Id == bindingId)
-                .Join(database.Episodes.AsNoTracking().Where(candidate => candidate.EntryId == id), binding => binding.EpisodeId,
-                    candidate => candidate.Id, (_, candidate) => candidate)
-                .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-            if (episode is null || !access.CanReadEpisode(user, episode)) return NotFound();
-        }
+        if (entry is null || !access.CanManage(user, entry) || !access.CanRead(user, entry) ||
+            !await CanSeeVersionAsync(user, entry, bindingId, [], cancellationToken).ConfigureAwait(false)) return NotFound();
 
-        // The version itself must be one this user may see: reading its main item does not show a further version hidden by
-        // its own tags or parental rating (review P2-12). It answers like a version that does not exist.
-        var versionItemId = entry.MediaType == "series"
-            ? await database.EpisodeBindings.AsNoTracking().Where(binding => binding.Id == bindingId)
-                .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
-            : await database.EntryBindings.AsNoTracking().Where(binding => binding.Id == bindingId && binding.EntryId == id)
-                .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (versionItemId is { } versionItem && !access.CanSeeVersion(user, versionItem)) return NotFound();
-
-        var result = await executor.RemoveVersionAsync(id, bindingId, deleteNow, cancellationToken).ConfigureAwait(false);
+        var result = await executor.RemoveVersionAsync(id, bindingId, cancellationToken).ConfigureAwait(false);
         if (result.Reason == RetentionExecutionReasons.BindingUnavailable && result.OperationId is null) return NotFound();
         if (result.State != RetentionOperationStates.Completed)
             return Conflict(new ProblemDetails
@@ -656,11 +638,70 @@ public sealed class EntriesController(
                 Title = "This version was not removed.",
                 Extensions = { ["reason"] = result.Reason }
             });
-        var removed = await database.Entries.AsNoTracking().SingleAsync(candidate => candidate.Id == id, cancellationToken)
+        return await RemovedAsync(id, result, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Deletes files of one title for good, at once (the Free Up Space page; user, 2026-12-22). Administrators only. Each is removed as
+    /// Remove this version removes it, with the same refusals, and then deleted from the quarantine. A file must still be the one the
+    /// page showed (<c>confirm</c>), and every one must be visible to the user before the first goes. It stops at the first that is not
+    /// removed: a 409 with the files removed before it and the <c>reason</c>.
+    /// </summary>
+    [HttpPost("{id:guid}/Versions/Delete"), Authorize(Policy = Policies.RequiresElevation)]
+    public async Task<ActionResult<VersionsDeleteResult>> DeleteVersions(Guid id, [FromBody] VersionsDeleteRequest request,
+        [FromServices] RetentionExecutor executor, [FromServices] DiskSpaceReader disk, CancellationToken cancellationToken)
+    {
+        if (!readiness.IsReady) return StatusCode(503);
+        var user = access.GetUser(User);
+        if (user is null) return Unauthorized();
+        if (request.Files is not { Count: > 0 } files || files.Any(file => string.IsNullOrEmpty(file?.Confirmed))) return BadRequest();
+        var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken)
             .ConfigureAwait(false);
-        return new VersionRemoveResult(bindingId, result.LogicalBytesUnlinked, result.PhysicalBytesReleased,
-            FileStates.ToWire(removed.State), removed.Monitored, result.Deleted,
-            deleteNow && disk is not null ? await ReadDiskAsync(disk).ConfigureAwait(false) : null);
+        if (entry is null || !access.CanManage(user, entry) || !access.CanRead(user, entry)) return NotFound();
+        var seriesEpisodes = new Dictionary<Guid, HashSet<Guid>>();
+        foreach (var file in files)
+            if (!await CanSeeVersionAsync(user, entry, file.BindingId, seriesEpisodes, cancellationToken).ConfigureAwait(false)) return NotFound();
+
+        var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken)
+            .ConfigureAwait(false);
+        var removed = new List<VersionRemoveResult>();
+        foreach (var result in results.Where(result => result.State == RetentionOperationStates.Completed))
+            removed.Add(await RemovedAsync(id, result, CancellationToken.None).ConfigureAwait(false));
+        var answer = new VersionsDeleteResult(removed, results[^1].Reason is var reason && reason != RetentionExecutionReasons.Reclaimed ? reason : null,
+            await ReadDiskAsync(disk).ConfigureAwait(false));
+        return answer.Reason is null ? answer : Conflict(answer);
+    }
+
+    private async Task<VersionRemoveResult> RemovedAsync(Guid id, RetentionExecutionResult result, CancellationToken cancellationToken)
+    {
+        var entry = await database.Entries.AsNoTracking().SingleAsync(candidate => candidate.Id == id, cancellationToken).ConfigureAwait(false);
+        return new VersionRemoveResult(result.BindingId, result.LogicalBytesUnlinked, result.PhysicalBytesReleased,
+            FileStates.ToWire(entry.State), entry.Monitored, result.Deleted);
+    }
+
+    /// <summary>Whether this version of the title is one the user may see: one that is not answers as one that does not exist.</summary>
+    private async Task<bool> CanSeeVersionAsync(Jellyfin.Database.Implementations.Entities.User user, Entry entry, Guid bindingId,
+        Dictionary<Guid, HashSet<Guid>> seriesEpisodes, CancellationToken cancellationToken)
+    {
+        var id = entry.Id;
+        // A series' version belongs to one episode, which this user must be able to read as well (review P2-5).
+        if (entry.MediaType == "series")
+        {
+            var episode = await database.EpisodeBindings.AsNoTracking().Where(binding => binding.Id == bindingId)
+                .Join(database.Episodes.AsNoTracking().Where(candidate => candidate.EntryId == id), binding => binding.EpisodeId,
+                    candidate => candidate.Id, (_, candidate) => candidate)
+                .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (episode is null || !access.CanReadEpisode(user, episode, seriesEpisodes)) return false;
+        }
+
+        // The version itself must be one this user may see: reading its main item does not show a further version hidden by
+        // its own tags or parental rating (review P2-12).
+        var versionItemId = entry.MediaType == "series"
+            ? await database.EpisodeBindings.AsNoTracking().Where(binding => binding.Id == bindingId)
+                .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
+            : await database.EntryBindings.AsNoTracking().Where(binding => binding.Id == bindingId && binding.EntryId == id)
+                .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return versionItemId is not { } versionItem || access.CanSeeVersion(user, versionItem);
     }
 
     /// <summary>The disk after a removal; the removal is done, so a read that fails is only left out of the answer.</summary>

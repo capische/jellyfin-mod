@@ -206,11 +206,14 @@ public sealed class RetentionExecutor(
     /// schedule nor seeding stops it (the seeding copy keeps its own link); a per-file Keep does, and so does the file
     /// playing, a multi-part file, unwritable media, changed storage or a file another binding shares. Removing a title's
     /// last file leaves it Not downloaded and unmonitored (user, 2026-09-28).
-    /// The file is held in the quarantine for a week. With <paramref name="deleteNow"/> (the Free Up Space page; user, 2026-12-22) the
-    /// entry this removal just made there, and only that one, is deleted at once instead; when it cannot be, the removal stands and the
-    /// file waits for the ordinary purge. <see cref="RetentionExecutionResult.Deleted"/> says which.
+    /// The file is held in the quarantine for a week. With <paramref name="confirmed"/> (<see cref="ConfirmedFile"/>, the Free Up Space
+    /// page; user, 2026-12-22) it must still be the very file the administrator was shown, since a binding keeps its id when its file is
+    /// replaced in place, and the entry this removal just made in the quarantine, and only that one, is deleted at once: unless something
+    /// plays the file by then, or that cannot be told, or Jellyfin did not let go of its item. Then the removal stands and the file waits
+    /// for the ordinary purge. <see cref="RetentionExecutionResult.Deleted"/> says which.
     /// </summary>
-    public async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, bool deleteNow, CancellationToken cancellationToken)
+    private async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, string? confirmed,
+        RetentionPreviewService.SharedOwners? shared, CancellationToken cancellationToken)
     {
         await using var executionLease = await executionGate.AcquireAsync(cancellationToken).ConfigureAwait(false);
         var target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
@@ -224,7 +227,9 @@ public sealed class RetentionExecutor(
         // Read again under the locks: nothing below may act on a binding another writer changed meanwhile.
         target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
         if (target is null) return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.BindingUnavailable);
-        var (reason, observed) = await CheckRemovableAsync(target, cancellationToken).ConfigureAwait(false);
+        if (confirmed is not null && !string.Equals(confirmed, ConfirmedFile(target.Path, target.Fingerprint), StringComparison.Ordinal))
+            return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MediaIdentityChanged);
+        var (reason, observed) = await CheckRemovableAsync(target, cancellationToken, shared).ConfigureAwait(false);
         if (reason is not null) return RetentionExecutionResult.NotStarted(bindingId, reason);
         var policy = await database.RetentionPolicySnapshots.AsNoTracking()
             .SingleOrDefaultAsync(snapshot => snapshot.Id == RetentionPolicyService.PolicyId, cancellationToken).ConfigureAwait(false);
@@ -248,6 +253,9 @@ public sealed class RetentionExecutor(
 
         // The last point at which cancellation is honoured; everything after the move into the quarantine must finish.
         cancellationToken.ThrowIfCancellationRequested();
+        // Playback that started while the operation was saved is seen here, right before the move (Astra review of disk space, P1 2).
+        if (PlayingReason(target.ItemId) is { } started)
+            return await FinishAsync([operation], bindingId, RetentionOperationStates.Blocked, started, null, cancellationToken).ConfigureAwait(false);
         var unlink = Quarantine(operation.MediaPath, observed.WriteStamp, operation.QuarantineEntryId!);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
@@ -259,15 +267,43 @@ public sealed class RetentionExecutor(
         operation.UnlinkedAt = clock.GetUtcNow().UtcDateTime;
         operation.PhysicalBytesReleased = operation.HardlinkCountBefore > 1 ? 0 : null;
         await SaveAfterUnlinkAsync([operation]).ConfigureAwait(false);
-        await TryRemoveNativeAsync(operation).ConfigureAwait(false);
-        // Only after the move is recorded, so an interruption leaves an entry the ordinary purge knows as this server's own.
-        var deleted = deleteNow && DeleteFromQuarantine(operation);
+        var released = await TryRemoveNativeAsync(operation).ConfigureAwait(false);
+        // Only after the move is recorded, so an interruption leaves an entry the ordinary purge knows as this server's own. Playback is
+        // read once more: a file somebody plays, or may play, is never deleted under them.
+        var deleted = confirmed is not null && released && PlayingReason(target.ItemId) is null && DeleteFromQuarantine(operation);
         return await CompleteUnderLeaseAsync([operation], bindingId, CancellationToken.None).ConfigureAwait(false) with { Deleted = deleted };
     }
 
     /// <summary>Removes one version's file and holds it in the quarantine for a week.</summary>
     public Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, CancellationToken cancellationToken) =>
-        RemoveVersionAsync(entryId, bindingId, false, cancellationToken);
+        RemoveVersionAsync(entryId, bindingId, null, null, cancellationToken);
+
+    /// <summary>
+    /// Deletes the files of one title an administrator confirmed (the Free Up Space page), one after another, each with every check, lock
+    /// and record of its own. It ends at the first that was not removed, or whose item Jellyfin did not let go of. Only the two readings
+    /// of the whole library are shared by the batch (Astra review of disk space, P2 11): the items' paths
+    /// (<see cref="Import.LibraryExposure.ShareItemPaths"/>, which looks again at whatever may show a file) and the tracked titles' merges
+    /// (<see cref="RetentionPreviewService.SharedOwners"/>, beside which Jellyfin's own list of merges is read for every file).
+    /// </summary>
+    public async Task<IReadOnlyList<RetentionExecutionResult>> DeleteVersionsAsync(Guid entryId,
+        IReadOnlyList<(Guid BindingId, string Confirmed)> versions, CancellationToken cancellationToken)
+    {
+        using var sharedPaths = Import.LibraryExposure.ShareItemPaths();
+        var shared = new RetentionPreviewService.SharedOwners();
+        var results = new List<RetentionExecutionResult>();
+        foreach (var (bindingId, confirmed) in versions)
+        {
+            var result = await RemoveVersionAsync(entryId, bindingId, confirmed, shared, cancellationToken).ConfigureAwait(false);
+            results.Add(result);
+            if (result.State != RetentionOperationStates.Completed || result.Reason != RetentionExecutionReasons.Reclaimed) break;
+        }
+
+        return results;
+    }
+
+    /// <summary>What names one file as it was shown: its path and the content reconciliation recorded for it, in one opaque value.</summary>
+    internal static string ConfirmedFile(string? path, string? fingerprint) => Convert.ToHexStringLower(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(path + "\0" + fingerprint)));
 
     /// <summary>
     /// Replaces one version of an episode with the file a pack's <c>replace</c> grab imported for that same episode (season and
@@ -527,7 +563,7 @@ public sealed class RetentionExecutor(
 
     /// <summary>Why this one file cannot be removed now, or null with the file as it is on disk.</summary>
     private async Task<(string? Reason, UnixFileSnapshot File)> CheckRemovableAsync(RemovableVersion target,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, RetentionPreviewService.SharedOwners? shared = null)
     {
         if (string.IsNullOrWhiteSpace(target.Path)) return (RetentionPreviewReasons.MediaPathUnavailable, default);
         IReadOnlyList<string> roots;
@@ -598,7 +634,7 @@ public sealed class RetentionExecutor(
             var trackedItems = await database.EntryBindings.AsNoTracking().Select(binding => binding.JellyfinItemId)
                 .Concat(database.EpisodeBindings.AsNoTracking().Select(binding => binding.JellyfinItemId))
                 .ToListAsync(cancellationToken).ConfigureAwait(false);
-            if (preview.RemovalGuard(video, target.LibraryId, boundPaths.ToHashSet(StringComparer.Ordinal), trackedItems) is { } guard)
+            if (preview.RemovalGuard(video, target.LibraryId, boundPaths.ToHashSet(StringComparer.Ordinal), trackedItems, shared) is { } guard)
                 return (guard, observed);
         }
 

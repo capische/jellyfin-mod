@@ -287,14 +287,31 @@ public sealed record VersionKeepResult([property: JsonPropertyName("bindingId")]
 /// <param name="State">The title's file state afterwards: <c>onDisk</c>, or <c>none</c> when the last copy went.</param>
 /// <param name="Monitored">Whether the title is still monitored; removing the last copy stops monitoring.</param>
 /// <param name="Deleted">Whether the file was deleted for good; false while it waits in the quarantine.</param>
-/// <param name="Disk">With <c>deleteNow</c>: the disk downloads land on, read after the removal.</param>
 public sealed record VersionRemoveResult([property: JsonPropertyName("bindingId")] Guid BindingId,
     [property: JsonPropertyName("logicalBytesUnlinked")] long LogicalBytesUnlinked,
     [property: JsonPropertyName("physicalBytesReleased"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? PhysicalBytesReleased,
     [property: JsonPropertyName("state")] string State,
     [property: JsonPropertyName("monitored")] bool Monitored,
-    [property: JsonPropertyName("deleted")] bool Deleted = false,
-    [property: JsonPropertyName("disk")] DiskSpaceDto? Disk = null);
+    [property: JsonPropertyName("deleted")] bool Deleted = false);
+
+/// <summary>The files of one title to delete for good, as the Free Up Space page showed them.</summary>
+/// <param name="Files">The files, deleted in this order.</param>
+public sealed record VersionsDeleteRequest([property: JsonPropertyName("files")] IReadOnlyList<VersionToDelete>? Files);
+
+/// <summary>One file to delete.</summary>
+/// <param name="BindingId">The version's binding.</param>
+/// <param name="Confirmed">The file's <c>confirm</c> from <c>GET /DiskSpace/Titles</c>: another file bound there since is refused.</param>
+public sealed record VersionToDelete([property: JsonPropertyName("bindingId")] Guid BindingId,
+    [property: JsonPropertyName("confirm")] string? Confirmed);
+
+/// <summary>What deleting a title's files did.</summary>
+/// <param name="Files">The files removed, in order; one with <c>deleted: false</c> waits in the quarantine.</param>
+/// <param name="Reason">Why it stopped before the rest, or null. After <c>reclaimed_native_cleanup_failed</c> the last file was removed
+/// and waits in the quarantine, and Jellyfin still lists its item.</param>
+/// <param name="Disk">The disk downloads land on, read after it.</param>
+public sealed record VersionsDeleteResult([property: JsonPropertyName("files")] IReadOnlyList<VersionRemoveResult> Files,
+    [property: JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Reason,
+    [property: JsonPropertyName("disk")] DiskSpaceDto? Disk);
 
 /// <summary>Explicit stable file-state names; integer serialization is never exposed.</summary>
 public static class FileStates

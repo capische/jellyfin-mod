@@ -11,23 +11,28 @@ namespace JellyfinMod.Services;
 /// <summary>
 /// Reads how full the disk that downloads land on is (disk space): one <c>statvfs</c> and what the queue still has to fetch. The
 /// disk is the one that holds the download client's folder, which the movie and TV libraries share so that an import can
-/// hardlink; without a client, or when no library is on its disk, the fullest library disk.
+/// hardlink. Without a client, or when its folder or a library on its disk cannot be found (a mount that is gone), it is the fullest
+/// library disk, marked as not the downloads' own (<see cref="DiskSpaceDto.Downloads"/>): figures to show, never to decide with.
 /// </summary>
 public sealed class DiskSpaceReader(ModDbContext database, ILibraryManager library, UnixFileInspector files, ClientSnapshotCache snapshots)
 {
     /// <summary>The disk and its filesystem device, as a file's physical identity starts with it.</summary>
     public sealed record Disk(string Device, DiskSpaceDto Space);
 
-    /// <summary>Reads the disk, or null when no movie or TV library folder can be read.</summary>
-    public async Task<Disk?> ReadAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads the disk, or null when no movie or TV library folder can be read. For a user who sees part of the queue, only the libraries
+    /// <paramref name="sees"/> allows are named and only the downloads in <paramref name="grabs"/> are counted.
+    /// </summary>
+    public async Task<Disk?> ReadAsync(CancellationToken cancellationToken, Func<Guid, bool>? sees = null, IReadOnlySet<Guid>? grabs = null)
     {
-        var folders = new List<(string Library, string Device, long Free, long Total)>();
+        var folders = new List<(string? Library, string Device, long Free, long Total)>();
         foreach (var folder in library.GetVirtualFolders() ?? [])
         {
             if (folder.CollectionType is not (CollectionTypeOptions.movies or CollectionTypeOptions.tvshows)) continue;
             foreach (var location in folder.Locations ?? [])
                 if (files.TryGetDirectoryDevice(location, out _, out var device) && files.TryGetFreeSpace(location, out var free, out var total))
-                    folders.Add((folder.Name, device, (long)free, (long)total));
+                    folders.Add((sees is null || Guid.TryParse(folder.ItemId, out var id) && sees(id) ? folder.Name : null, device, (long)free,
+                        (long)total));
         }
 
         if (folders.Count == 0) return null;
@@ -36,32 +41,36 @@ public sealed class DiskSpaceReader(ModDbContext database, ILibraryManager libra
             ? await database.AcquisitionDownloadClients.AsNoTracking().Where(client => client.Id == clientId)
                 .Select(client => client.LocalDirectory).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
             : null;
-        var disk = downloads is not null && files.TryGetDirectoryDevice(downloads, out _, out var downloadDevice) &&
-            folders.Any(folder => folder.Device == downloadDevice)
-                ? folders.First(folder => folder.Device == downloadDevice)
-                : folders.MinBy(folder => folder.Free);
-        return new Disk(disk.Device, new DiskSpaceDto(disk.Total, disk.Free, await ToDownloadAsync(cancellationToken).ConfigureAwait(false),
-            folders.Where(folder => folder.Device == disk.Device).Select(folder => folder.Library).Distinct(StringComparer.Ordinal).ToArray()));
+        var known = downloads is not null && files.TryGetDirectoryDevice(downloads, out _, out var downloadDevice)
+            ? folders.FindIndex(folder => folder.Device == downloadDevice) : -1;
+        var disk = known >= 0 ? folders[known] : folders.MinBy(folder => folder.Free);
+        return new Disk(disk.Device, new DiskSpaceDto(disk.Total, disk.Free, await ToDownloadAsync(grabs, cancellationToken).ConfigureAwait(false),
+            folders.Where(folder => folder.Device == disk.Device).Select(folder => folder.Library).OfType<string>().Distinct(StringComparer.Ordinal)
+                .ToArray(), known >= 0));
     }
 
     /// <summary>
-    /// What the queue still has to fetch: the rest of each torrent that is not complete, by the latest client read (none is made
-    /// here), and the whole of a grab the client does not have yet.
+    /// What the queue still has to fetch, each grab once: the rest of its torrent by the latest client read (none is made here), or its
+    /// size less what its import last saw while no read says how large the torrent is (a grab just accepted, a magnet without its
+    /// metadata). One statement, so a grab that gets its import meanwhile is neither missed nor counted twice (Astra review, P2 6).
     /// </summary>
-    private async Task<long> ToDownloadAsync(CancellationToken cancellationToken)
+    private async Task<long> ToDownloadAsync(IReadOnlySet<Guid>? only, CancellationToken cancellationToken)
     {
-        var open = await database.ImportOperations.AsNoTracking()
-            .Where(operation => ImportStates.Open.Contains(operation.State) && operation.CompletedDownloadAt == null)
-            .Select(operation => new { operation.GrabId, operation.DownloadClientId, operation.InfoHash, operation.SizeBytes, operation.DownloadedBytes })
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        var held = await database.GrabOperations.AsNoTracking()
-            .Where(grab => grab.ActiveTarget != null && GrabStates.Unresolved.Contains(grab.State) &&
-                !database.ImportOperations.Any(operation => operation.GrabId == grab.Id))
-            .Select(grab => grab.Size).ToListAsync(cancellationToken).ConfigureAwait(false);
         // A pack has an import per episode and one torrent.
-        return held.Sum(size => size ?? 0) + open.DistinctBy(operation => operation.GrabId).Sum(operation =>
-            snapshots.Latest(operation.DownloadClientId)?.Find(operation.InfoHash) is { } torrent
+        var fetching = database.ImportOperations.Where(operation => ImportStates.Open.Contains(operation.State) && operation.CompletedDownloadAt == null);
+        var grabs = await database.GrabOperations.AsNoTracking()
+            .Where(grab => fetching.Any(operation => operation.GrabId == grab.Id) || grab.ActiveTarget != null &&
+                GrabStates.Active.Contains(grab.State) &&
+                !database.ImportOperations.Any(operation => operation.GrabId == grab.Id))
+            .Select(grab => new
+            {
+                grab.Id, grab.Size, Import = fetching.Where(operation => operation.GrabId == grab.Id).OrderBy(operation => operation.CreatedAt)
+                    .Select(operation => new { operation.DownloadClientId, operation.InfoHash, operation.SizeBytes, operation.DownloadedBytes })
+                    .FirstOrDefault()
+            }).ToListAsync(cancellationToken).ConfigureAwait(false);
+        return grabs.Where(grab => only?.Contains(grab.Id) != false).Sum(grab =>
+            grab.Import is { } import && snapshots.Latest(import.DownloadClientId)?.Find(import.InfoHash) is { SizeWhenDone: > 0 } torrent
                 ? torrent.LeftUntilDone
-                : Math.Max(0, (operation.SizeBytes ?? 0) - (operation.DownloadedBytes ?? 0)));
+                : Math.Max(0, (grab.Import?.SizeBytes is > 0 and var size ? size : grab.Size ?? 0) - (grab.Import?.DownloadedBytes ?? 0)));
     }
 }
