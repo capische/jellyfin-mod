@@ -615,11 +615,12 @@ public sealed class EntriesController(
     /// and every other version stay; removing the last copy leaves the title (or episode) Not downloaded and unmonitored.
     /// A refusal is a 409 whose <c>reason</c> names why: <c>version_kept</c>, <c>active_session</c>,
     /// <c>multi_part_unsupported</c>, <c>media_not_writable</c>, <c>shared_path_not_all_eligible</c>, and the storage and
-    /// identity reasons of the retention preview.
+    /// identity reasons of the retention preview. The file waits a week in the quarantine; with <c>deleteNow</c> (the Free Up Space
+    /// page; user, 2026-12-22) it is deleted for good at once, and the answer carries the disk as it is after it.
     /// </summary>
     [HttpPost("{id:guid}/Versions/{bindingId:guid}/Remove"), Authorize(Policy = Policies.RequiresElevation)]
-    public async Task<ActionResult<VersionRemoveResult>> RemoveVersion(Guid id, Guid bindingId,
-        [FromServices] RetentionExecutor executor, CancellationToken cancellationToken)
+    public async Task<ActionResult<VersionRemoveResult>> RemoveVersion(Guid id, Guid bindingId, [FromServices] RetentionExecutor executor,
+        CancellationToken cancellationToken, [FromQuery] bool deleteNow = false, [FromServices] DiskSpaceReader? disk = null)
     {
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
@@ -646,7 +647,7 @@ public sealed class EntriesController(
                 .Select(binding => (Guid?)binding.JellyfinItemId).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
         if (versionItemId is { } versionItem && !access.CanSeeVersion(user, versionItem)) return NotFound();
 
-        var result = await executor.RemoveVersionAsync(id, bindingId, cancellationToken).ConfigureAwait(false);
+        var result = await executor.RemoveVersionAsync(id, bindingId, deleteNow, cancellationToken).ConfigureAwait(false);
         if (result.Reason == RetentionExecutionReasons.BindingUnavailable && result.OperationId is null) return NotFound();
         if (result.State != RetentionOperationStates.Completed)
             return Conflict(new ProblemDetails
@@ -658,7 +659,21 @@ public sealed class EntriesController(
         var removed = await database.Entries.AsNoTracking().SingleAsync(candidate => candidate.Id == id, cancellationToken)
             .ConfigureAwait(false);
         return new VersionRemoveResult(bindingId, result.LogicalBytesUnlinked, result.PhysicalBytesReleased,
-            FileStates.ToWire(removed.State), removed.Monitored);
+            FileStates.ToWire(removed.State), removed.Monitored, result.Deleted,
+            deleteNow && disk is not null ? await ReadDiskAsync(disk).ConfigureAwait(false) : null);
+    }
+
+    /// <summary>The disk after a removal; the removal is done, so a read that fails is only left out of the answer.</summary>
+    private static async Task<DiskSpaceDto?> ReadDiskAsync(DiskSpaceReader disk)
+    {
+        try
+        {
+            return (await disk.ReadAsync(CancellationToken.None).ConfigureAwait(false))?.Space;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Stops keeping one file; it follows its title's retention again (PHASE10 Q3, Q4).</summary>

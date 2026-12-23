@@ -78,7 +78,7 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         Check(!File.Exists(old.Path) && File.Exists(remaining.Path), "Only the requested old file was removed");
     }
 
-    public static async Task RemoveDefaultAsync(World world, PluginHost host, HttpClient admin, string dbPath, Guid entryId,
+    public static async Task RemoveDefaultAsync(World world, PluginHost host, HttpClient admin, HttpClient ordinary, string dbPath, Guid entryId,
         CapturingLoggerProvider logs)
     {
         EntryBinding source;
@@ -128,8 +128,12 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         };
         try
         {
+            var heldBefore = Quarantined(source.MediaPath!).Length;
             using var response = await admin.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{source.Id}/Remove", null);
-            Check(response.IsSuccessStatusCode, "Remove This Version accepts the default copy: " + await response.Content.ReadAsStringAsync());
+            var body = await response.Content.ReadAsStringAsync();
+            Check(response.IsSuccessStatusCode, "Remove This Version accepts the default copy: " + body);
+            Check(body.Contains("\"deleted\":false", StringComparison.Ordinal) && Quarantined(source.MediaPath!).Length == heldBefore + 1,
+                $"A plain removal waits in the quarantine ({heldBefore} held before, {Quarantined(source.MediaPath!).Length} now): {body}");
             world.Native.ItemRetrieved = null;
             world.Native.UserDataReading = null;
             scenario.Verify();
@@ -187,10 +191,22 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         }
 
         // Once the write works again the same removal copies the failed user too and goes ahead.
-        using (var response = await admin.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{survivor.Id}/Remove", null))
+        // Asked to delete at once (user, 2026-12-22), by an administrator only: this file is gone for good, and the copy removed before it
+        // still waits in the quarantine.
+        using (var refused = await ordinary.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{survivor.Id}/Remove?deleteNow=true", null))
+            Check(refused.StatusCode == System.Net.HttpStatusCode.Forbidden && File.Exists(survivor.MediaPath), "An ordinary user cannot delete a file at once");
+        // Its download still holds the file through a hardlink, so nothing is freed.
+        Check(new UnixFileInspector().TryInspect(survivor.MediaPath!, out var survivorFile) && survivorFile.HardlinkCount > 1, "The survivor is a hardlinked import");
+        var heldEntries = Quarantined(null, survivor.MediaPath!);
+        using (var response = await admin.PostAsync($"/JellyfinMod/Entries/{entryId}/Versions/{survivor.Id}/Remove?deleteNow=true", null))
         {
+            var body = await response.Content.ReadAsStringAsync();
             Check(response.IsSuccessStatusCode && !File.Exists(survivor.MediaPath) && File.Exists(last.MediaPath),
-                "The retried removal removes the version and keeps the survivor: " + await response.Content.ReadAsStringAsync());
+                "The retried removal removes the version and keeps the survivor: " + body);
+            Check(body.Contains("\"deleted\":true", StringComparison.Ordinal) &&
+                body.Contains("\"physicalBytesReleased\":0,", StringComparison.Ordinal) && body.Contains("\"freeBytes\":", StringComparison.Ordinal) &&
+                Quarantined(null, survivor.MediaPath!).SequenceEqual(heldEntries),
+                "deleteNow deletes only this removal's file and answers with the disk: " + body);
             var retried = host.Service<IUserDataManager>().GetUserData(world.Admin,
                 world.Native.Items.Single(item => item.Id == last.JellyfinItemId))!;
             Check(retried.Played && retried.IsFavorite, "The retry puts the failed user's data on the survivor");
@@ -292,6 +308,20 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
             world.Native.UserDataSaving = null;
             world.Native.ItemRetrieved = null;
         }
+    }
+
+    private static string[] Quarantined(string mediaPath) => Quarantined(Path.GetFileName(mediaPath), mediaPath);
+
+    /// <summary>The entries of the quarantine of the library folder that holds the file, those of one file name or all.</summary>
+    private static string[] Quarantined(string? name, string mediaPath)
+    {
+        for (var folder = Path.GetDirectoryName(mediaPath); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            var quarantine = Path.Combine(folder, UnixFileInspector.QuarantineFolderName);
+            if (Directory.Exists(quarantine)) return Directory.GetFiles(quarantine, name is null ? "*" : "*-" + name).Order(StringComparer.Ordinal).ToArray();
+        }
+
+        return [];
     }
 
     private static void Check(bool condition, string message)
