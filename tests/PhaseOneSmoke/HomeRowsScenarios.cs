@@ -8,7 +8,9 @@ using JellyfinMod;
 using JellyfinMod.Api;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Ratings;
 using MediaBrowser.Common.Api;
+using MediaBrowser.Controller;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Movies;
@@ -18,6 +20,7 @@ using MediaBrowser.Controller.TV;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Globalization;
 using MediaBrowser.Model.Querying;
+using MediaBrowser.Model.System;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -73,8 +76,10 @@ internal static class HomeRowsScenarios
         });
         // Next Up in its own order, paged as Jellyfin pages it, each read noted.
         var nextUpReads = new List<(int Start, int? Limit)>();
+        var nextUpTakes = TimeSpan.Zero;
         QueryResult<BaseItem> ReadNextUp(NextUpQuery query)
         {
+            Thread.Sleep(nextUpTakes);
             nextUpReads.Add((query.StartIndex ?? 0, query.Limit));
             return new QueryResult<BaseItem>(nextUp.Where(item => Visible(item, query.User)).Skip(query.StartIndex ?? 0)
                 .Take(query.Limit ?? int.MaxValue).ToList());
@@ -97,6 +102,7 @@ internal static class HomeRowsScenarios
         var users = Stub<IUserManager>.Create((method, args) => method.Name switch
         {
             "GetUserById" => (Guid)args![0]! == viewer.Id ? viewer : null,
+            "GetUserDto" => new UserDto { Id = ((User)args![0]!).Id, Name = ((User)args[0]!).Username },
             _ => null
         });
         var userData = Stub<IUserDataManager>.Create((method, args) => method.Name switch
@@ -117,6 +123,7 @@ internal static class HomeRowsScenarios
         };
         var dto = Stub<IDtoService>.Create((method, args) => method.Name switch
         {
+            "GetBaseItemDto" => new BaseItemDto { Id = ((BaseItem)args![0]!).Id, Name = ((BaseItem)args[0]!).Name },
             "GetBaseItemDtos" => ((IReadOnlyList<BaseItem>)args![0]!).Select(item => Dto(item, args[2] as User)).ToList(),
             _ => null
         });
@@ -146,6 +153,11 @@ internal static class HomeRowsScenarios
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
         builder.Services.AddTransient<HomeRowsBuilder>();
         builder.Services.AddSingleton<HomeRowsCache>();
+        builder.Services.AddSingleton(Stub<ISystemManager>.Create((method, _) => method.Name == "GetSystemInfo"
+            ? new SystemInfo { ServerName = "home", Version = "12.4.0" }
+            : new PublicSystemInfo { ServerName = "home", Version = "12.4.0" }));
+        builder.Services.AddTransient<HostRatingsReader>();
+        builder.Services.AddTransient(provider => new RatingsStore(provider.GetRequiredService<ModDbContext>(), provider.GetRequiredService<HostRatingsReader>(), TimeProvider.System));
         builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         await using var app = builder.Build();
         app.UseAuthentication();
@@ -306,8 +318,53 @@ internal static class HomeRowsScenarios
         nextUp.RemoveRange(30, nextUp.Count - 30);
         row = await ReadRow();
         Assert(row.Length == 30 && nextUpReads.SequenceEqual([(0, 48)]), $"A feed that ends in the first read is read once: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
+
+        // The first screen (ip.23): each row in it is what its own request answers, from the same kept answer; a library the user cannot
+        // read and a blocked title stay out of it; a row that is not ready is left out, and its own request then finds it built.
+        async Task<(HttpStatusCode Status, JsonElement Body, string Timing)> ReadFirst(string query, bool signedIn = true)
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(address) };
+            if (signedIn) client.DefaultRequestHeaders.Add("X-Smoke-User", viewer.Id.ToString());
+            using var response = await client.GetAsync("/JellyfinMod/Home/FirstScreen?" + query);
+            var body = await response.Content.ReadAsStringAsync();
+            return (response.StatusCode, response.IsSuccessStatusCode ? JsonDocument.Parse(body).RootElement.Clone() : default,
+                response.Headers.TryGetValues("Server-Timing", out var values) ? string.Join(", ", values) : "");
+        }
+
+        var firstQuery = continuePath[(continuePath.IndexOf('?') + 1)..] + $"&latest=true&libraryIds={movies.Id:N},{shows.Id:N},{hidden.Id:N}";
+        notices.Added(older);
+        var screen = await ReadFirst(firstQuery);
+        Assert(screen.Status == HttpStatusCode.OK && screen.Timing.Contains("continue;desc=miss", StringComparison.Ordinal), $"The first screen builds a dropped row: {screen.Status} {screen.Timing}");
+        watching = await Read(continuePath);
+        Assert(timing.Contains("cache;desc=hit", StringComparison.Ordinal) &&
+            screen.Body.GetProperty("continueWatching").GetProperty("Items").EnumerateArray().Select(item => item.GetRawText()).SequenceEqual(watching.Select(item => item.GetRawText())),
+            $"The first screen's Continue Watching is the row's own answer, kept for it: {timing}");
+        starting = await Read(startPath);
+        var startingFirst = screen.Body.GetProperty("startWatching").GetProperty("Items").EnumerateArray().ToArray();
+        Assert(timing.Contains("cache;desc=hit", StringComparison.Ordinal) && startingFirst.Select(item => item.GetRawText()).SequenceEqual(starting.Select(item => item.GetRawText())) &&
+            !startingFirst.Select(IdOf).Any(id => id == private_.Id || id == added.Id || id == resumed.Id),
+            $"The first screen's Start Watching is the row's own answer, without what the user may not see: {string.Join(",", startingFirst.Select(IdOf))} ({timing})");
+        Assert(IdOf(screen.Body.GetProperty("user")) == viewer.Id &&
+            screen.Body.GetProperty("views").GetProperty("Items").EnumerateArray().Select(IdOf).SequenceEqual([grouped.Id, shows.Id]) &&
+            screen.Body.GetProperty("publicInfo").GetProperty("ServerName").GetString() == "home" && screen.Body.GetProperty("ratingsDefaults").GetProperty("enabled").ValueKind is JsonValueKind.True or JsonValueKind.False,
+            $"The first screen holds the caller, their views, the server and the ratings defaults: {screen.Body}");
+        screen = await ReadFirst(firstQuery);
+        Assert(screen.Timing.Contains("continue;desc=hit", StringComparison.Ordinal) && screen.Timing.Contains("start;desc=hit", StringComparison.Ordinal), $"A second first screen reads both rows from memory: {screen.Timing}");
+        screen = await ReadFirst(firstQuery.Replace("latest=true", "latest=false", StringComparison.Ordinal));
+        Assert(!screen.Body.TryGetProperty("startWatching", out _) && !screen.Body.TryGetProperty("newReleases", out _), $"Without the Latest section its rows are not read: {screen.Body}");
+        nextUpTakes = TimeSpan.FromSeconds(1);
+        nextUpReads.Clear();
+        notices.Progress(viewer, inProgress[0]);
+        var slow = System.Diagnostics.Stopwatch.StartNew();
+        screen = await ReadFirst(firstQuery);
+        Assert(screen.Status == HttpStatusCode.OK && slow.ElapsedMilliseconds < 1000 && !screen.Body.TryGetProperty("continueWatching", out _) && screen.Body.TryGetProperty("startWatching", out _),
+            $"A row that is not ready is left out and the rest answers in time: {slow.ElapsedMilliseconds} ms, {screen.Timing}");
+        await Read(continuePath);
+        Assert(timing.Contains("cache;desc=hit", StringComparison.Ordinal) && nextUpReads.SequenceEqual([(0, 48)]), $"The row left out was still built, once, for its own request: {timing}");
+        Assert((await ReadFirst(firstQuery, false)).Status == HttpStatusCode.Unauthorized, "An anonymous first screen gets 401");
+        Assert((await ReadFirst("nextUpDateCutoff=yesterday")).Status == HttpStatusCode.BadRequest && (await ReadFirst("libraryIds=x")).Status == HttpStatusCode.BadRequest, "A cutoff or library id that is not one gets 400");
         await app.StopAsync();
-        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice), grouped library views, and Next Up read on past its placeholders");
+        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice), grouped library views, Next Up read on past its placeholders, and the first screen's one answer (ip.23)");
     }
 
     private static void Assert(bool condition, string message)

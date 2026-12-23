@@ -1,5 +1,7 @@
 using System.Text.Json.Serialization;
 using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Querying;
+using MediaBrowser.Model.System;
 
 namespace JellyfinMod.Api.Contracts;
 
@@ -60,3 +62,37 @@ public sealed record UpcomingEpisode(
     [property: JsonPropertyName("episodeNumber")] int EpisodeNumber,
     [property: JsonPropertyName("title")] string? Title,
     [property: JsonPropertyName("airDate")] string AirDate);
+
+/// <summary>Home's first screen in one answer (ip.23): each part as its own request answers it, one that was not ready left out.</summary>
+public sealed record FirstScreenResult
+{
+    /// <summary><c>/System/Info/Public</c>.</summary>
+    [JsonPropertyName("publicInfo")] public PublicSystemInfo? PublicInfo { get; init; }
+
+    /// <summary><c>/System/Info</c>.</summary>
+    [JsonPropertyName("systemInfo")] public SystemInfo? SystemInfo { get; init; }
+
+    /// <summary><c>/Users/{id}</c> of the caller.</summary>
+    [JsonPropertyName("user")] public UserDto? User { get; init; }
+
+    /// <summary><c>/UserViews</c>.</summary>
+    [JsonPropertyName("views")] public QueryResult<BaseItemDto>? Views { get; init; }
+
+    /// <summary><c>Home/ContinueWatching</c>.</summary>
+    [JsonPropertyName("continueWatching")] public object? ContinueWatching { get; init; }
+
+    /// <summary><c>Home/StartWatching</c>.</summary>
+    [JsonPropertyName("startWatching")] public object? StartWatching { get; init; }
+
+    /// <summary><c>Home/NewReleases?limit=0&amp;upcoming=true</c>.</summary>
+    [JsonPropertyName("newReleases")] public object? NewReleases { get; init; }
+
+    /// <summary><c>Ratings/Defaults</c>.</summary>
+    [JsonPropertyName("ratingsDefaults")] public RatingsDefaultsDto? RatingsDefaults { get; init; }
+
+    /// <summary>The hero's ratings.</summary>
+    [JsonPropertyName("ratings")] public FirstScreenRatings? Ratings { get; init; }
+}
+
+/// <summary>One title's <c>Ratings/Items/{id}</c>.</summary>
+public sealed record FirstScreenRatings([property: JsonPropertyName("itemId")] Guid ItemId, [property: JsonPropertyName("answer")] ItemRatingsDto Answer);

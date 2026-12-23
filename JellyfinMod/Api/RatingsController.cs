@@ -163,9 +163,11 @@ public sealed class RatingsController(
     {
         if (!readiness.IsReady) return StatusCode(503);
         if (access.GetUser(User) is null) return Unauthorized();
-        var settings = await ratings.ReadSettingsAsync(cancellationToken);
-        return new RatingsDefaultsDto(settings.Enabled, RatingSources.ParseList(settings.DefaultSources), RatingSources.Known, settings.RefreshDays);
+        return Defaults(await ratings.ReadSettingsAsync(cancellationToken));
     }
+
+    internal static RatingsDefaultsDto Defaults(RatingsSettings settings) =>
+        new(settings.Enabled, RatingSources.ParseList(settings.DefaultSources), RatingSources.Known, settings.RefreshDays);
 
     /// <summary>A native movie's or series' ratings, with or without a catalog entry; 404 for an item the user cannot see.</summary>
     [HttpGet("Ratings/Items/{itemId:guid}")]
@@ -174,9 +176,16 @@ public sealed class RatingsController(
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
+        return await ItemRatingsAsync(user, itemId, library, access, database, ratings, cancellationToken) is { } answer ? answer : NotFound();
+    }
+
+    /// <summary>One title's ratings as the user may read them, null when they cannot see it; Home's first screen reads its hero's so too.</summary>
+    internal static async Task<ItemRatingsDto?> ItemRatingsAsync(Jellyfin.Database.Implementations.Entities.User user, Guid itemId,
+        ILibraryManager library, LibraryAccess access, ModDbContext database, RatingsStore ratings, CancellationToken cancellationToken)
+    {
         // The host's own visibility check: a hidden item answers exactly like a missing one.
         var item = library.GetItemById<BaseItem>(itemId, user);
-        if (item is null) return NotFound();
+        if (item is null) return null;
         if (item is not (Movie or Series)) return new ItemRatingsDto(null, []);
         var ids = new[] { item.Id, access.MainVersionOf(item.Id) ?? item.Id }.Distinct().ToArray();
         // A file-less title's placeholder item is bound to nothing: it finds its entry by its TMDB id, as the entry lookup does.
