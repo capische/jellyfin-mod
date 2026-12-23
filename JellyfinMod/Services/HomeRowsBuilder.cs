@@ -27,12 +27,22 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
     /// <summary>How many of the user's most recently played episodes one read takes to date every Next Up show (as the web did).</summary>
     private const int RecentEpisodes = 100;
 
+    /// <summary>
+    /// Continue Watching's cards: the 24 most recent of the user's watch activity (the user, 2026-12-10). Each feed is read this deep,
+    /// so the cap drops the oldest activity rather than a whole feed's tail: before, Resume was read 12 deep, and a 13th in-progress
+    /// title never reached the merge however recently it was played.
+    /// </summary>
+    private const int ContinueCards = 24;
+
     private static readonly ImageType[] ImageTypes = [ImageType.Primary, ImageType.Backdrop, ImageType.Thumb];
 
     /// <summary>
-    /// Resume (12, video, newest played first, placeholders left out) and Next Up (24, the user's Next Up cutoff and rewatching,
-    /// placeholders kept), merged: a resumed item wins, then newest first, a resumed item by when it was last played, a Next Up
-    /// episode by when the user last played any episode of its show, each falling back to when the item was added; the first 24.
+    /// Resume (24, video, newest played first, placeholders left out) and Next Up (48, and on when placeholders took too many places;
+    /// the user's Next Up cutoff and rewatching, placeholders kept), merged: a resumed item wins, then newest first by the user's
+    /// latest watch activity (the user, 2026-12-10: finish episode 5 and episode 6 comes first), a resumed item by when it was last played, a Next Up episode by when the user last
+    /// played any episode of its show, each falling back to when the item was added; the first 24 cards with a file. A placeholder
+    /// next episode is kept where it sorts but not counted, since the row leaves out a show's placeholder when New Releases shows that
+    /// show (D284 narrowed, 2026-11-28), and one it keeps is drawn beside the 24.
     /// </summary>
     public HomeAnswer ContinueWatching(User user, bool resume, bool nextUp, DateTime? nextUpDateCutoff, bool rewatching)
     {
@@ -117,9 +127,17 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             return Later(show, played) ?? Created(item);
         }
 
-        // Stable, newest first, a missing date last (the web's sort).
-        var kept = order.Select(item => (Item: item, Key: SortKey(item))).OrderByDescending(pair => pair.Key ?? DateTime.MinValue)
-            .Select(pair => pair.Item).Take(24).ToList();
+        // Stable, newest first, a missing date last (the web's sort). Placeholders ride along uncounted (see above).
+        var kept = new List<BaseItem>();
+        var cards = 0;
+        foreach (var item in order.Select(item => (Item: item, Key: SortKey(item))).OrderByDescending(pair => pair.Key ?? DateTime.MinValue)
+                     .Select(pair => pair.Item))
+        {
+            if (cards == ContinueCards) break;
+            kept.Add(item);
+            if (IsOnDisk(item)) cards++;
+        }
+
         var items = dto.GetBaseItemDtos(kept, options, user);
         timing.Mark("cards");
         return new HomeAnswer(new QueryResult<BaseItemDto>(items), timing.Header());
@@ -247,20 +265,33 @@ public sealed class HomeRowsBuilder(ILibraryManager library, ITVSeriesManager tv
             .Where(item => item is Folder && !excluded.Contains(item.Id)).Select(item => item.Id).ToArray();
         return library.GetItemsResult(new InternalItemsQuery(user)
         {
-            OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], IsResumable = true, Limit = 12, Recursive = true,
+            OrderBy = [(ItemSortBy.DatePlayed, SortOrder.Descending)], IsResumable = true, Limit = ContinueCards, Recursive = true,
             DtoOptions = options, MediaTypes = [MediaType.Video], IsVirtualItem = false, CollapseBoxSetItems = false,
             IncludeOwnedItems = true, EnableTotalRecordCount = false, AncestorIds = ancestors
         }).Items.Where(item => !IsPlaceholder(item)).ToList();
     }
 
-    /// <summary>TvShowsController.GetNextUp as jfmodPlaceholders=true asks it: placeholders kept for display.</summary>
-    private IReadOnlyList<BaseItem> NextUp(User user, bool nextUp, DateTime? cutoff, bool rewatching, DtoOptions options) => nextUp
-        ? tv.GetNextUp(new NextUpQuery
+    /// <summary>
+    /// TvShowsController.GetNextUp as jfmodPlaceholders=true asks it: placeholders kept for display. Read twice the row's depth, so
+    /// placeholder next episodes the row may leave out do not take the places of shows with a file. Only when they still took too many
+    /// and the feed has more, the rest is read once, for its shows with a file (the web's <c>readNextUp</c>).
+    /// </summary>
+    private IReadOnlyList<BaseItem> NextUp(User user, bool nextUp, DateTime? cutoff, bool rewatching, DtoOptions options)
+    {
+        if (!nextUp) return [];
+        const int Depth = ContinueCards * 2;
+        IReadOnlyList<BaseItem> Read(int startIndex, int? limit) => tv.GetNextUp(new NextUpQuery
         {
-            User = user, Limit = 24, EnableTotalRecordCount = false, NextUpDateCutoff = cutoff ?? DateTime.MinValue,
+            User = user, StartIndex = startIndex, Limit = limit, EnableTotalRecordCount = false, NextUpDateCutoff = cutoff ?? DateTime.MinValue,
             EnableResumable = false, EnableRewatching = rewatching
-        }, options).Items
-        : [];
+        }, options).Items;
+        var first = Read(0, Depth);
+        var left = ContinueCards - first.Count(IsOnDisk);
+        return first.Count < Depth || left <= 0 ? first : [.. first, .. Read(Depth, null).Where(IsOnDisk).Take(left)];
+    }
+
+    /// <summary>The web leaves out any placeholder card it is told to (IsPlaceHolder), so any one takes no card's place.</summary>
+    private static bool IsOnDisk(BaseItem item) => item is not Video { IsPlaceHolder: true };
 
     /// <summary>The value and how long it took, in milliseconds.</summary>
     private static (T Value, long Milliseconds) Timed<T>(Func<T> read)

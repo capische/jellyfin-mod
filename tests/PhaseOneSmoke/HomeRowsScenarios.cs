@@ -71,8 +71,17 @@ internal static class HomeRowsScenarios
                 .Take(query.Limit ?? int.MaxValue).ToList(),
             _ => null
         });
+        // Next Up in its own order, paged as Jellyfin pages it, each read noted.
+        var nextUpReads = new List<(int Start, int? Limit)>();
+        QueryResult<BaseItem> ReadNextUp(NextUpQuery query)
+        {
+            nextUpReads.Add((query.StartIndex ?? 0, query.Limit));
+            return new QueryResult<BaseItem>(nextUp.Where(item => Visible(item, query.User)).Skip(query.StartIndex ?? 0)
+                .Take(query.Limit ?? int.MaxValue).ToList());
+        }
+
         var tv = Stub<ITVSeriesManager>.Create((method, args) => method.Name == "GetNextUp" && args?[0] is NextUpQuery query
-            ? new QueryResult<BaseItem>(nextUp.Where(item => Visible(item, query.User)).ToList())
+            ? ReadNextUp(query)
             : null);
         // Latest: the library's items, newest added first, as the user may see them; one item per group.
         // The user groups the movie library into a Movies view (Jellyfin's GroupedFolders): /UserViews lists the view, whose Latest
@@ -250,8 +259,55 @@ internal static class HomeRowsScenarios
         // A grouped view is the user's own: Start Watching reads it as the web's Latest read did.
         starting = await Read($"/JellyfinMod/Home/StartWatching?libraryIds={grouped.Id:N}");
         Assert(starting.Select(IdOf).SequenceEqual([older.Id]), $"A library grouped into a view keeps its titles in Start Watching: {string.Join(",", starting.Select(IdOf))}");
+
+        // More titles in progress than the row holds: the 24 played last are its cards, newest first, and the show's placeholder next
+        // episode, played later than all of them, is there without taking a card's place (the user, 2026-12-10).
+        var inProgress = Enumerable.Range(0, 30).Select(index => MakeMovie($"JellyfinMod Home Progress {index}", movies.Id, 100, 9400 + index)).ToList();
+        foreach (var (movie, index) in inProgress.Select((movie, index) => (movie, index)))
+            data[(viewer.Id, movie.Id)] = new UserItemData { Key = "p" + index, PlaybackPositionTicks = 100, LastPlayedDate = now.AddHours(-10 - index) };
+        notices.Progress(viewer, inProgress[0]);
+        watching = await Read(continuePath);
+        Assert(watching.Select(IdOf).SequenceEqual(inProgress.Take(24).Select(movie => movie.Id).Prepend(second.Id)),
+            $"Continue Watching is the 24 titles played last, a placeholder beside them: {watching.Length} cards");
+
+        // Placeholder next episodes past what the first Next Up read leaves room for: 25 of the first 48 shows have no file, and the
+        // 24th show with one is the 49th. The row still has its 24 cards with a file, and the placeholders of the first read.
+        foreach (var movie in inProgress) data.Remove((viewer.Id, movie.Id));
+        nextUp.Clear();
+        List<Episode> NextShows(int from, int count, bool placeholder) => Enumerable.Range(from, count).Select(index =>
+        {
+            var series = new Series { Id = Guid.NewGuid(), Name = $"JellyfinMod Home Next {index}", DateCreated = now.AddDays(-40) };
+            var watched = new Episode { Id = Guid.NewGuid(), Name = "Watched", SeriesId = series.Id, ParentIndexNumber = 1, IndexNumber = 1, Path = $"/media/next{index}/S01E01.mkv" };
+            var next = new Episode { Id = Guid.NewGuid(), Name = "Next", SeriesId = series.Id, ParentIndexNumber = 1, IndexNumber = 2, IsPlaceHolder = placeholder, Path = $"/media/next{index}/S01E02.mkv" };
+            foreach (var item in new BaseItem[] { series, watched, next }) items[item.Id] = item;
+            data[(viewer.Id, watched.Id)] = new UserItemData { Key = "n" + index, Played = true, LastPlayedDate = now.AddMinutes(-index) };
+            nextUp.Add(next);
+            return next;
+        }).ToList();
+        async Task<Guid[]> ReadRow()
+        {
+            nextUpReads.Clear();
+            notices.Progress(viewer, inProgress[0]);
+            return (await Read(continuePath)).Select(IdOf).ToArray();
+        }
+
+        var withoutFile = NextShows(0, 25, true);
+        var withFile = NextShows(25, 24, false);
+        // More shows with no file after that one: the rest is read only for shows with one.
+        NextShows(49, 10, true);
+        var row = await ReadRow();
+        Assert(row.SequenceEqual(withoutFile.Concat(withFile).Select(item => item.Id)) && nextUpReads.SequenceEqual([(0, 48), (48, null)]),
+            $"The 24th show with a file, the 49th of Next Up, is in Continue Watching: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
+        // One placeholder less leaves room for 24: one read, as ever; and one read when the feed has no more.
+        nextUp.Remove(withoutFile[0]);
+        row = await ReadRow();
+        Assert(row.Count(id => withFile.Any(item => item.Id == id)) == 24 && nextUpReads.SequenceEqual([(0, 48)]),
+            $"A first read that holds 24 shows with a file is the only one: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
+        nextUp.RemoveRange(30, nextUp.Count - 30);
+        row = await ReadRow();
+        Assert(row.Length == 30 && nextUpReads.SequenceEqual([(0, 48)]), $"A feed that ends in the first read is read once: {row.Length} cards, reads {string.Join(" ", nextUpReads)}");
         await app.StopAsync();
-        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice) and grouped library views");
+        Console.WriteLine("PASS: Home Continue Watching and Start Watching (nr.t5) over authenticated HTTP: merge and order, readable libraries only, files only, one per series, and the per-user cache (hits, a progress report, a new file, a blocked tag with no notice), grouped library views, and Next Up read on past its placeholders");
     }
 
     private static void Assert(bool condition, string message)
