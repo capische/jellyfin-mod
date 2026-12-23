@@ -48,8 +48,11 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
 
         // Only files on this disk; one that is not there now frees nothing and is no row.
         var held = new List<Held>();
+        var elsewhere = new HashSet<(Guid, int?)>();
         foreach (var file in bound.Where(file => readable.Contains(file.EntryId)))
-            if (files.TryInspect(file.Path, out var found) && found.PhysicalIdentity.StartsWith(disk.Device + ":", StringComparison.Ordinal))
+            if (!files.TryInspect(file.Path, out var found)) continue;
+            else if (!found.PhysicalIdentity.StartsWith(disk.Device + ":", StringComparison.Ordinal)) elsewhere.Add((file.EntryId, file.Season));
+            else
                 held.Add(new Held(file, found, keeps[file.EntryId].Any(keep => keep.MediaPath == file.Path || keep.MediaPath == found.CanonicalPath ||
                     keep.PhysicalIdentity == found.PhysicalIdentity)));
 
@@ -88,7 +91,7 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                 played.GroupBy(play => play.Play.UserId)
                     .Where(own => own.Where(play => play.Play.Played).Select(play => play.Target).Distinct().Count() < targets)
                     .Select(own => names.GetValueOrDefault(own.Key)).OfType<string>().Order(StringComparer.OrdinalIgnoreCase).ToArray(),
-                group.Any(file => seeding.Contains(file.File.PhysicalIdentity)),
+                group.Any(file => seeding.Contains(file.File.PhysicalIdentity)), elsewhere.Contains(group.Key),
                 group.OrderBy(file => file.Bound.Episode).ThenBy(file => file.Bound.Path, StringComparer.Ordinal)
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
                         group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,

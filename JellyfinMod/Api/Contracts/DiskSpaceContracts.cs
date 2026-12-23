@@ -39,6 +39,7 @@ public sealed record DiskSpaceFileDto(
 /// <param name="AddedAt">When its newest file was added.</param>
 /// <param name="NotFinishedBy">The users who started it and have some of it left.</param>
 /// <param name="Seeding">Whether a linked file is still seeding.</param>
+/// <param name="Elsewhere">Whether it also has files on another disk, which are not listed.</param>
 /// <param name="Files">Its files.</param>
 public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("entryId")] Guid EntryId,
@@ -53,6 +54,7 @@ public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("addedAt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] DateTime? AddedAt,
     [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
     [property: JsonPropertyName("seeding")] bool Seeding,
+    [property: JsonPropertyName("elsewhere")] bool Elsewhere,
     [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
 
 /// <summary>The response of <c>GET /JellyfinMod/DiskSpace/Titles</c>.</summary>
