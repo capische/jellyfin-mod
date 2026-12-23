@@ -145,6 +145,9 @@ public sealed record HistoryDto([property: JsonPropertyName("id")] Guid Id,
     }
 }
 
+/// <summary>A Jellyfin title's entry with everything its page draws, null when the user has none for it (ip.23).</summary>
+public sealed record TitleResult([property: JsonPropertyName("entry"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] EntryDetail? Entry);
+
 /// <summary>One correctly paginated entry query.</summary>
 public sealed record EntriesResult([property: JsonPropertyName("items")] IReadOnlyList<EntryDto> Items,
     [property: JsonPropertyName("totalRecordCount")] int TotalRecordCount);
