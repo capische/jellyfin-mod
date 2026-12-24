@@ -1369,7 +1369,7 @@ internal static class ApiSmoke
         await VerifyDiscoveryBudgetAsync(client, http, user);
         await VerifyDiscoverTitleAsync(client, http, user, dbPath);
         await VerifyContractHygieneAsync(client, dbPath, user, libraryFolder.Id, tvLibrary.Id);
-        await VerifyBoundCopyPreferenceAsync(client, dbPath, libraryFolder, secondLibrary, raceLibrary, nativeById);
+        await VerifyBoundCopyPreferenceAsync(client, dbPath, user, libraryFolder, secondLibrary, raceLibrary, nativeById);
         // P1.FU24 (user, 2026-10-15: "should be enabled by default"): every TV library lists its placeholder switch on, with no
         // setting saved; only administrators read or change it; a library with no folder that can be written writes nothing.
         {
@@ -1497,7 +1497,7 @@ internal static class ApiSmoke
     }
 
     /// <summary>P1.P10: global Browse shows the native copy that carries the bound entry.</summary>
-    private static async Task VerifyBoundCopyPreferenceAsync(HttpClient client, string dbPath,
+    private static async Task VerifyBoundCopyPreferenceAsync(HttpClient client, string dbPath, User user,
         EmptyMovieLibrary first, EmptyMovieLibrary second, EmptyMovieLibrary third, Dictionary<Guid, BaseItem> nativeById)
     {
         var unbound = new MediaBrowser.Controller.Entities.Movies.Movie
@@ -1540,6 +1540,25 @@ internal static class ApiSmoke
             Guid.Parse(shared[0].GetProperty("nativeItem").GetProperty("Id").GetString()!) == bound.Id &&
             Guid.Parse(shared[0].GetProperty("entry").GetProperty("id").GetString()!) == entry.Id,
             "Global Browse shows the bound copy of a title held in two libraries, with its entry");
+
+        // The bound copy moves to another library the user can read: the entry's own library decides, by what it recorded, and the
+        // title's one answer refuses whatever the detail refuses (ip.23, review 10 P1).
+        foreach (var (tags, readable) in new[] { ("[]", true), ("[\"moved-tag\"]", false) })
+        {
+            await using (var database = new ModDbContext(dbPath))
+                await database.Entries.Where(row => row.Id == entry.Id).ExecuteUpdateAsync(set => set.SetProperty(row => row.NativeTagsJson, tags));
+            first.Items = [unbound, bound];
+            second.Items = [];
+            user.SetPreference(PreferenceKind.BlockedTags, ["moved-tag"]);
+            using var detail = await client.GetAsync($"/JellyfinMod/Entries/{entry.Id}");
+            using var title = await client.GetAsync($"/JellyfinMod/Title/{bound.Id}");
+            using var titleJson = JsonDocument.Parse(await title.Content.ReadAsStringAsync());
+            Assert(detail.StatusCode == (readable ? HttpStatusCode.OK : HttpStatusCode.NotFound) && title.IsSuccessStatusCode &&
+                titleJson.RootElement.GetProperty("entry").ValueKind == (readable ? JsonValueKind.Object : JsonValueKind.Null),
+                $"A title's one answer refuses what the entry's detail refuses, its item in another library (readable: {readable})");
+        }
+
+        user.SetPreference(PreferenceKind.BlockedTags, []);
         first.Items = firstItems;
         second.Items = secondItems;
         third.Items = thirdItems;

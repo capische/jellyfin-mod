@@ -304,8 +304,7 @@ public sealed class EntriesController(
         if (user is null) return Unauthorized();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(e => e.Id == id, cancellationToken);
         // Exactly who may read the entry detail (GET Entries/{id}).
-        if (entry is null || !access.CanRead(user, entry) &&
-            !(!access.IsLiveLibrary(entry.TargetLibraryId) && await IsAdministratorAsync())) return NotFound();
+        if (entry is null || !await CanOpenAsync(user, entry)) return NotFound();
         if (entry.MediaType != "series" || entry.TargetLibraryId is null || await EpisodeListCurrentAsync(id, cancellationToken))
             return await BuildDetail(entry, cancellationToken);
 
@@ -391,11 +390,16 @@ public sealed class EntriesController(
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(e => e.Id == id, cancellationToken);
-        // Administrators can open an entry whose library was removed, so they can Refresh or Remove it (P2.R7).
-        if (entry is null || !access.CanRead(user, entry) &&
-            !(!access.IsLiveLibrary(entry.TargetLibraryId) && await IsAdministratorAsync())) return NotFound();
+        if (entry is null || !await CanOpenAsync(user, entry)) return NotFound();
         return await BuildDetail(entry, cancellationToken);
     }
+
+    /// <summary>
+    /// Who may read an entry's detail, by its own library: a list, which looks in every library, can hold an entry whose item has moved
+    /// to another. Administrators can open an entry whose library was removed, so they can Refresh or Remove it (P2.R7).
+    /// </summary>
+    private async Task<bool> CanOpenAsync(Jellyfin.Database.Implementations.Entities.User user, Entry entry) =>
+        access.CanRead(user, entry) || !access.IsLiveLibrary(entry.TargetLibraryId) && await IsAdministratorAsync();
 
     /// <summary>
     /// The plugin's part of a Jellyfin title's page in one answer (ip.23): the entry of the item, as <c>Entries?jellyfinItemId=</c>
@@ -411,7 +415,7 @@ public sealed class EntriesController(
         // The list's own lookup and order, without its rows' queue state, which the detail reads itself.
         var visible = await VisibleAsync(user, database.Entries.AsNoTracking(), null, itemId, cancellationToken);
         var entry = visible.OrderBy(found => found.Title).ThenBy(found => found.Id).FirstOrDefault();
-        return new TitleResult(entry is null ? null : await BuildDetail(entry, cancellationToken));
+        return new TitleResult(entry is null || !await CanOpenAsync(user, entry) ? null : await BuildDetail(entry, cancellationToken));
     }
 
     /// <summary>Updates admin-controlled future monitoring; unsupported settings are rejected.</summary>
