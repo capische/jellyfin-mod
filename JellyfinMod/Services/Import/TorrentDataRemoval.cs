@@ -7,7 +7,8 @@ namespace JellyfinMod.Services.Import;
 /// <param name="PhysicalIdentity">The file's device and inode identity when it was checked.</param>
 /// <param name="DownloadFolder">The torrent's download folder, which must still hold the file when it is cleaned up.</param>
 /// <param name="Size">The file's size when it was checked; null in a list written before sizes were recorded.</param>
-public sealed record VerifiedTorrentFile(string Path, string PhysicalIdentity, string DownloadFolder, long? Size = null);
+/// <param name="ContentStamp">Its size and modification time then (<see cref="UnixFileSnapshot.ContentStamp"/>); null in an older list.</param>
+public sealed record VerifiedTorrentFile(string Path, string PhysicalIdentity, string DownloadFolder, long? Size = null, string? ContentStamp = null);
 
 /// <summary>
 /// The files a torrent leaves behind when the client is asked to forget it. Nothing here deletes anything: the client only
@@ -34,7 +35,8 @@ public static class TorrentDataRemoval
             // The torrent's own relative name, removed from the end of the path, leaves its folder.
             var folder = snapshot.CanonicalPath;
             for (var level = 0; level < Math.Max(1, depth); level++) folder = System.IO.Path.GetDirectoryName(folder) ?? "/";
-            result.Add(new VerifiedTorrentFile(snapshot.CanonicalPath, snapshot.PhysicalIdentity, folder, (long)snapshot.LogicalBytes));
+            result.Add(new VerifiedTorrentFile(snapshot.CanonicalPath, snapshot.PhysicalIdentity, folder, (long)snapshot.LogicalBytes,
+                snapshot.ContentStamp));
         }
 
         return result;
