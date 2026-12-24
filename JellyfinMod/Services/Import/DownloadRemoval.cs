@@ -263,17 +263,20 @@ public sealed class DownloadRemoval(
         static (RemovalResult, Func<bool, Task>?) Refuse(int status, string code, string title) => (new(null, new(status, code, title)), null);
     }
 
+    // A torrent is one hash on one client: the same one on another client is a download of its own, in its own grab's folder (Codex review
+    // 2026-12-23, third round, P2 3).
+
     /// <summary>The releases still open of the torrent an import belongs to, those whose library file has gone included.</summary>
     private Task<List<SeedReleaseOperation>> OpenSeedsAsync(ImportOperation operation, CancellationToken cancellationToken) =>
-        database.SeedReleaseOperations.AsNoTracking().Where(seed => (seed.GrabId == operation.GrabId || seed.InfoHash == operation.InfoHash) &&
-            SeedReleaseStates.Open.Contains(seed.State)).ToListAsync(cancellationToken);
+        database.SeedReleaseOperations.AsNoTracking().Where(seed => (seed.GrabId == operation.GrabId ||
+            seed.InfoHash == operation.InfoHash && seed.DownloadClientId == operation.DownloadClientId) && SeedReleaseStates.Open.Contains(seed.State)).ToListAsync(cancellationToken);
 
     private static bool BeforeGoal(ClientTorrentStatus torrent, IEnumerable<SeedReleaseOperation> seeds, AcquisitionSettings settings) =>
         seeds.Any(seed => !SeedReleaseService.Evaluate(torrent, seed.IndexerRatio, seed.IndexerSeconds, settings).Met);
 
     private Task<bool> ImportOpenAsync(ImportOperation operation, CancellationToken cancellationToken) =>
-        database.ImportOperations.AnyAsync(value => (value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash) &&
-            ImportStates.Open.Contains(value.State), cancellationToken);
+        database.ImportOperations.AnyAsync(value => (value.GrabId == operation.GrabId ||
+            value.InfoHash == operation.InfoHash && value.DownloadClientId == operation.DownloadClientId) && ImportStates.Open.Contains(value.State), cancellationToken);
 
     /// <summary>
     /// What removing these library files would do to the torrents that seed them. The torrent is judged as if the files had gone already:
@@ -381,9 +384,11 @@ public sealed class DownloadRemoval(
     private async Task<bool> LibraryUsesAsync(ImportOperation operation, IReadOnlySet<string>? leaving, CancellationToken cancellationToken)
     {
         var related = await database.ImportOperations.AsNoTracking()
-            .Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash).ToListAsync(cancellationToken).ConfigureAwait(false);
+            .Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash && value.DownloadClientId == operation.DownloadClientId)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
         var seeds = await database.SeedReleaseOperations.AsNoTracking()
-            .Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash).ToListAsync(cancellationToken).ConfigureAwait(false);
+            .Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash && value.DownloadClientId == operation.DownloadClientId)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
         return LibraryUses(related, seeds, files, leaving);
     }
 
@@ -395,7 +400,8 @@ public sealed class DownloadRemoval(
     /// Whether the client may remove this torrent, and with <paramref name="deleting"/> what it downloaded: the files it would delete, each
     /// checked where the client keeps it now, or why it may not. Library files in <paramref name="leaving"/> may still hold one more name of
     /// a downloaded file each. Every file one of its open releases (<paramref name="seeds"/>) names must still be among them, so also that of
-    /// an episode whose library file went before: with another file in its place it is not the download that was imported (P1 1).
+    /// an episode whose library file went before, and hold as many bytes as were imported: another file in its place, or written over it, is not
+    /// the download that was imported (P1 1; third round, P1 1). A release that recorded no size cannot be told, so it refuses too.
     /// </summary>
     private async Task<(IReadOnlyList<VerifiedTorrentFile> Data, RemovalRefusal? Refusal)> CheckAsync(ClientTorrentStatus torrent, GrabOperation? grab,
         AcquisitionDownloadClient client, IReadOnlyList<SeedReleaseOperation> seeds, bool deleting, IReadOnlyCollection<UnixFileSnapshot> leaving, bool items, CancellationToken cancellationToken)
@@ -415,7 +421,8 @@ public sealed class DownloadRemoval(
         if (dataPaths is null || verified is null || dataPaths.Any(data => InsideLibrary(data.Path)) || verified.Any(file => InsideLibrary(file.Path)))
             return Refused(409, deleting ? DeleteNotAllowed : SeedReleaseReasons.SeedingInsideLibrary,
                 "The torrent's data is not in a mapped download folder outside every library; remove it in the client.");
-        if (deleting && !seeds.All(seed => verified.Any(file => file.PhysicalIdentity == seed.SeedingPhysicalIdentity)))
+        var held = verified.Select(file => (file.PhysicalIdentity, file.Size)).ToHashSet();
+        if (deleting && !seeds.All(seed => seed.SourceLogicalBytes > 0 && held.Contains((seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes))))
             return Refused(409, DeleteNotAllowed,
                 "A file this download seeds is gone or is another one now, so its files cannot be deleted; remove it without deleting them.");
         // A downloaded file with a second name somewhere (a hardlink the records do not know of) is never deleted.

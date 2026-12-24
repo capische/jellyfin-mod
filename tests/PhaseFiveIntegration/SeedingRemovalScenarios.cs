@@ -51,10 +51,10 @@ internal static partial class Phase5
         }
 
         // As GET /DiskSpace/Titles names what was shown, which this host cannot answer (it has no Jellyfin database): the file, whether no
-        // other copy stays, and the torrent that goes with it: its data and what was known of its goal.
+        // other copy stays, and the torrent that goes with it: its files, their content and what was known of its goal.
         static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         string Torrent(string goal, params string?[] data) => Hash(goal + string.Concat(data.Where(path => path is not null && File.Exists(path))
-            .Select(path => inspector.TryInspect(path!, out var file) ? "\n" + file.CanonicalPath + "\0" + file.PhysicalIdentity : "").Order(StringComparer.Ordinal)));
+            .Select(path => inspector.TryInspect(path!, out var file) ? "\n" + file.CanonicalPath + "\0" + file.PhysicalIdentity + "\0" + file.ContentStamp : "").Order(StringComparer.Ordinal)));
         async Task<(int Status, JsonElement Body)> DeleteAsync(Guid entryId, bool endsSeeding, bool last, params (Guid Id, string? Path, string? Fingerprint, string? Torrent)[] files)
         {
             using var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
@@ -262,9 +262,63 @@ internal static partial class Phase5
             $"Each finished episode's torrent goes, and the one that plays seeds on: {status} {body}");
 
         await ConfirmedRemovalAsync();
+        await TwoClientsAsync();
         await SeedingPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, DeleteAsync, data => Torrent("before", data), QueueRemoveAsync, QueueRowAsync);
         SeedingRemovalPassed();
         return;
+
+        // The same torrent on two clients (third review, P2 3): two downloads, each in its grab's own folder, and each is removed for itself.
+        async Task TwoClientsAsync()
+        {
+            var one = await MovieAsync("Twice", 163);
+            var (state, answer) = await DeleteMovieAsync(one, false);
+            Assert(state == 200 && transmission.Torrents.ContainsKey(one.Hash), $"The first client seeds on without a library file: {state} {answer}");
+
+            await using var secondClient = new TransmissionBoundary { Password = transmission.Password };
+            await secondClient.StartAsync();
+            foreach (var (prefix, local) in transmission.Roots) secondClient.Roots[prefix] = local;
+            var fixture = transmission.Fixtures.Values.Single(value => value.InfoHash == one.Hash);
+            secondClient.Register(fixture);
+            var firstId = one.Import.DownloadClientId;
+            var secondId = Guid.NewGuid();
+            await using (var database = new ModDbContext(dbPath))
+            {
+                var client = await database.AcquisitionDownloadClients.AsNoTracking().SingleAsync(value => value.Id == firstId);
+                (client.Id, client.Name, client.BaseUrl) = (secondId, "Second client", secondClient.Endpoint.ToString());
+                database.AcquisitionDownloadClients.Add(client);
+                foreach (var mapping in await database.DownloadClientPathMappings.AsNoTracking().Where(value => value.DownloadClientId == firstId).ToListAsync())
+                {
+                    (mapping.Id, mapping.DownloadClientId) = (Guid.NewGuid(), secondId);
+                    database.DownloadClientPathMappings.Add(mapping);
+                }
+
+                await database.SaveChangesAsync();
+                await database.AcquisitionSettings.ExecuteUpdateAsync(set => set.SetProperty(value => value.DownloadClientId, secondId));
+            }
+
+            var (grab, _) = await GrabAsync(admin, one.EntryId, null, fixture);
+            secondClient.Progress(one.Hash, 1.0);
+            var import = await CompleteAsync(dbPath, grab, tick);
+            EntryBinding binding;
+            await using (var database = new ModDbContext(dbPath)) binding = await database.EntryBindings.AsNoTracking().SingleAsync(value => value.Id == import.BindingId);
+            var two = (one.EntryId, Binding: binding, Import: import, one.Hash);
+            Assert(import.DownloadClientId == secondId && import.SourceLocalPath != one.Import.SourceLocalPath && transmission.Torrents.ContainsKey(one.Hash), "The second client has its own download of it");
+            Assert(CanDelete(await QueueRowAsync(one.Import.Id)) == true && CanDelete(await QueueRowAsync(import.Id)) == false,
+                "C3: only the download the library uses may not be deleted");
+            (state, answer) = await DeleteMovieAsync(two, true);
+            Assert(state == 200 && !File.Exists(import.SourceLocalPath) && !secondClient.Torrents.ContainsKey(one.Hash) && File.Exists(one.Import.SourceLocalPath) &&
+                transmission.Torrents.ContainsKey(one.Hash), $"C3: the second client's download goes and the first one's stays: {state} {answer}");
+            await ReadAsync(await QueueRemoveAsync(one.Import.Id), 200, "C3: the first client's goes for itself");
+            Assert(!File.Exists(one.Import.SourceLocalPath) && !transmission.Torrents.ContainsKey(one.Hash), "C3: with its file");
+            await using (var database = new ModDbContext(dbPath))
+            {
+                await database.AcquisitionSettings.ExecuteUpdateAsync(set => set.SetProperty(value => value.DownloadClientId, firstId));
+                await database.DownloadClientPathMappings.Where(value => value.DownloadClientId == secondId).ExecuteDeleteAsync();
+                await database.AcquisitionDownloadClients.Where(value => value.Id == secondId).ExecuteDeleteAsync();
+            }
+
+            Console.WriteLine("PASS: the same torrent on two clients is removed from each for itself (third review, P2 3)");
+        }
 
         // The Codex review of 2026-12-23: only what was confirmed goes, checked again before each step that cannot be undone.
         async Task ConfirmedRemovalAsync()
@@ -612,7 +666,7 @@ internal static partial class Phase5
                 CreatedAt = seed.PreparedAt, UpdatedAt = seed.PreparedAt });
             database.SeedReleaseOperations.Add(new SeedReleaseOperation { ImportOperationId = otherId, GrabId = grab.Id, EntryId = ids["movieA"], InfoHash = seed.InfoHash,
                 DownloadClientId = seed.DownloadClientId, State = SeedReleaseStates.Waiting, SeedingPath = seed.SeedingPath, LibraryPath = otherPath,
-                SeedingPhysicalIdentity = other.PhysicalIdentity, PreparedAt = seed.PreparedAt, UpdatedAt = seed.PreparedAt });
+                SeedingPhysicalIdentity = other.PhysicalIdentity, SourceLogicalBytes = (long)other.LogicalBytes, PreparedAt = seed.PreparedAt, UpdatedAt = seed.PreparedAt });
             await database.SaveChangesAsync();
         }
 
@@ -638,11 +692,29 @@ internal static partial class Phase5
         File.Move(earlier, earlier + ".kept");
         File.WriteAllText(earlier, "another file, never shown");
         File.Move(earlier + ".kept", folder + "-kept.mkv");
-        var now = files[1..].Select(file => file with { Torrent = torrent(Directory.GetFiles(folder)) }).ToArray();
-        (status, body) = await delete(ids["seedShow"], true, true, now);
-        Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && File.Exists(earlier) && now.All(file => File.Exists(file.Path)) && Whole(),
+        // The rest of the season, with its torrent as it is at that moment.
+        (Guid Id, string? Path, string? Fingerprint, string? Torrent)[] Shown() => files[1..].Select(file => file with { Torrent = torrent(Directory.GetFiles(folder)) }).ToArray();
+        (status, body) = await delete(ids["seedShow"], true, true, Shown());
+        Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && File.Exists(earlier) && files[1..].All(file => File.Exists(file.Path)) && Whole(),
             $"R1: a season whose earlier episode's copy is another file keeps its torrent: {status} {body}");
         File.Move(folder + "-kept.mkv", earlier, true);
+        // The same with its copy written over in place, which keeps the file's identity (third review, P1 1): another size than was imported
+        // is another file, and one of the same size, written after the question was shown, is not what was confirmed.
+        var content = File.ReadAllBytes(earlier);
+        Assert(new UnixFileInspector().TryInspect(earlier, out var imported), "The earlier episode's copy is there");
+        File.WriteAllText(earlier, "another file in the same place");
+        Assert(new UnixFileInspector().TryInspect(earlier, out var over) && over.PhysicalIdentity == imported.PhysicalIdentity, "Written over, it is the same file by its identity");
+        (status, body) = await delete(ids["seedShow"], true, true, Shown());
+        Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && File.Exists(earlier) && files[1..].All(file => File.Exists(file.Path)) && Whole(),
+            $"R1: an earlier episode's copy written over with another size keeps the torrent: {status} {body}");
+        File.WriteAllBytes(earlier, content);
+        var asked = Shown();
+        File.WriteAllBytes(earlier, [.. content.Reverse()]);
+        (status, body) = await delete(ids["seedShow"], true, true, asked);
+        Assert(status == 409 && body.GetProperty("reason").GetString() == "confirmation_changed" && File.Exists(earlier) && files[1..].All(file => File.Exists(file.Path)) && Whole(),
+            $"R1: one written over with the same size after it was shown refuses: {status} {body}");
+        File.WriteAllBytes(earlier, content);
+        files = [files[0], .. Shown()];
         // A file of the download no release seeds counts as shown as well.
         var note = Path.Combine(folder, "info.nfo");
         File.Move(note, folder + "-kept.nfo");
