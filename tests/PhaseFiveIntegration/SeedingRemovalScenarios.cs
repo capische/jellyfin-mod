@@ -185,6 +185,50 @@ internal static partial class Phase5
         File.Delete(second);
         await ReadAsync(await QueueRemoveAsync(guarded.Import.Id), 200, "The Queue removes it then");
 
+        // ---------------- The same torrent on another client, pointed at these very files before it imported them: its release names the same
+        // file, and neither way in deletes what it still seeds, nor what an import of it waits for (fifth review, P1 1).
+        var twice = await MovieAsync("Twice", 163);
+        var (elsewhere, otherClient) = (Guid.NewGuid(), Guid.NewGuid());
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var seed = await database.SeedReleaseOperations.AsNoTracking().SingleAsync(value => value.ImportOperationId == twice.Import.Id);
+            database.ImportOperations.Add(new ImportOperation { Id = elsewhere, GrabId = guarded.Import.GrabId, EntryId = twice.EntryId, TargetLibraryId = world.Movies.Id,
+                DownloadClientId = otherClient, InfoHash = twice.Hash, ReleaseTitle = twice.Import.ReleaseTitle, Intent = "acquire", State = ImportStates.Completed,
+                CreatedAt = seed.PreparedAt, UpdatedAt = seed.PreparedAt });
+            database.SeedReleaseOperations.Add(new SeedReleaseOperation { ImportOperationId = elsewhere, GrabId = guarded.Import.GrabId, EntryId = twice.EntryId,
+                InfoHash = twice.Hash, DownloadClientId = otherClient, State = SeedReleaseStates.Waiting, SeedingPath = seed.SeedingPath,
+                LibraryPath = seed.LibraryPath + ".removed", SeedingPhysicalIdentity = seed.SeedingPhysicalIdentity, SourceLogicalBytes = seed.SourceLogicalBytes,
+                PreparedAt = seed.PreparedAt, UpdatedAt = seed.PreparedAt });
+            await database.SaveChangesAsync();
+        }
+
+        (status, body) = await DeleteMovieAsync(twice, true);
+        Assert(status == 409 && Reason(body) == "seeding_copy_stays", $"C5: a download another client seeds too stays: {status} {body}");
+        Untouched(twice, "C5: another client seeds it");
+        (status, body) = await DeleteMovieAsync(twice, false);
+        Assert(status == 200 && File.Exists(twice.Import.SourceLocalPath), $"C5: its library file alone goes: {status} {body}");
+        async Task QueueRefusesAsync(string when)
+        {
+            using var refused = await QueueRemoveAsync(twice.Import.Id);
+            var why = await refused.Content.ReadAsStringAsync();
+            Assert((int)refused.StatusCode == 409 && why.Contains("delete_not_allowed", StringComparison.Ordinal) && why.Contains("Another download client", StringComparison.Ordinal) &&
+                File.Exists(twice.Import.SourceLocalPath) && transmission.Torrents.ContainsKey(twice.Hash), $"C5: the Queue keeps it while {when}: {(int)refused.StatusCode} {why}");
+        }
+
+        await QueueRefusesAsync("another client seeds it");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await database.SeedReleaseOperations.Where(value => value.ImportOperationId == elsewhere).ExecuteDeleteAsync();
+            await database.ImportOperations.Where(value => value.Id == elsewhere).ExecuteUpdateAsync(set => set.SetProperty(value => value.State, ImportStates.Waiting));
+        }
+
+        await QueueRefusesAsync("another client still imports it");
+        await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{twice.Import.Id}")
+            { Content = JsonContent.Create(new { removeFromClient = true }) }), 200, "C5: it is removed with its files kept");
+        Assert(File.Exists(twice.Import.SourceLocalPath) && !transmission.Torrents.ContainsKey(twice.Hash), "C5: and they are");
+        await using (var database = new ModDbContext(dbPath)) await database.ImportOperations.Where(value => value.Id == elsewhere).ExecuteDeleteAsync();
+        File.Delete(twice.Import.SourceLocalPath!);
+
         // ---------------- The client confirms and leaves the file (its folder is not its own to write): nothing is said to be freed.
         var stuck = await MovieAsync("Stuck", 155);
         var folder = transmission.Torrents[stuck.Hash].DownloadDir;
