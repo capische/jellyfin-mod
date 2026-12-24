@@ -123,6 +123,27 @@ public sealed class EntriesController(
         var candidates = database.Entries.AsNoTracking().AsQueryable();
         if (mediaType is not null) candidates = candidates.Where(entry => entry.MediaType == mediaType);
         if (targetLibraryId.HasValue) candidates = candidates.Where(entry => entry.TargetLibraryId == targetLibraryId);
+        var visible = await VisibleAsync(user, candidates, targetLibraryId, jellyfinItemId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var search = sortNames.GetSearchKey(query);
+            visible = visible.Where(entry => sortNames.GetSearchKey(entry.Title).Contains(search, StringComparison.Ordinal));
+        }
+        var visibleRows = visible.ToArray();
+        var projections = await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots,
+            visibleRows.Select(entry => entry.Id).ToArray(), cancellationToken);
+        // The File filter follows the projected state, so a downloading title is found under Downloading (PHASE4 A6 (d)).
+        var rows = visibleRows.Select(entry => new EntryDto(entry, projections.GetValueOrDefault(entry.Id)))
+            .Where(dto => state is not { Length: > 0 } || state.Contains(dto.State)).ToArray();
+        Func<EntryDto, object?> key = sortBy switch { "DateCreated" => entry => entry.AddedAt, "ProductionYear" => entry => entry.Year, _ => entry => entry.Title };
+        var ordered = sortOrder == "Descending" ? rows.OrderByDescending(key) : rows.OrderBy(key);
+        return new EntriesResult(ordered.ThenBy(entry => entry.Id).Skip(startIndex).Take(limit).ToArray(), rows.Length);
+    }
+
+    /// <summary>The candidates the user may read: with an item, only the entries it belongs to.</summary>
+    private async Task<IEnumerable<Entry>> VisibleAsync(Jellyfin.Database.Implementations.Entities.User user, IQueryable<Entry> candidates, Guid? targetLibraryId, Guid? jellyfinItemId,
+        CancellationToken cancellationToken)
+    {
         // Any bound native copy finds its entry, not only the selected one (P1.P11); a native episode finds its
         // series, and a reclaimed native item finds the entry it belonged to through the reclaim audit (P3.T14).
         // An extra version of a movie or episode (Continue Watching lists the version being resumed) also finds the title
@@ -147,21 +168,7 @@ public sealed class EntriesController(
                 ? group.Select(entry => entry.JellyfinItemId!.Value).Distinct()
                     .Where(id => access.NativeItem(user, group.Key, targetLibraryId, id) is not null).ToHashSet()
                 : access.GetNativeItems(user, group.Key, targetLibraryId).Select(item => item.Id).ToHashSet()));
-        var visible = candidateRows.Where(entry => access.CanRead(user, entry, nativeIds.GetValueOrDefault(entry.MediaType) ?? new HashSet<Guid>()));
-        if (!string.IsNullOrWhiteSpace(query))
-        {
-            var search = sortNames.GetSearchKey(query);
-            visible = visible.Where(entry => sortNames.GetSearchKey(entry.Title).Contains(search, StringComparison.Ordinal));
-        }
-        var visibleRows = visible.ToArray();
-        var projections = await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots,
-            visibleRows.Select(entry => entry.Id).ToArray(), cancellationToken);
-        // The File filter follows the projected state, so a downloading title is found under Downloading (PHASE4 A6 (d)).
-        var rows = visibleRows.Select(entry => new EntryDto(entry, projections.GetValueOrDefault(entry.Id)))
-            .Where(dto => state is not { Length: > 0 } || state.Contains(dto.State)).ToArray();
-        Func<EntryDto, object?> key = sortBy switch { "DateCreated" => entry => entry.AddedAt, "ProductionYear" => entry => entry.Year, _ => entry => entry.Title };
-        var ordered = sortOrder == "Descending" ? rows.OrderByDescending(key) : rows.OrderBy(key);
-        return new EntriesResult(ordered.ThenBy(entry => entry.Id).Skip(startIndex).Take(limit).ToArray(), rows.Length);
+        return candidateRows.Where(entry => access.CanRead(user, entry, nativeIds.GetValueOrDefault(entry.MediaType) ?? new HashSet<Guid>()));
     }
 
     /// <summary>Creates a title and episode snapshot atomically, or returns its unchanged existing entry.</summary>
@@ -398,12 +405,13 @@ public sealed class EntriesController(
     [HttpGet("/JellyfinMod/Title/{itemId:guid}")]
     public async Task<ActionResult<TitleResult>> Title(Guid itemId, CancellationToken cancellationToken)
     {
-        var found = await List(null, null, itemId, null, null, limit: 1, cancellationToken: cancellationToken);
-        if (found.Value is not { } entries) return found.Result!;
-        if (entries.Items is not [{ Id: var id }, ..]) return new TitleResult(null);
-        var detail = await Detail(id, cancellationToken);
-        // Gone since it was found.
-        return new TitleResult(detail.Value);
+        if (!readiness.IsReady) return StatusCode(503);
+        var user = access.GetUser(User);
+        if (user is null) return Unauthorized();
+        // The list's own lookup and order, without its rows' queue state, which the detail reads itself.
+        var visible = await VisibleAsync(user, database.Entries.AsNoTracking(), null, itemId, cancellationToken);
+        var entry = visible.OrderBy(found => found.Title).ThenBy(found => found.Id).FirstOrDefault();
+        return new TitleResult(entry is null ? null : await BuildDetail(entry, cancellationToken));
     }
 
     /// <summary>Updates admin-controlled future monitoring; unsupported settings are rejected.</summary>
