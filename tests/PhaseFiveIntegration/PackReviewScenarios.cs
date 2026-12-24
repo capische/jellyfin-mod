@@ -429,6 +429,9 @@ internal static class PackReviewScenarios
         var keptDuringRemoval = 0;
         world.Native.SessionsRead = () =>
         {
+            // The library-change message reads the sessions too, on a thread of its own, right after the replacement before this one: Keep
+            // saved from there races the removal instead of landing inside it.
+            if (!Environment.StackTrace.Contains(nameof(RetentionExecutor.ReplaceVersionAsync), StringComparison.Ordinal)) return;
             if (Interlocked.Exchange(ref keptDuringRemoval, 1) != 0) return;
             using var keeping = new ModDbContext(dbPath);
             keeping.Episodes.Where(value => value.Id == e6Episode)

@@ -310,9 +310,78 @@ internal static partial class Phase5
             File.Delete(source);
             File.Move(source + ".kept", source);
             (state, answer) = await DuringAsync(() => !File.Exists(swapped.Binding.MediaPath), () => Swap(source), () => DeleteMovieAsync(swapped, true, shown));
-            Assert(state == 200 && File.Exists(source) && transmission.Torrents.ContainsKey(swapped.Hash) && Reason(answer, "seedingReason") == "confirmation_changed" &&
+            Assert(state == 200 && File.Exists(source) && transmission.Torrents.ContainsKey(swapped.Hash) && Reason(answer, "seedingReason") == "delete_not_allowed" &&
                 answer.GetProperty("seedingBytesReleased").GetInt64() == 0, $"1: one replaced while the library file went stays too: {state} {answer}");
-            await ReadAsync(await QueueRemoveAsync(swapped.Import.Id), 200, "The Queue removes it when asked there");
+            // Nor does the Queue delete it: the torrent no longer holds the file its release seeds (second review, P1 1).
+            using (var other = await QueueRemoveAsync(swapped.Import.Id))
+                Assert((int)other.StatusCode == 409 && File.Exists(source) && transmission.Torrents.ContainsKey(swapped.Hash), $"R1: the Queue keeps a download whose file is another one: {(int)other.StatusCode}");
+            await ReadAsync(await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{swapped.Import.Id}")
+                { Content = JsonContent.Create(new { removeFromClient = true }) }), 200, "It lets go of the torrent and keeps its files");
+            File.Delete(source);
+
+            // ---------------- The goal was met when shown and when pressed, and the client asks for more while the library file goes (second
+            // review, P2 2). Nothing else releases it meanwhile.
+            var raised = await MovieAsync("Raised", 161);
+            bool releasing;
+            await using (var database = new ModDbContext(dbPath))
+            {
+                var settings = await database.AcquisitionSettings.SingleAsync();
+                (releasing, settings.SeedReleaseEnabled) = (settings.SeedReleaseEnabled, false);
+                await database.SaveChangesAsync();
+            }
+
+            transmission.Torrents[raised.Hash].UploadRatio = 5;
+            (state, answer) = await DuringAsync(() => !File.Exists(raised.Binding.MediaPath), () => (transmission.Torrents[raised.Hash].SeedRatioMode, transmission.Torrents[raised.Hash].SeedRatioLimit) = (1, 10),
+                () => DeleteMovieAsync(raised, true, Torrent("met", raised.Import.SourceLocalPath)));
+            Assert(state == 200 && Reason(answer, "seedingReason") == "confirmation_changed" && File.Exists(raised.Import.SourceLocalPath) && transmission.Torrents.ContainsKey(raised.Hash),
+                $"R2: a goal raised meanwhile keeps the torrent: {state} {answer}");
+            await using (var database = new ModDbContext(dbPath))
+                await database.AcquisitionSettings.ExecuteUpdateAsync(set => set.SetProperty(value => value.SeedReleaseEnabled, releasing));
+
+            // ---------------- The client confirms and leaves the file, and the caller leaves meanwhile (second review, P2 4 and 5): the queue is
+            // changed at once and nothing else waits, the history claims nothing yet, and then says what was seen.
+            transmission.OnRemove = _ =>
+            {
+                transmission.Torrents[raised.Hash].DownloadDir += "-elsewhere";
+                return Task.CompletedTask;
+            };
+            using (var leaving = new CancellationTokenSource())
+            {
+                var asked = admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{raised.Import.Id}")
+                    { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true, blocklist = true }) }, leaving.Token);
+                await WaitAsync(async () => await Task.FromResult(!transmission.Torrents.ContainsKey(raised.Hash) ? true : (bool?)null), "The client let go of the torrent");
+                transmission.OnRemove = null;
+                await Task.Delay(1000);
+                var free = Stopwatch.StartNew();
+                await ExpectAsync(QueueRemoveAsync(swapped.Import.Id), 409, "not_in_queue", "Another Queue action is answered");
+                Assert(free.Elapsed < TimeSpan.FromSeconds(4), $"R4: nothing else waits for the client's files to go: {free.Elapsed.TotalSeconds:F1} s");
+                await using (var database = new ModDbContext(dbPath))
+                    Assert((await database.History.AsNoTracking().SingleAsync(value => value.EntryId == raised.EntryId && value.EventType == "queue_removed")) is { } meanwhile &&
+                        meanwhile.Summary!.Contains("which was asked to delete its downloaded files", StringComparison.Ordinal) && meanwhile.Data!.Contains("\"deleteFiles\":false", StringComparison.Ordinal) &&
+                        await database.ReleaseBlocklist.AnyAsync(value => value.InfoHash == raised.Hash) &&
+                        (await database.SeedReleaseOperations.AsNoTracking().SingleAsync(value => value.ImportOperationId == raised.Import.Id)).State == SeedReleaseStates.Cancelled,
+                        "R5: the queue, the blocklist and what was asked are saved before the wait");
+                await leaving.CancelAsync();
+                await ThrowsAsync(asked);
+            }
+
+            await WaitAsync(async () =>
+            {
+                await using var database = new ModDbContext(dbPath);
+                return (await database.History.AsNoTracking().SingleAsync(value => value.EntryId == raised.EntryId && value.EventType == "queue_removed")).Summary!
+                    .Contains("which left downloaded files on the disk", StringComparison.Ordinal) ? true : (bool?)null;
+            }, "R5: what was seen is recorded although the caller left");
+            File.Delete(raised.Import.SourceLocalPath!);
+            static async Task ThrowsAsync(Task<HttpResponseMessage> request)
+            {
+                try
+                {
+                    (await request).Dispose();
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
 
             // ---------------- Shown while the client did not answer, or as past its goal, and it is not (finding 5): asked again.
             var goal = await MovieAsync("Goal", 158);
@@ -562,6 +631,26 @@ internal static partial class Phase5
         (status, body) = await delete(ids["seedShow"], false, false, files[..1]);
         Assert(status == 200 && !File.Exists(files[0].Path) && Whole(), $"One episode goes and the season seeds on: {status} {body}");
         await ExpectAsync(queueRemove(imports[0].Id), 409, "delete_not_allowed", "The Queue deletes nothing of a season the library uses");
+
+        // The episode removed before was the pack's too: with another file in its copy's place, the rest leaves the torrent alone (second
+        // review, P1 1).
+        var earlier = imports.Single(import => import.BindingId == files[0].Id).SourceLocalPath!;
+        File.Move(earlier, earlier + ".kept");
+        File.WriteAllText(earlier, "another file, never shown");
+        File.Move(earlier + ".kept", folder + "-kept.mkv");
+        var now = files[1..].Select(file => file with { Torrent = torrent(Directory.GetFiles(folder)) }).ToArray();
+        (status, body) = await delete(ids["seedShow"], true, true, now);
+        Assert(status == 409 && body.GetProperty("reason").GetString() == "seeding_copy_stays" && File.Exists(earlier) && now.All(file => File.Exists(file.Path)) && Whole(),
+            $"R1: a season whose earlier episode's copy is another file keeps its torrent: {status} {body}");
+        File.Move(folder + "-kept.mkv", earlier, true);
+        // A file of the download no release seeds counts as shown as well.
+        var note = Path.Combine(folder, "info.nfo");
+        File.Move(note, folder + "-kept.nfo");
+        File.WriteAllText(note, "another note, never shown");
+        (status, body) = await delete(ids["seedShow"], true, true, files[1..]);
+        Assert(status == 409 && body.GetProperty("reason").GetString() == "confirmation_changed" && File.Exists(note) && files[1..].All(file => File.Exists(file.Path)) && Whole(),
+            $"R1: a file of the download replaced after it was shown refuses: {status} {body}");
+        File.Move(folder + "-kept.nfo", note, true);
 
         // It stops at an episode that plays: the torrent is not touched, and nothing is said about it.
         Guid playing;
