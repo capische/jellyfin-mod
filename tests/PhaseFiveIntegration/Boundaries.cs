@@ -227,7 +227,7 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
     private WebApplication _app = null!;
     private readonly string _sessionId = Guid.NewGuid().ToString("N");
     public string Username { get; } = "jellyfinmod";
-    public string Password { get; init; } = "tx-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
+    public string Password { get; } = "tx-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
     public ConcurrentDictionary<string, HeldTorrent> Torrents { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, TorrentFixture> Fixtures { get; } = new(StringComparer.Ordinal);
     /// <summary>Client path prefix to local folder, for writing and deleting data.</summary>

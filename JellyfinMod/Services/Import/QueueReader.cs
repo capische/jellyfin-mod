@@ -285,11 +285,8 @@ public sealed class QueueReader(
             if (!byId.TryGetValue(row.Id, out var operation)) return row;
             return row with
             {
-                CanDeleteFiles = !DownloadRemoval.LibraryUses(
-                    related.Where(value => value.GrabId == operation.GrabId ||
-                        value.InfoHash == operation.InfoHash && value.DownloadClientId == operation.DownloadClientId),
-                    seeded.Where(value => value.GrabId == operation.GrabId ||
-                        value.InfoHash == operation.InfoHash && value.DownloadClientId == operation.DownloadClientId).ToArray(), files)
+                CanDeleteFiles = !DownloadRemoval.LibraryUses(related.Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash),
+                    seeded.Where(value => value.GrabId == operation.GrabId || value.InfoHash == operation.InfoHash).ToArray(), files)
             };
         }).ToList();
     }
