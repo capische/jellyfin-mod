@@ -71,7 +71,8 @@ public static class ImportPaths
     /// (<paramref name="deleting"/>), every place must map, a finished torrent's too: Transmission reports a torrent complete before
     /// it has moved its files out of the incomplete folder, and its answers name no place the data is in now, so completion proves
     /// nothing about where the data is (Astra re-review 3, P1 1). A read that deletes nothing (the seed release, a removal that keeps
-    /// the files) still takes a finished torrent with no client error as past its incomplete folder.
+    /// the files) still takes a finished torrent with no client error as past its incomplete folder. A file has one place, so one found in two
+    /// of them is not known to be the client's in both, and nothing may be deleted (Codex review 2026-12-23, fourth round, P1 1).
     /// </summary>
     public static IReadOnlyList<TorrentDataPath>? ResolveTorrentData(ClientTorrentStatus torrent, IEnumerable<DownloadClientPathMapping> mappings,
         AcquisitionDownloadClient client, UnixFileInspector files, bool deleting)
@@ -82,7 +83,7 @@ public static class ImportPaths
         foreach (var file in torrent.Files)
         {
             var depth = file.Name.Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
-            var found = false;
+            string? held = null;
             var unmapped = false;
             var locations = torrent.DataLocations(file);
             for (var index = 0; index < locations.Count; index++)
@@ -102,12 +103,14 @@ public static class ImportPaths
                 if (index > 0 && presence == PathPresence.Absent) continue;
                 if (!files.TryResolveForDeletion(localPath, out var resolved)) return null;
                 result.Add(new TorrentDataPath(resolved, depth));
-                found |= presence == PathPresence.Present;
+                if (presence != PathPresence.Present) continue;
+                if (deleting && held is not null && held != resolved) return null;
+                held = resolved;
             }
 
             // A file the client holds data of, or one that may lie in a place this server cannot see, is not where any checked
             // path says: its real location is unknown, so nothing may be deleted.
-            if (!found && (file.BytesCompleted > 0 || unmapped)) return null;
+            if (held is null && (file.BytesCompleted > 0 || unmapped)) return null;
         }
 
         return result;
