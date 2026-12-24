@@ -205,14 +205,45 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
             await database.SaveChangesAsync();
         }
 
+        // A pack of 40 GB whose episodes are all imported and seeding with 12 GB of it there, and a client that has not answered since the start
+        // (second review of 2026-12-23, P2 6): it still needs the rest.
+        const long PackBytes = 40_000_000_000, PackThere = 12_000_000_000;
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var template = await database.GrabOperations.AsNoTracking().FirstAsync(value => value.Id == added[1]);
+            var pack = template;
+            (pack.Id, pack.IdempotencyKey, pack.ReleaseId, pack.SourceGuid, pack.ActiveTarget, pack.Size) = (Guid.NewGuid(), "space-pack", "space-pack", "space-pack", null, PackBytes);
+            database.GrabOperations.Add(pack);
+            added.Add(pack.Id);
+            var hash = Convert.ToHexStringLower(SHA1.HashData(pack.Id.ToByteArray()));
+            foreach (var (there, seen) in new[] { (PackThere, 0), (PackThere / 2, -5) })
+            {
+                var import = new ImportOperation
+                {
+                    GrabId = pack.Id, EntryId = seriesId, TargetLibraryId = Guid.NewGuid(), DownloadClientId = pack.DownloadClientId, InfoHash = hash, ReleaseTitle = "Space.Release",
+                    Intent = "acquire", State = ImportStates.Completed, SizeBytes = PackBytes, DownloadedBytes = there, ObservedAt = DateTime.UtcNow.AddMinutes(seen),
+                    CompletedDownloadAt = DateTime.UtcNow, CreatedAt = DateTime.UtcNow.AddMinutes(seen), UpdatedAt = DateTime.UtcNow
+                };
+                database.ImportOperations.Add(import);
+                database.SeedReleaseOperations.Add(new SeedReleaseOperation
+                {
+                    ImportOperationId = import.Id, GrabId = pack.Id, EntryId = seriesId, InfoHash = hash, DownloadClientId = import.DownloadClientId, State = SeedReleaseStates.Waiting,
+                    SeedingPath = "/nowhere", LibraryPath = "/nowhere", SeedingPhysicalIdentity = "none", PreparedAt = DateTime.UtcNow, UpdatedAt = DateTime.UtcNow
+                });
+            }
+
+            await database.SaveChangesAsync();
+        }
+
         long Added(JsonElement now, JsonElement then) => now.GetProperty("toDownloadBytes").GetInt64() - then.GetProperty("toDownloadBytes").GetInt64();
         var all = await DiskAsync(admin);
-        Check(Added(all, before) == MovieBytes + SeriesBytes + HeldBytes, "Each download counts once with its known size: " + all);
+        Check(Added(all, before) == MovieBytes + SeriesBytes + HeldBytes + PackBytes - PackThere, "Each download counts once with its known size: " + all);
         var part = await DiskAsync(tvOnly);
-        Check(Added(part, own) == SeriesBytes && Libraries(part).SequenceEqual(["TV"]),
+        Check(Added(part, own) == SeriesBytes + PackBytes - PackThere && Libraries(part).SequenceEqual(["TV"]),
             $"A user of the TV library alone is told of its downloads and its name only: {part}");
         await using (var database = new ModDbContext(dbPath))
         {
+            await database.SeedReleaseOperations.Where(value => added.Contains(value.GrabId)).ExecuteDeleteAsync();
             await database.ImportOperations.Where(value => added.Contains(value.GrabId)).ExecuteDeleteAsync();
             await database.GrabOperations.Where(value => added.Contains(value.Id)).ExecuteDeleteAsync();
         }
