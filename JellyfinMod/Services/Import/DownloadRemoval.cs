@@ -69,6 +69,10 @@ public sealed class DownloadRemoval(
     /// <summary>The client no longer had the torrent, so nothing was deleted there.</summary>
     public const string TorrentGone = "torrent_gone";
 
+    // Another client may have been pointed at the same files, whatever its records say of where they were, so while it has the torrent too
+    // the files are not deleted (Codex review 2026-12-23, fifth round, P1 1).
+    private const string OnAnotherClient = "Another download client has this torrent too, so its files cannot be deleted; remove it without deleting them.";
+
     // How long a client that confirmed a delete may still be deleting.
     private static readonly TimeSpan DeleteWait = TimeSpan.FromSeconds(10);
 
@@ -160,6 +164,10 @@ public sealed class DownloadRemoval(
                 if (request.DeleteFiles && await LibraryUsesAsync(operation, null, cancellationToken))
                     return Refuse(409, DeleteNotAllowed,
                         "Part of this download is already in your library, so its files cannot be deleted; remove it without deleting them.");
+                // The seeds of another client are refused in CheckAsync; an import it still has open will want the files as well.
+                if (request.DeleteFiles && await database.ImportOperations.AnyAsync(value => value.InfoHash == operation.InfoHash &&
+                        value.DownloadClientId != client.Id && ImportStates.Open.Contains(value.State), cancellationToken))
+                    return Refuse(409, DeleteNotAllowed, OnAnotherClient);
                 var seeds = await OpenSeedsAsync(operation, cancellationToken);
                 var (verified, refused) = await CheckAsync(torrent, grab, client, seeds, request.DeleteFiles, [], true, cancellationToken);
                 if (refused is not null) return (new(null, refused), null);
@@ -265,7 +273,7 @@ public sealed class DownloadRemoval(
 
     /// <summary>
     /// The releases still open of the torrent an import belongs to, those whose library file has gone included, and those of the same torrent
-    /// on another client: that client may have been pointed at the same files since (Codex review 2026-12-23, fourth round, P1 2).
+    /// on another client, which <see cref="CheckAsync"/> refuses.
     /// </summary>
     private Task<List<SeedReleaseOperation>> OpenSeedsAsync(ImportOperation operation, CancellationToken cancellationToken) =>
         database.SeedReleaseOperations.AsNoTracking().Where(seed => (seed.GrabId == operation.GrabId || seed.InfoHash == operation.InfoHash) &&
@@ -410,6 +418,7 @@ public sealed class DownloadRemoval(
         if (grab is null || !torrent.Labels.Contains(GrabService.OwnerLabel(grab.Id), StringComparer.Ordinal))
             return Refused(409, deleting ? DeleteNotAllowed : SeedReleaseReasons.NotOwned,
                 "JellyfinMod did not add this torrent; remove it in the client.");
+        if (deleting && seeds.Any(seed => seed.DownloadClientId != client.Id)) return Refused(409, DeleteNotAllowed, OnAnotherClient);
         var mappings = await database.DownloadClientPathMappings.AsNoTracking()
             .Where(mapping => mapping.DownloadClientId == client.Id).ToListAsync(cancellationToken);
         // Every path the removal deletes, resolved through every symbolic link: an alias in the download folder that
