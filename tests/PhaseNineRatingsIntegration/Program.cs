@@ -305,7 +305,7 @@ static async Task RunAsync(string folder, CapturingLoggerProvider logs)
     // ---- Defaults (D274): on, no key, 14 days, 500 a day, IMDb, RT critics, RT audience, TMDB, Trakt.
     var settings = await Settings();
     Assert(settings.GetProperty("enabled").GetBoolean() && !settings.GetProperty("apiKeyConfigured").GetBoolean() &&
-        settings.GetProperty("refreshDays").GetInt32() == 14 && settings.GetProperty("dailyBudget").GetInt32() == 500 &&
+        settings.GetProperty("refreshDays").GetInt32() == 7 && settings.GetProperty("dailyBudget").GetInt32() == 500 &&
         string.Join(",", settings.GetProperty("defaultSources").EnumerateArray().Select(value => value.GetString())) == "imdb,tomatoes_critic,tomatoes_audience,tmdb,trakt" &&
         settings.GetProperty("availableSources").GetArrayLength() == 9 && !settings.GetProperty("verified").GetBoolean(),
         "The ratings settings start on, without a key, every 14 days, 500 calls a day, showing IMDb, RT critics, RT audience, TMDB and Trakt (D274)");

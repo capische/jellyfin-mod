@@ -27,7 +27,7 @@ public class RatingsSettings
     public string? ApiKeyRef { get; set; }
 
     /// <summary>Gets or sets how many days a title's ratings stay current before they are fetched again.</summary>
-    public int RefreshDays { get; set; } = 14;
+    public int RefreshDays { get; set; } = 7;
 
     /// <summary>Gets or sets the most ratings HTTP calls per UTC day, MDBList and Wikidata, manual refreshes and Tests included.</summary>
     public int DailyBudget { get; set; } = 500;
