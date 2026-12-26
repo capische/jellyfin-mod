@@ -404,7 +404,8 @@ public sealed class EntriesController(
     /// <summary>
     /// The plugin's part of a Jellyfin title's page in one answer (ip.23): the entry of the item, as <c>Entries?jellyfinItemId=</c>
     /// finds it, and its detail, as <c>Entries/{id}</c> answers it, which a page used to ask one after the other. A title the user may
-    /// not see, one that is not there and one without an entry answer alike: no entry.
+    /// not see, one that is not there and one without an entry answer alike: no entry. The episodes Jellyfin has come without their
+    /// overview and credits, over half of a long show's answer, which its page reads from Jellyfin (ip.30).
     /// </summary>
     [HttpGet("/JellyfinMod/Title/{itemId:guid}")]
     public async Task<ActionResult<TitleResult>> Title(Guid itemId, CancellationToken cancellationToken)
@@ -415,7 +416,7 @@ public sealed class EntriesController(
         // The list's own lookup and order, without its rows' queue state, which the detail reads itself.
         var visible = await VisibleAsync(user, database.Entries.AsNoTracking(), null, itemId, cancellationToken);
         var entry = visible.OrderBy(found => found.Title).ThenBy(found => found.Id).FirstOrDefault();
-        return new TitleResult(entry is null || !await CanOpenAsync(user, entry) ? null : await BuildDetail(entry, cancellationToken));
+        return new TitleResult(entry is null || !await CanOpenAsync(user, entry) ? null : await BuildDetail(entry, cancellationToken, forTitle: true));
     }
 
     /// <summary>Updates admin-controlled future monitoring; unsupported settings are rejected.</summary>
@@ -1324,7 +1325,7 @@ public sealed class EntriesController(
         return result;
     }
 
-    private async Task<EntryDetail> BuildDetail(Entry entry, CancellationToken cancellationToken)
+    private async Task<EntryDetail> BuildDetail(Entry entry, CancellationToken cancellationToken, bool forTitle = false)
     {
         var user = access.GetUser(User)!;
         var history = await database.History.AsNoTracking().Where(h => h.EntryId == entry.Id).OrderByDescending(h => h.CreatedAt).ThenBy(h => h.Id).ToListAsync(cancellationToken);
@@ -1364,6 +1365,13 @@ public sealed class EntriesController(
             if (item is { IsPlaceHolder: true, ParentIndexNumber: { } season, IndexNumber: { } number } &&
                 JellyfinMod.Services.Placeholders.PlaceholderItems.IsOwn(item.Path))
                 placeholders.TryAdd((season, number), item.Id);
+        // Only an episode that is its own item there, under its own number: one a combined file covers takes its words from here.
+        var native = !forTitle ? [] : visibleItems.OfType<MediaBrowser.Controller.Entities.TV.Episode>()
+            .GroupBy(item => item.Id).ToDictionary(group => group.Key, group => (group.First().ParentIndexNumber, group.First().IndexNumber));
+        bool WordsInJellyfin(Episode episode) =>
+            (episode.State == FileState.OnDisk ? episode.JellyfinItemId
+                : placeholders.TryGetValue((episode.SeasonNumber, episode.EpisodeNumber), out var held) ? held : null) is { } itemId &&
+            native.TryGetValue(itemId, out var number) && number == (episode.SeasonNumber, episode.EpisodeNumber);
         // The newest grab per target supplies the acquisition summary; file availability stays separate (P4.A6).
         var grabs = await database.GrabOperations.AsNoTracking().Where(operation => operation.EntryId == entry.Id)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
@@ -1390,7 +1398,7 @@ public sealed class EntriesController(
         var episodeDtos = new List<EpisodeDto>();
         foreach (var e in readableEpisodes)
             episodeDtos.Add(new EpisodeDto(e, RetentionSummaries.ForViewer(RetentionSummaries.ForTarget(entry, policy,
-                evaluations.GetValueOrDefault(e.Id), e), isAdmin), Summary(e.Id), projections.GetValueOrDefault(e.Id))
+                evaluations.GetValueOrDefault(e.Id), e), isAdmin), Summary(e.Id), projections.GetValueOrDefault(e.Id), WordsInJellyfin(e))
             {
                 RetentionWarning = warnings.GetValueOrDefault(e.Id),
                 PlayableItemId = playable.TryGetValue(e.Id, out var playableEpisode) ? playableEpisode : null,

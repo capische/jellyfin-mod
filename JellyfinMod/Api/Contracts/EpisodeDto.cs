@@ -5,7 +5,7 @@ namespace JellyfinMod.Api.Contracts;
 
 /// <summary>One individually tracked episode in a series entry.</summary>
 public sealed class EpisodeDto(Episode episode, RetentionSummaryDto? retention = null, AcquisitionSummaryDto? acquisition = null,
-    JellyfinMod.Services.Import.ProjectedAcquisition? projected = null)
+    JellyfinMod.Services.Import.ProjectedAcquisition? projected = null, bool wordsInJellyfin = false)
 {
     // A downloading episode keeps its file availability; only its state and progress are projected (P5.I3).
     private readonly JellyfinMod.Services.Import.ProjectedAcquisition? _projected = episode.State == FileState.OnDisk ? null : projected;
@@ -28,9 +28,9 @@ public sealed class EpisodeDto(Episode episode, RetentionSummaryDto? retention =
     /// <summary>Gets title.</summary>
     [JsonPropertyName("title")]
     public string Title { get; } = episode.Title;
-    /// <summary>Gets overview.</summary>
+    /// <summary>Gets overview; null in a title's answer for an episode whose page reads it from Jellyfin (ip.30).</summary>
     [JsonPropertyName("overview")]
-    public string? Overview { get; } = episode.Overview;
+    public string? Overview { get; } = wordsInJellyfin ? null : episode.Overview;
     /// <summary>Gets stillPath.</summary>
     [JsonPropertyName("stillPath")]
     public string? StillPath { get; } = episode.StillPath;
@@ -42,10 +42,11 @@ public sealed class EpisodeDto(Episode episode, RetentionSummaryDto? retention =
     public int? RuntimeMinutes { get; } = episode.RuntimeMinutes;
     /// <summary>
     /// Gets TMDB's guest stars and crew of the episode (P1.FU15); null until the series' list is loaded with credits, empty
-    /// lists where TMDB names nobody.
+    /// lists where TMDB names nobody. Null too in a title's answer for an episode whose page reads them from Jellyfin (ip.30).
     /// </summary>
     [JsonPropertyName("credits"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
-    public JellyfinMod.Services.EpisodeCredits? Credits { get; } = JellyfinMod.Services.EpisodeCredits.Read(episode.CreditsJson);
+    public JellyfinMod.Services.EpisodeCredits? Credits { get; } = wordsInJellyfin ? null
+        : JellyfinMod.Services.EpisodeCredits.Read(episode.CreditsJson);
     /// <summary>Gets the episode's own retention override: inherit, days or never (P10.E3).</summary>
     [JsonPropertyName("retentionPolicy")]
     public string RetentionPolicy { get; } = RetentionPolicies.ToWire(episode.RetentionPolicy);
