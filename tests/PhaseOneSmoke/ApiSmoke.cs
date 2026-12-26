@@ -495,7 +495,29 @@ internal static class ApiSmoke
             return titleJson.RootElement.GetProperty("entry").GetRawText();
         }
 
-        Assert(await TitleOf(titlePath) == await client.GetStringAsync($"/JellyfinMod/Entries/{seriesId}"), "A title's entry in one answer is the entry's own detail");
+        // It leaves out the words of the episodes Jellyfin has itself (ip.30), and nothing else: another episode keeps its own.
+        Guid[] worded;
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var rows = await database.Episodes.Where(episode => episode.EntryId == Guid.Parse(seriesId)).ToListAsync();
+            foreach (var row in rows) (row.Overview, row.CreditsJson) = ("Smoke overview", "{\"guestStars\":[],\"crew\":[]}");
+            await database.SaveChangesAsync();
+            worded = [.. rows.Where(row => row.JellyfinItemId == nativeEpisode.Id && row.State == FileState.OnDisk &&
+                row.SeasonNumber == nativeEpisode.ParentIndexNumber && row.EpisodeNumber == nativeEpisode.IndexNumber).Select(row => row.Id)];
+        }
+
+        Assert(worded.Length == 1, "One of the series' episodes is Jellyfin's own");
+        var whole = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"/JellyfinMod/Entries/{seriesId}"))!;
+        foreach (var episode in whole["episodes"]!.AsArray())
+        {
+            Assert((string?)episode!["overview"] == "Smoke overview" && episode["credits"] is not null, "The entry's own detail has every episode's words");
+            if (!worded.Contains(Guid.Parse((string)episode["id"]!))) continue;
+            episode.AsObject().Remove("overview");
+            episode["credits"] = null;
+        }
+
+        Assert(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(await TitleOf(titlePath)), whole),
+            "A title's entry in one answer is the entry's own detail, less the words Jellyfin has");
         Assert(await TitleOf($"/JellyfinMod/Title/{Guid.NewGuid()}") == "null", "A title that is not there has no entry");
         client.DefaultRequestHeaders.Remove("X-Smoke-User");
         Assert((await client.GetAsync(nativeLookup)).StatusCode == HttpStatusCode.Unauthorized, "Native entry lookup requires authentication");
