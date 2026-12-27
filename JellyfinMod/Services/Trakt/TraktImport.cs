@@ -69,8 +69,10 @@ public sealed class TraktImport(
         // The gate: Trakt's activity stamps (a hash: the body is long), the person's options and the library as it is: a hash of
         // every title's id, provider ids and numbering, and of each series its episodes belong to, so a corrected id or numbering
         // opens it as an addition does (hard-coded audit, finding 35; Astra re-review, P2 9). Only each series is read besides.
+        // "episodes": an import from before 2026-12-26 read no episodes, so its stamp does not count.
         var stamp = JsonSerializer.Serialize(new
         {
+            reads = "episodes",
             trakt = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(activities.Body?.ToJsonString() ?? string.Empty))),
             options = $"{account.ImportWatched}{account.ImportProgress}{account.FirstSyncDone}{account.ExcludedLibraryIds}{(placeholdersOnly ? "/placeholders" : string.Empty)}",
             library = LibraryStamp(items, library)
@@ -81,9 +83,7 @@ public sealed class TraktImport(
         var changed = new List<(BaseItem Item, string State, int? Detail, DateTime At)>();
         if (account.ImportWatched)
         {
-            var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
-            var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
-            if (movies is null || shows is null) return new(0, "Trakt could not be reached");
+            if (await trakt.GetWatchedAsync(token, cancellationToken, log).ConfigureAwait(false) is not var (movies, shows)) return new(0, "Trakt could not be read");
             foreach (var item in items)
             {
                 var watch = Watch(item, movies, shows);

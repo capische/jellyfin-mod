@@ -297,9 +297,7 @@ public sealed class TraktSyncService(
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var movies = await trakt.GetAllAsync("/sync/watched/movies", token, cancellationToken, log).ConfigureAwait(false);
-            var shows = movies is null ? null : await trakt.GetAllAsync("/sync/watched/shows", token, cancellationToken, log).ConfigureAwait(false);
-            if (movies is null || shows is null) return (0, "Trakt could not be reached");
+            if (await trakt.GetWatchedAsync(token, cancellationToken, log).ConfigureAwait(false) is not var (movies, shows)) return (0, "Trakt could not be read");
 
             var send = new List<(BaseItem Item, DateTime? At)>();
             var failed = new HashSet<Guid>();
