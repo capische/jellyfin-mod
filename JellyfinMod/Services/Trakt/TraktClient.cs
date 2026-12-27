@@ -95,6 +95,18 @@ public sealed class TraktClient(IHttpClientFactory http, TraktStockPlugin stock,
         return items;
     }
 
+    /// <summary>
+    /// What the person has watched. Trakt lists a show's seasons and episodes only with <c>extended=progress</c>. A show without
+    /// them is no answer, not a show without plays: read as that, every episode was sent again and none came back (2026-12-26).
+    /// </summary>
+    /// <returns>Null when Trakt could not be reached, or did not say which episodes.</returns>
+    public async Task<(List<JsonNode> Movies, List<JsonNode> Shows)?> GetWatchedAsync(string accessToken, CancellationToken cancellationToken, bool logBody = false)
+    {
+        var movies = await GetAllAsync("/sync/watched/movies", accessToken, cancellationToken, logBody).ConfigureAwait(false);
+        var shows = movies is null ? null : await GetAllAsync("/sync/watched/shows?extended=progress", accessToken, cancellationToken, logBody).ConfigureAwait(false);
+        return movies is null || shows is null || shows.Any(show => show["seasons"] is not JsonArray) ? null : (movies, shows);
+    }
+
     /// <summary>In the test pace (<c>TraktExportTestMinutes</c> set) every wait is a thirtieth, so a run rides out a 502 in a second.</summary>
     private static TimeSpan Pace(TimeSpan wait) => (Plugin.Instance?.Configuration.TraktExportTestMinutes ?? 0) > 0 ? wait / 30 : wait;
 
