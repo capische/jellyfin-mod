@@ -40,6 +40,19 @@ public sealed class LeanItemQueries(ILibraryManager library, IItemQueryHelpers? 
             .Where(row => row.Series is not null && row.Last is not null).ToDictionary(row => row.Series!.Value, row => row.Last!.Value);
 
     /// <summary>
+    /// What a title's detail needs of each episode of <see cref="LibraryAccess.GetEpisodes"/>, in its order (Jellyfin lists a series'
+    /// episodes by sort name): the episodes are the ones <see cref="LibraryAccess.GetEpisodeIds"/> names.
+    /// </summary>
+    public List<ListedEpisode> EpisodesOf(User user, BaseItem series, IReadOnlySet<Guid> ids) =>
+        Query(user, new InternalItemsQuery(user)
+            {
+                IncludeItemTypes = [Jellyfin.Data.Enums.BaseItemKind.Episode], Recursive = true, IsVirtualItem = false,
+                SeriesPresentationUniqueKey = series.GetPresentationUniqueKey()
+            }, (items, _) => items.OrderBy(item => item.SortName)
+                .Select(item => new ListedEpisode(item.Id, item.Path, item.ParentIndexNumber, item.IndexNumber)))
+            .Where(episode => ids.Contains(episode.Id)).ToList();
+
+    /// <summary>
     /// The stored JSON of those of these items whose JSON holds <paramref name="containing"/> (fields Jellyfin keeps only there, such
     /// as an episode's last number): the database leaves the others out, so only the few that carry the field are read.
     /// </summary>
@@ -53,3 +66,6 @@ public sealed class LeanItemQueries(ILibraryManager library, IItemQueryHelpers? 
             .ToDictionary(row => row.Id, row => row.Data);
     }
 }
+
+/// <summary>One episode Jellyfin lists, by its path and numbers.</summary>
+public sealed record ListedEpisode(Guid Id, string? Path, int? Season, int? Number);

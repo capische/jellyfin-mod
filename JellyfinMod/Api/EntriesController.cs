@@ -34,7 +34,8 @@ public sealed class EntriesController(
     JellyfinMod.Services.Placeholders.PlaceholderSyncQueue? placeholderQueue = null,
     JellyfinMod.Services.Placeholders.PlaceholderService? placeholderService = null,
     JellyfinMod.Services.Ratings.RatingsStore? ratings = null,
-    JellyfinMod.Services.Ratings.RatingsAutoFetch? ratingsFetch = null) : ControllerBase
+    JellyfinMod.Services.Ratings.RatingsAutoFetch? ratingsFetch = null,
+    LeanItemQueries? lean = null) : ControllerBase
 {
     /// <summary>
     /// The catalog entries a placeholder movie or series of the plugin's stands for (P1.FU26, P1.FU30): a placeholder is never
@@ -1338,6 +1339,13 @@ public sealed class EntriesController(
             .Join(database.EpisodeBindings.AsNoTracking(), episode => episode.Id, binding => binding.EpisodeId, (_, binding) => binding)
             .ToListAsync(cancellationToken).ConfigureAwait(false)).ToLookup(binding => binding.EpisodeId));
 
+    /// <summary>The series' episodes the user may see, read as rows: an item built for each took most of a long show's answer.</summary>
+    private IReadOnlyList<ListedEpisode> ListedEpisodes(Jellyfin.Database.Implementations.Entities.User user, MediaBrowser.Controller.Entities.BaseItem series) =>
+        lean is { Available: true }
+            ? lean.EpisodesOf(user, series, access.GetEpisodeIds(user, series))
+            : access.GetEpisodes(user, series).OfType<MediaBrowser.Controller.Entities.TV.Episode>()
+                .Select(item => new ListedEpisode(item.Id, item.Path, item.ParentIndexNumber, item.IndexNumber)).ToList();
+
     private async Task<EntryDetail> BuildDetail(Entry entry, CancellationToken cancellationToken, bool forTitle = false)
     {
         var user = access.GetUser(User)!;
@@ -1350,17 +1358,18 @@ public sealed class EntriesController(
         var policy = await database.RetentionPolicySnapshots.AsNoTracking().SingleOrDefaultAsync(
             item => item.Id == RetentionPolicyService.PolicyId, cancellationToken).ConfigureAwait(false);
         var visibleEpisodeIds = new HashSet<Guid>();
-        IReadOnlyList<MediaBrowser.Controller.Entities.BaseItem> visibleItems = [];
+        IReadOnlyList<ListedEpisode> visibleItems = [];
         // A title with no file shows through its placeholder item (P1.FU26): a series' placeholders are its episodes' items.
         var titleItem = placeholderService is null ? null : await placeholderService.TitleItemIdAsync(entry, cancellationToken).ConfigureAwait(false);
-        if ((entry.JellyfinItemId ?? (entry.MediaType == "series" ? titleItem : null)) is { } nativeId)
+        if (entry.MediaType == "series" && (entry.JellyfinItemId ?? titleItem) is { } nativeId &&
+            access.NativeItem(user, "series", entry.TargetLibraryId, nativeId) is { } series)
         {
-            var series = access.NativeItem(user, "series", entry.TargetLibraryId, nativeId);
-            if (series is not null) visibleItems = access.GetEpisodes(user, series);
+            visibleItems = ListedEpisodes(user, series);
             visibleEpisodeIds.UnionWith(visibleItems.Select(item => item.Id));
         }
         // Further versions of readable episodes are readable too: an episode covered by S01E01-E02 grouped under S01E01
         // points at that version, which Jellyfin's queries leave out (V1, review P2-6).
+        if (visibleEpisodeIds.Count > 0)
         {
             // Only a version this user may see itself: its own tags or parental rating can hide it (review P2-12).
             var mains = visibleEpisodeIds.ToArray();
@@ -1374,13 +1383,11 @@ public sealed class EntriesController(
         // The placeholder Jellyfin holds for a missing episode, by season and episode (P1.FU24): the item its card, row and page
         // stand for, so the web finds the episode (and its download) from it.
         var placeholders = new Dictionary<(int Season, int Episode), Guid>();
-        foreach (var item in visibleItems.OfType<MediaBrowser.Controller.Entities.TV.Episode>())
-            if (item is { IsPlaceHolder: true, ParentIndexNumber: { } season, IndexNumber: { } number } &&
-                JellyfinMod.Services.Placeholders.PlaceholderItems.IsOwn(item.Path))
+        foreach (var item in visibleItems)
+            if (item is { Season: { } season, Number: { } number } && JellyfinMod.Services.Placeholders.PlaceholderItems.IsOwn(item.Path))
                 placeholders.TryAdd((season, number), item.Id);
         // Only an episode that is its own item there, under its own number: one a combined file covers takes its words from here.
-        var native = !forTitle ? [] : visibleItems.OfType<MediaBrowser.Controller.Entities.TV.Episode>()
-            .GroupBy(item => item.Id).ToDictionary(group => group.Key, group => (group.First().ParentIndexNumber, group.First().IndexNumber));
+        var native = !forTitle ? [] : visibleItems.DistinctBy(item => item.Id).ToDictionary(item => item.Id, item => (item.Season, item.Number));
         bool WordsInJellyfin(Episode episode) =>
             (episode.State == FileState.OnDisk ? episode.JellyfinItemId
                 : placeholders.TryGetValue((episode.SeasonNumber, episode.EpisodeNumber), out var held) ? held : null) is { } itemId &&
