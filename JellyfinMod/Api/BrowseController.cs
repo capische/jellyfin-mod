@@ -50,15 +50,10 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         var native = access.GetNativeItems(user, request.MediaType, request.TargetLibraryId, query => query.CollapseBoxSetItems = null);
         var nativeIds = native.Select(item => item.Id).ToHashSet();
         var entries = (await query.ToListAsync(cancellationToken)).Where(entry => access.CanRead(user, entry, nativeIds)).ToArray();
-        var entryIds = entries.Select(entry => entry.Id).ToArray();
-        var evaluations = await database.RetentionEvaluations.AsNoTracking()
-            .Where(evaluation => entryIds.Contains(evaluation.EntryId))
-            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
-        // A series summary and the due filter read only episodes this requester may see: an episode hidden by a tag or a
-        // rating must not make its series look due or narrow its deadline (whole-review chunk 3b, P2 4; P3.T15). Only a
-        // user with content restrictions can be denied a single episode of a series they can see.
-        if (request.MediaType == "series" && LibraryAccess.HasContentRestrictions(user) && evaluations.Any(evaluation => evaluation.EpisodeId.HasValue))
-            evaluations = await ReadableEpisodeEvaluationsAsync(user, native, entries, evaluations, cancellationToken).ConfigureAwait(false);
+        // The due filter and the state filter look at every title; without them only the page's titles are read, after paging.
+        var evaluations = request.DueWithinDays.HasValue
+            ? await EvaluationsAsync(user, request.MediaType, native, entries, cancellationToken).ConfigureAwait(false)
+            : null;
         var retentionPolicy = await database.RetentionPolicySnapshots.AsNoTracking().SingleOrDefaultAsync(
             policy => policy.Id == RetentionPolicyService.PolicyId, cancellationToken).ConfigureAwait(false);
         // A series is played when all its episodes are; only the native query applies Jellyfin's episode-based
@@ -118,14 +113,16 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             var search = sortNames.GetSearchKey(request.Query);
             candidates = candidates.Where(row => row.SearchValues.Any(value => sortNames.GetSearchKey(value).Contains(search, StringComparison.Ordinal)));
         }
-        var projections = await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots, entryIds, cancellationToken);
+        var projections = request.State.Length > 0
+            ? await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots, entries.Select(entry => entry.Id).ToArray(), cancellationToken)
+            : null;
         // A placeholder row is in the entry's state (not downloaded, downloading), never on disk.
-        if (request.State.Length > 0) candidates = candidates.Where(row => request.State.Contains(row.Native is null || row.IsPlaceholder
-            ? new EntryDto(row.Entry!, projections.GetValueOrDefault(row.Entry!.Id)).State : "onDisk"));
-        if (request.DueWithinDays.HasValue)
+        if (projections is { } states) candidates = candidates.Where(row => request.State.Contains(row.Native is null || row.IsPlaceholder
+            ? new EntryDto(row.Entry!, states.GetValueOrDefault(row.Entry!.Id)).State : "onDisk"));
+        if (evaluations is not null)
         {
-            var deadline = DateTime.UtcNow.AddDays(request.DueWithinDays.Value);
-            var dueEntryIds = evaluations.Where(evaluation => evaluation.State == RetentionEvaluationStates.Scheduled &&
+            var deadline = DateTime.UtcNow.AddDays(request.DueWithinDays!.Value);
+            var dueEntryIds = evaluations.SelectMany(group => group).Where(evaluation => evaluation.State == RetentionEvaluationStates.Scheduled &&
                     evaluation.Deadline.HasValue && evaluation.Deadline.Value <= deadline)
                 .Select(evaluation => evaluation.EntryId).ToHashSet();
             candidates = candidates.Where(row => row.Entry is { State: FileState.OnDisk } &&
@@ -152,6 +149,10 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         var options = new DtoOptions { Fields = [ItemFields.PrimaryImageAspectRatio, ItemFields.MediaSourceCount, ItemFields.DateCreated] };
         var pageRows = page.ToArray();
         page = pageRows;
+        var pageEntries = pageRows.Where(row => row.Entry is not null).Select(row => row.Entry!).ToArray();
+        evaluations ??= await EvaluationsAsync(user, request.MediaType, native, pageEntries, cancellationToken).ConfigureAwait(false);
+        projections ??= await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots, pageEntries.Select(entry => entry.Id).ToArray(),
+            cancellationToken);
         var cardRatings = await CardRatingsAsync(request.RatingSource, pageRows, cancellationToken).ConfigureAwait(false);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
             row.Native is null ? null : dto.GetBaseItemDto(row.Native, options, user), row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id))
@@ -159,7 +160,7 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
                 PlaceholderItemId = row.IsPlaceholder ? row.Native!.Id : null
             },
             row.Entry is null ? null : RetentionSummaries.ForViewer(
-                RetentionSummaries.ForEntry(row.Entry, retentionPolicy, evaluations), isAdmin))
+                RetentionSummaries.ForEntry(row.Entry, retentionPolicy, evaluations[row.Entry.Id]), isAdmin))
         {
             Rating = cardRatings?.GetValueOrDefault(row.Identity)
         }).ToArray();
@@ -254,6 +255,23 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         return result;
     }
 
+    /// <summary>
+    /// The retention evaluations of these titles, by title. A series summary and the due filter read only episodes this requester may
+    /// see: an episode hidden by a tag or a rating must not make its series look due or narrow its deadline (whole-review chunk 3b,
+    /// P2 4; P3.T15). Only a user with content restrictions can be denied a single episode of a series they can see.
+    /// </summary>
+    private async Task<ILookup<Guid, RetentionEvaluation>> EvaluationsAsync(Jellyfin.Database.Implementations.Entities.User user, string mediaType,
+        IReadOnlyList<BaseItem> native, IReadOnlyList<Entry> entries, CancellationToken cancellationToken)
+    {
+        var entryIds = entries.Select(entry => entry.Id).ToArray();
+        var evaluations = await database.RetentionEvaluations.AsNoTracking()
+            .Where(evaluation => entryIds.Contains(evaluation.EntryId))
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (mediaType == "series" && LibraryAccess.HasContentRestrictions(user) && evaluations.Any(evaluation => evaluation.EpisodeId.HasValue))
+            evaluations = await ReadableEpisodeEvaluationsAsync(user, native, entries, evaluations, cancellationToken).ConfigureAwait(false);
+        return evaluations.ToLookup(evaluation => evaluation.EntryId);
+    }
+
     /// <summary>The evaluations of movies, series and of the episodes this user may read, as the detail page reads them.</summary>
     private async Task<RetentionEvaluation[]> ReadableEpisodeEvaluationsAsync(Jellyfin.Database.Implementations.Entities.User user,
         IReadOnlyList<BaseItem> native, IReadOnlyList<Entry> entries, RetentionEvaluation[] evaluations, CancellationToken cancellationToken)
@@ -269,7 +287,7 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             var entry = entries.FirstOrDefault(candidate => candidate.Id == group.Key);
             var visible = new HashSet<Guid>();
             if (entry?.JellyfinItemId is { } seriesId && nativeById.TryGetValue(seriesId, out var series))
-                visible.UnionWith(access.GetEpisodes(user, series).Select(item => item.Id));
+                visible.UnionWith(access.GetEpisodeIds(user, series));
             // Further versions of readable episodes, which Jellyfin's queries leave out, when the user may see them (V1).
             var mains = visible.ToArray();
             visible.UnionWith((await database.EpisodeBindings.AsNoTracking()
