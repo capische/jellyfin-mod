@@ -244,6 +244,8 @@ public class ModDbContext : DbContext
             e.HasIndex(x => new { x.EntryId, x.TmdbId }).IsUnique().HasFilter("\"TmdbId\" <> 0");
             e.HasIndex(x => new { x.EntryId, x.SeasonNumber, x.EpisodeNumber }, "IX_Episodes_EntryId_Position")
                 .IsUnique().HasFilter("\"TmdbId\" = 0");
+            // An episode's item finds its title (ip.43).
+            e.HasIndex(x => x.JellyfinItemId);
             e.Ignore(x => x.IsPositionIdentity);
             e.Ignore(x => x.VoteAverage);
             e.HasOne<Entry>().WithMany().HasForeignKey(x => x.EntryId).OnDelete(DeleteBehavior.Cascade);
@@ -258,6 +260,8 @@ public class ModDbContext : DbContext
         b.Entity<EpisodeBinding>(e =>
         {
             e.HasIndex(x => x.JellyfinItemId).IsUnique();
+            // The further versions of a main episode (ip.43).
+            e.HasIndex(x => x.OwnerItemId);
             e.HasOne<Episode>().WithMany().HasForeignKey(x => x.EpisodeId).OnDelete(DeleteBehavior.Cascade);
         });
 
@@ -305,6 +309,8 @@ public class ModDbContext : DbContext
             e.HasIndex(x => x.ActionId);
             e.HasIndex(x => new { x.BindingId, x.State });
             e.HasIndex(x => x.PhysicalIdentity);
+            // A reclaimed item finds the title it belonged to (ip.43).
+            e.HasIndex(x => x.JellyfinItemId);
             e.HasIndex(x => x.PreparedAt);
             // Reclamation operations are the audit trail of deleted media; removing an entry or episode
             // must detach them, never cascade them away (P3.T10).

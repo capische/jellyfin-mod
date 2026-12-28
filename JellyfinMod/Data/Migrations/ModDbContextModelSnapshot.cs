@@ -846,6 +846,8 @@ namespace JellyfinMod.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("JellyfinItemId");
+
                     b.HasIndex("EntryId", "TmdbId")
                         .IsUnique()
                         .HasFilter("\"TmdbId\" <> 0");
@@ -899,6 +901,8 @@ namespace JellyfinMod.Data.Migrations
 
                     b.HasIndex("JellyfinItemId")
                         .IsUnique();
+
+                    b.HasIndex("OwnerItemId");
 
                     b.ToTable("EpisodeBindings");
                 });
@@ -2024,6 +2028,8 @@ namespace JellyfinMod.Data.Migrations
                     b.HasIndex("EntryId");
 
                     b.HasIndex("EpisodeId");
+
+                    b.HasIndex("JellyfinItemId");
 
                     b.HasIndex("PhysicalIdentity");
 
