@@ -16,36 +16,79 @@ namespace JellyfinMod.Services.Automation;
 public sealed class VersionReader(ModDbContext database, IMediaSourceManager? mediaSources, UnixFileInspector files,
     ILibraryManager? library = null, IUserDataManager? userData = null)
 {
-    /// <summary>Reads the versions of a movie entry or one episode.</summary>
+    /// <summary>Reads the versions of a movie entry.</summary>
     /// <param name="entryId">The entry.</param>
-    /// <param name="episodeId">The episode, or null for a movie.</param>
-    /// <param name="evaluation">The target's retention evaluation.</param>
+    /// <param name="bound">The movie's bindings, as the caller read them.</param>
+    /// <param name="evaluation">The movie's retention evaluation.</param>
     /// <param name="administrator">Whether the viewer is an administrator.</param>
-    /// <param name="cancellationToken">Cancels the read.</param>
     /// <param name="viewer">The viewer, whose own progress marks the version they are part-way through (V1).</param>
-    public async Task<IReadOnlyList<VersionDto>> ForAsync(Guid entryId, Guid? episodeId, RetentionEvaluation? evaluation, bool administrator,
-        CancellationToken cancellationToken, Jellyfin.Database.Implementations.Entities.User? viewer = null)
+    /// <param name="cancellationToken">Cancels the read.</param>
+    public Task<IReadOnlyList<VersionDto>> ForMovieAsync(Guid entryId, IEnumerable<EntryBinding> bound, RetentionEvaluation? evaluation,
+        bool administrator, Jellyfin.Database.Implementations.Entities.User viewer, CancellationToken cancellationToken) =>
+        ReadAsync(entryId, bound.Select(binding => new Bound(binding.Id, binding.JellyfinItemId, binding.OwnerItemId ?? binding.JellyfinItemId,
+            binding.MediaPath, binding.OwnerItemId is null && binding.JellyfinItemId == binding.VersionGroupId)).ToList(), evaluation,
+            administrator, viewer, cancellationToken);
+
+    /// <summary>Reads the versions of one episode; the parameters are <see cref="ForMovieAsync"/>'s, for the episode.</summary>
+    public Task<IReadOnlyList<VersionDto>> ForEpisodeAsync(Guid entryId, IEnumerable<EpisodeBinding> bound, RetentionEvaluation? evaluation,
+        bool administrator, Jellyfin.Database.Implementations.Entities.User viewer, CancellationToken cancellationToken)
     {
-        // A version is a media source: its own item carries the streams and is what Play must ask for, while the
-        // item a client opens is the title that owns it (P6.M6).
-        List<(Guid BindingId, Guid ItemId, Guid OwnerId, string? Path, bool IsDefault)> bindings = episodeId is { } id
-            ? (await database.EpisodeBindings.AsNoTracking().Where(binding => binding.EpisodeId == id).ToListAsync(cancellationToken)
-                .ConfigureAwait(false)).Select(binding => (binding.Id, binding.JellyfinItemId, binding.OwnerItemId ?? binding.JellyfinItemId,
-                    binding.MediaPath, binding.OwnerItemId is null)).ToList()
-            : (await database.EntryBindings.AsNoTracking().Where(binding => binding.EntryId == entryId).ToListAsync(cancellationToken)
-                .ConfigureAwait(false)).Select(binding => (binding.Id, binding.JellyfinItemId,
-                    binding.OwnerItemId ?? binding.JellyfinItemId, binding.MediaPath,
-                    binding.OwnerItemId is null && binding.JellyfinItemId == binding.VersionGroupId)).ToList();
-        if (bindings.Count == 0) return [];
+        var bindings = bound.Select(binding => new Bound(binding.Id, binding.JellyfinItemId, binding.OwnerItemId ?? binding.JellyfinItemId,
+            binding.MediaPath, binding.OwnerItemId is null)).ToList();
         // Jellyfin's own default is its main item; an episode bound before V1 without one gets its first binding (P6.M8).
-        if (episodeId is not null && bindings.Count(binding => binding.IsDefault) != 1)
+        if (bindings.Count(binding => binding.IsDefault) != 1)
             bindings = bindings.Select((binding, index) => binding with { IsDefault = index == 0 }).ToList();
+        return ReadAsync(entryId, bindings, evaluation, administrator, viewer, cancellationToken);
+    }
+
+    /// <summary>
+    /// A file's media streams, read once per reader: whether it can be played and what its version shows are both read from them. A
+    /// read that fails is not kept.
+    /// </summary>
+    public IReadOnlyList<MediaStream> Streams(Guid itemId)
+    {
+        if (!_streams.TryGetValue(itemId, out var streams)) _streams[itemId] = streams = mediaSources?.GetMediaStreams(itemId) ?? [];
+        return streams;
+    }
+
+    private readonly Dictionary<Guid, IReadOnlyList<MediaStream>> _streams = new();
+
+    /// <summary>
+    /// Asks Jellyfin once which of these items have further versions, so the files of the others are not looked for item by item
+    /// (<see cref="UntrackedVersions"/>). Without an answer every item is read on its own.
+    /// </summary>
+    public void Prepare(IReadOnlyCollection<Guid> itemIds)
+    {
+        if (library is null || itemIds.Count == 0) return;
+        try
+        {
+            if (library.GetItemIdsWithAlternateVersions(itemIds.ToArray()) is { } grouped) _single.UnionWith(itemIds.Where(id => !grouped.Contains(id)));
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // Every item is read on its own.
+        }
+    }
+
+    // The items Jellyfin has no further version of.
+    private readonly HashSet<Guid> _single = new();
+
+    /// <summary>
+    /// A bound file. A version is a media source: its own item carries the streams and is what Play must ask for, while the item a
+    /// client opens is the title that owns it (P6.M6).
+    /// </summary>
+    private sealed record Bound(Guid BindingId, Guid ItemId, Guid OwnerId, string? Path, bool IsDefault);
+
+    private async Task<IReadOnlyList<VersionDto>> ReadAsync(Guid entryId, List<Bound> bindings, RetentionEvaluation? evaluation,
+        bool administrator, Jellyfin.Database.Implementations.Entities.User viewer, CancellationToken cancellationToken)
+    {
+        if (bindings.Count == 0) return [];
         var trackedCount = bindings.Count;
         // Files Jellyfin plays for the title that the plugin has not bound yet are rows too, so the list never hides a copy
         // that Delete would remove or that holds a quality (V1, analysis C11, C12).
         foreach (var untracked in UntrackedVersions(bindings.Select(binding => binding.OwnerId).Distinct(),
                      bindings.Select(binding => binding.ItemId).ToHashSet(), bindings.Select(binding => binding.Path)))
-            bindings.Add((Guid.Empty, untracked.Item.Id, bindings[0].OwnerId, untracked.Path, false));
+            bindings.Add(new Bound(Guid.Empty, untracked.Item.Id, bindings[0].OwnerId, untracked.Path, false));
         // With a copy the plugin has not bound yet, no bound copy is the last one and none is removed until
         // reconciliation binds it (review P2-8).
         var untrackedCount = bindings.Count - trackedCount;
@@ -58,7 +101,7 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
             IReadOnlyList<MediaStream> streams = [];
             try
             {
-                streams = mediaSources?.GetMediaStreams(binding.ItemId) ?? [];
+                streams = Streams(binding.ItemId);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
@@ -95,7 +138,7 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
             // is readable (review P2-12); it still counts above, so no row claims to be the last copy. A version whose item
             // cannot be read now cannot be shown to be visible, so it is left out too (re-review P-3); Remove and Keep answer
             // 404 for it through LibraryAccess.CanSeeVersion.
-            if (viewer is not null && (!read || !LibraryAccess.CanSeeVersion(viewer, native))) continue;
+            if (!read || !LibraryAccess.CanSeeVersion(viewer, native)) continue;
             var progress = UserProgress(viewer, native);
             result.Add(new VersionDto(binding.OwnerId, binding.ItemId.ToString("N", CultureInfo.InvariantCulture), binding.BindingId,
                 label ?? Label(binding.Path),
@@ -166,7 +209,9 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
             try
             {
                 if (library.GetItemById(owner) is not Video video) continue;
-                result.AddRange(NativeVersions.Read(library, NativeVersions.MainOf(library, video), null).Versions
+                var main = NativeVersions.MainOf(library, video);
+                if (boundItems.Contains(main.Id) && _single.Contains(main.Id)) continue;
+                result.AddRange(NativeVersions.Read(library, main, null).Versions
                     .Where(version => !boundItems.Contains(version.Item.Id) && !paths.Contains(version.Path)));
             }
             catch (Exception error) when (error is not OutOfMemoryException)
@@ -194,11 +239,11 @@ public sealed class VersionReader(ModDbContext database, IMediaSourceManager? me
     }
 
     /// <summary>The viewer's own source history, before the host projects alternate history onto the primary DTO.</summary>
-    private UserItemData? UserProgress(Jellyfin.Database.Implementations.Entities.User? viewer, BaseItem? native)
+    private UserItemData? UserProgress(Jellyfin.Database.Implementations.Entities.User viewer, BaseItem? native)
     {
         try
         {
-            return viewer is not null && native is not null ? userData?.GetUserData(viewer, native) : null;
+            return native is not null ? userData?.GetUserData(viewer, native) : null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {

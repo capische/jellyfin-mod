@@ -1136,7 +1136,7 @@ public sealed class EntriesController(
     /// viewer gets the date (PHASE10 Q11 overrides the T15 date hiding for this warning only).
     /// </summary>
     private async Task<Dictionary<Guid, RetentionWarningDto>> RetentionWarningsAsync(Entry entry, IReadOnlyList<Episode> episodes,
-        RetentionPolicySnapshot? policy, IReadOnlyDictionary<Guid, RetentionEvaluation> evaluations, IReadOnlyList<HistoryRecord> history,
+        TitleBindings bindings, RetentionPolicySnapshot? policy, IReadOnlyDictionary<Guid, RetentionEvaluation> evaluations, IReadOnlyList<HistoryRecord> history,
         bool isAdmin, CancellationToken cancellationToken)
     {
         var now = (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
@@ -1145,12 +1145,6 @@ public sealed class EntriesController(
         var running = evaluations.Values.Where(evaluation => evaluation.State == RetentionEvaluationStates.Scheduled &&
             evaluation.Deadline.HasValue).ToArray();
         if (running.Length == 0) return result;
-        var episodeIds = episodes.Select(episode => episode.Id).ToArray();
-        var paths = entry.MediaType == "movie"
-            ? (await database.EntryBindings.AsNoTracking().Where(binding => binding.EntryId == entry.Id)
-                .Select(binding => new { TargetId = binding.EntryId, binding.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false))
-            : (await database.EpisodeBindings.AsNoTracking().Where(binding => episodeIds.Contains(binding.EpisodeId))
-                .Select(binding => new { TargetId = binding.EpisodeId, binding.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false));
         var kept = (await database.VersionKeeps.AsNoTracking().Where(keep => keep.EntryId == entry.Id)
             .Select(keep => keep.MediaPath).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
         foreach (var evaluation in running)
@@ -1158,8 +1152,10 @@ public sealed class EntriesController(
             var episode = episodes.FirstOrDefault(candidate => candidate.Id == evaluation.TargetId);
             if (evaluation.TargetId != entry.Id && episode is null) continue;
             if (RetentionOverrides.IsKept(entry, episode)) continue;
-            var files = RetentionFileNames.Distinct(paths.Where(path => path.TargetId == evaluation.TargetId && path.MediaPath is not null &&
-                !kept.Contains(path.MediaPath)).Select(path => path.MediaPath!));
+            var paths = entry.MediaType == "movie"
+                ? bindings.Movie.Where(binding => binding.EntryId == evaluation.TargetId).Select(binding => binding.MediaPath)
+                : bindings.Episodes[evaluation.TargetId].Select(binding => binding.MediaPath);
+            var files = RetentionFileNames.Distinct(paths.OfType<string>().Where(path => !kept.Contains(path)));
             if (files.Length == 0) continue;
             var started = history.Where(record => record.EventType == "retention_started" &&
                     HistoryDto.EpisodeOf(record.Data) == episode?.Id)
@@ -1298,20 +1294,21 @@ public sealed class EntriesController(
     /// <summary>
     /// The Jellyfin item that plays each readable episode's file, and the movie's, by target id (P4.FU12): the navigable item of
     /// the binding whose file Jellyfin can play now (<see cref="NativeReadiness"/>). A stale binding, a placeholder, an item not
-    /// refreshed yet or a further version without a real owner is not listed. Bindings are read once and Jellyfin once per item.
+    /// refreshed yet or a further version without a real owner is not listed.
     /// </summary>
-    private async Task<Dictionary<Guid, Guid>> PlayableItemsAsync(Entry entry, IReadOnlyList<Episode> readableEpisodes,
-        CancellationToken cancellationToken)
+    private Dictionary<Guid, Guid> PlayableItems(Entry entry, IReadOnlyList<Episode> readableEpisodes, TitleBindings bindings,
+        JellyfinMod.Services.Automation.VersionReader versions)
     {
         var result = new Dictionary<Guid, Guid>();
         if (library is null) return result;
         var now = DateTime.UtcNow;
+        bool IsReady(Guid itemId, Guid? ownerId) =>
+            NativeReadiness.IsReady(library, mediaSources is null ? null : versions.Streams, itemId, ownerId, now, out _);
         if (entry.MediaType == "movie")
         {
             if (entry.State != FileState.OnDisk) return result;
-            foreach (var binding in await database.EntryBindings.AsNoTracking().Where(value => value.EntryId == entry.Id)
-                         .OrderBy(value => value.OwnerItemId == null ? 0 : 1).ThenBy(value => value.JellyfinItemId).ToListAsync(cancellationToken).ConfigureAwait(false))
-                if (NativeReadiness.IsReady(library, mediaSources, binding.JellyfinItemId, binding.OwnerItemId, now))
+            foreach (var binding in bindings.Movie.OrderBy(value => value.OwnerItemId == null ? 0 : 1).ThenBy(value => value.JellyfinItemId))
+                if (IsReady(binding.JellyfinItemId, binding.OwnerItemId))
                 {
                     result[entry.Id] = binding.OwnerItemId ?? binding.JellyfinItemId;
                     break;
@@ -1320,15 +1317,26 @@ public sealed class EntriesController(
             return result;
         }
 
-        var ids = readableEpisodes.Where(episode => episode.State == FileState.OnDisk).Select(episode => episode.Id).ToArray();
-        if (ids.Length == 0) return result;
-        foreach (var binding in (await database.EpisodeBindings.AsNoTracking().Where(value => ids.Contains(value.EpisodeId))
-                     .ToListAsync(cancellationToken).ConfigureAwait(false))
-                 .OrderBy(value => value.OwnerItemId == null ? 0 : 1).ThenBy(value => value.JellyfinItemId))
-            if (!result.ContainsKey(binding.EpisodeId) && NativeReadiness.IsReady(library, mediaSources, binding.JellyfinItemId, binding.OwnerItemId, now))
-                result[binding.EpisodeId] = binding.OwnerItemId ?? binding.JellyfinItemId;
+        foreach (var episode in readableEpisodes.Where(episode => episode.State == FileState.OnDisk))
+            foreach (var binding in bindings.Episodes[episode.Id].OrderBy(value => value.OwnerItemId == null ? 0 : 1).ThenBy(value => value.JellyfinItemId))
+                if (IsReady(binding.JellyfinItemId, binding.OwnerItemId))
+                {
+                    result[episode.Id] = binding.OwnerItemId ?? binding.JellyfinItemId;
+                    break;
+                }
+
         return result;
     }
+
+    /// <summary>The files the plugin has bound to one title: a movie's, or a series' by episode; read once per detail.</summary>
+    private sealed record TitleBindings(IReadOnlyList<EntryBinding> Movie, ILookup<Guid, EpisodeBinding> Episodes);
+
+    private async Task<TitleBindings> BindingsAsync(Entry entry, CancellationToken cancellationToken) => entry.MediaType == "movie"
+        ? new TitleBindings(await database.EntryBindings.AsNoTracking().Where(binding => binding.EntryId == entry.Id)
+            .ToListAsync(cancellationToken).ConfigureAwait(false), Array.Empty<EpisodeBinding>().ToLookup(binding => binding.EpisodeId))
+        : new TitleBindings([], (await database.Episodes.AsNoTracking().Where(episode => episode.EntryId == entry.Id)
+            .Join(database.EpisodeBindings.AsNoTracking(), episode => episode.Id, binding => binding.EpisodeId, (_, binding) => binding)
+            .ToListAsync(cancellationToken).ConfigureAwait(false)).ToLookup(binding => binding.EpisodeId));
 
     private async Task<EntryDetail> BuildDetail(Entry entry, CancellationToken cancellationToken, bool forTitle = false)
     {
@@ -1397,9 +1405,11 @@ public sealed class EntriesController(
             .ConfigureAwait(false);
         var versions = new JellyfinMod.Services.Automation.VersionReader(database, mediaSources, files ?? new UnixFileInspector(),
             library, userData);
-        var warnings = await RetentionWarningsAsync(entry, episodes, policy, evaluations, history, isAdmin, cancellationToken).ConfigureAwait(false);
+        var bindings = await BindingsAsync(entry, cancellationToken).ConfigureAwait(false);
+        versions.Prepare(bindings.Episodes.SelectMany(group => group).Select(binding => binding.OwnerItemId ?? binding.JellyfinItemId).Distinct().ToArray());
+        var warnings = await RetentionWarningsAsync(entry, episodes, bindings, policy, evaluations, history, isAdmin, cancellationToken).ConfigureAwait(false);
         // The item that plays each file once Jellyfin can play it (P4.FU12), read from Jellyfin now, one pass over the bindings.
-        var playable = await PlayableItemsAsync(entry, readableEpisodes, cancellationToken).ConfigureAwait(false);
+        var playable = PlayableItems(entry, readableEpisodes, bindings, versions);
         var episodeDtos = new List<EpisodeDto>();
         foreach (var e in readableEpisodes)
             episodeDtos.Add(new EpisodeDto(e, RetentionSummaries.ForViewer(RetentionSummaries.ForTarget(entry, policy,
@@ -1410,7 +1420,7 @@ public sealed class EntriesController(
                 PlaceholderItemId = e.State == FileState.OnDisk ? null
                     : placeholders.TryGetValue((e.SeasonNumber, e.EpisodeNumber), out var placeholder) ? placeholder : null,
                 Versions = e.State == FileState.OnDisk
-                    ? await versions.ForAsync(entry.Id, e.Id, evaluations.GetValueOrDefault(e.Id), isAdmin, cancellationToken, user)
+                    ? await versions.ForEpisodeAsync(entry.Id, bindings.Episodes[e.Id], evaluations.GetValueOrDefault(e.Id), isAdmin, user, cancellationToken)
                     : []
             });
         // A series aggregate is built only from episodes this requester may read (P3.T15).
@@ -1426,7 +1436,7 @@ public sealed class EntriesController(
             entry.MediaType == "movie" ? Summary(null) : null)
         {
             Versions = entry.MediaType == "movie" && entry.State == FileState.OnDisk
-                ? await versions.ForAsync(entry.Id, null, evaluations.GetValueOrDefault(entry.Id), isAdmin, cancellationToken, user)
+                ? await versions.ForMovieAsync(entry.Id, bindings.Movie, evaluations.GetValueOrDefault(entry.Id), isAdmin, user, cancellationToken)
                 : [],
             Upgrade = isAdmin && entry.MediaType == "movie" ? await versions.UpgradeAsync(entry, cancellationToken) : null,
             RetentionWarning = entry.MediaType == "movie" ? warnings.GetValueOrDefault(entry.Id) : null,
