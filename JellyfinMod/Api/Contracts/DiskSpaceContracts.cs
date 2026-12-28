@@ -71,7 +71,13 @@ public sealed record DiskSpaceTitleDto(
     [property: JsonPropertyName("notFinishedBy")] IReadOnlyList<string> NotFinishedBy,
     [property: JsonPropertyName("beforeGoal"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] bool? BeforeGoal,
     [property: JsonPropertyName("lastCopy")] bool LastCopy,
-    [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files);
+    [property: JsonPropertyName("files")] IReadOnlyList<DiskSpaceFileDto> Files)
+{
+    /// <summary>The part of a season this user has watched and nobody is in the middle of, without its kept files: the same row for that part
+    /// alone, whose files are removed by their own <c>confirm</c> (ip.48). Null for a movie, when there is none, and when it is the whole row.</summary>
+    [JsonPropertyName("watched"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+    public DiskSpaceTitleDto? Watched { get; init; }
+}
 
 /// <summary>The response of <c>GET /JellyfinMod/DiskSpace/Titles</c>.</summary>
 /// <param name="Disk">The disk.</param>

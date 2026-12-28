@@ -77,7 +77,7 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             .Select(item => item.Id).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
         var plays = (await native.UserData.AsNoTracking()
                 .Where(data => ids.Contains(data.ItemId) && (data.LastPlayedDate != null || data.Played || data.PlaybackPositionTicks > 0))
-                .Select(data => new { data.ItemId, data.UserId, data.LastPlayedDate, data.Played })
+                .Select(data => new { data.ItemId, data.UserId, data.LastPlayedDate, data.Played, data.PlaybackPositionTicks })
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
             .ToLookup(data => data.ItemId);
         var names = users.GetUsers().ToDictionary(known => known.Id, known => known.Username);
@@ -88,14 +88,36 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         // Every binding counts as a copy, as the removal counts them, whatever disk or user it is hidden from (P2 12).
         var copies = bound.CountBy(file => (file.EntryId, file.Season)).ToDictionary();
         var groups = held.GroupBy(file => (file.Bound.EntryId, file.Bound.Season)).ToList();
-        // What removing a row's files would do to the torrents that seed them (ds.t31), asked only for the rows that have one.
-        var torrents = new Dictionary<(Guid, int?), IReadOnlyList<SeedingTorrent>>();
-        foreach (var group in groups.Where(group => group.Any(file => !file.Kept && seeding.Contains(file.File.PhysicalIdentity))))
-            torrents[group.Key] = await downloads.JudgeAsync(user, group.Where(file => !file.Kept).Select(file => file.File).ToArray(),
-                QueuePush.Freshness, false, cancellationToken).ConfigureAwait(false);
-        var rows = groups.Select(group =>
+        var rows = new List<DiskSpaceTitleDto>();
+        foreach (var group in groups)
         {
-            var ending = torrents.GetValueOrDefault(group.Key) ?? [];
+            var row = await RowAsync(group.Key, group.ToArray()).ConfigureAwait(false);
+            // What to remove to go on watching a season (ip.48): a part of it, judged as the removal of that part alone.
+            rows.Add(Watched(group.ToArray()) is { Length: > 0 } seen
+                ? row with { Watched = await RowAsync(group.Key, seen).ConfigureAwait(false) } : row);
+        }
+
+        // The files of the episodes this user has watched and nobody is in the middle of. None for a movie, nor when it is all that Remove
+        // takes. A file that holds another episode too goes only when that one may.
+        Held[] Watched(Held[] group)
+        {
+            if (group[0].Bound.Season is null) return [];
+            var done = group.GroupBy(file => file.Bound.Target).Where(episode =>
+            {
+                var own = episode.SelectMany(file => plays[file.Bound.ItemId]).ToArray();
+                return own.Any(play => play.UserId == user.Id && play.Played) && !own.Any(play => play.PlaybackPositionTicks > 0);
+            }).Select(episode => episode.Key).ToHashSet();
+            var stays = group.Where(file => file.Kept || !done.Contains(file.Bound.Target)).Select(file => file.File.PhysicalIdentity).ToHashSet(StringComparer.Ordinal);
+            var seen = group.Where(file => !stays.Contains(file.File.PhysicalIdentity)).ToArray();
+            return seen.Length < group.Count(file => !file.Kept) ? seen : [];
+        }
+
+        async Task<DiskSpaceTitleDto> RowAsync((Guid EntryId, int? Season) key, Held[] group)
+        {
+            // What removing these files would do to the torrents that seed them (ds.t31), asked only where one does.
+            var ending = group.Any(file => !file.Kept && seeding.Contains(file.File.PhysicalIdentity))
+                ? await downloads.JudgeAsync(user, group.Where(file => !file.Kept).Select(file => file.File).ToArray(), QueuePush.Freshness, false,
+                    cancellationToken).ConfigureAwait(false) : [];
             string? Seeding(Held file)
             {
                 if (file.Kept || ending.FirstOrDefault(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity)) is not { } torrent) return null;
@@ -108,8 +130,8 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
 
             var ends = ending.Where(torrent => torrent.Verdict == SeedingTorrent.Ends).ToArray();
             // As the removal counts it (RetentionExecutor.OtherCopyAsync): every binding, whatever disk or user it is hidden from.
-            var lastCopy = group.Count(file => !file.Kept) == copies[group.Key];
-            var entry = entries[group.Key.EntryId];
+            var lastCopy = group.Count(file => !file.Kept) == copies[key];
+            var entry = entries[key.EntryId];
             var played = group.SelectMany(file => plays[file.Bound.ItemId].Select(play => (file.Bound.Target, Play: play))).ToList();
             var targets = group.Select(file => file.Bound.Target).Distinct().Count();
             var natives = group.Select(file => items.GetValueOrDefault(file.Bound.ItemId)).ToList();
@@ -117,8 +139,8 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             var quality = group.Select(file => Quality(file.Bound.Path!, items.GetValueOrDefault(file.Bound.ItemId) is { } picture
                     ? (picture.Width, picture.Height) : default))
                 .GroupBy(value => value).OrderByDescending(value => value.Count()).First().Key;
-            return new DiskSpaceTitleDto(entry.Id, entry.MediaType, entry.Title, entry.Year, group.Key.Season,
-                group.Key.Season is null ? entry.JellyfinItemId ?? item?.Id
+            return new DiskSpaceTitleDto(entry.Id, entry.MediaType, entry.Title, entry.Year, key.Season,
+                key.Season is null ? entry.JellyfinItemId ?? item?.Id
                     : item?.SeasonId is { } season && pictured.Contains(season) ? season : item?.SeriesId ?? entry.JellyfinItemId,
                 quality.Quality, quality.Resolution, Utc(played.Max(play => play.Play.LastPlayedDate)), Utc(natives.Max(known => known?.DateCreated)),
                 played.GroupBy(play => play.Play.UserId)
@@ -128,9 +150,10 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                 group.OrderBy(file => file.Bound.Episode).ThenBy(file => file.Bound.Path, StringComparer.Ordinal)
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
                         new RemovalConfirmation(RemovalConfirmation.FileOf(file.Bound.Path, file.Bound.Fingerprint), lastCopy, Torrent(file)).ToString(),
-                        group.Key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
+                        key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
                         (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept, Seeding(file))).ToArray());
-        });
+        }
+
         return new DiskSpaceTitlesDto(disk.Space, UnixFileInspector.QuarantineDays.Days, rows.OrderBy(row => row.WatchedAt is null).ThenBy(row => row.WatchedAt ?? row.AddedAt)
                 .ThenBy(row => row.Title, StringComparer.OrdinalIgnoreCase).ThenBy(row => row.SeasonNumber).ToArray());
     }
