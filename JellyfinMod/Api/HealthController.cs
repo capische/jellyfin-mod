@@ -190,6 +190,8 @@ public class HealthController : ControllerBase
         "trakt.native",
         // Missing aired episodes as Jellyfin placeholder items, per TV library, with a dry run (P1.FU24).
         "placeholders",
+        // The items with nothing to play, in one read: GET /Items/WithoutFiles.
+        "items.withoutFiles",
         // Phase 9: ratings on detail pages and Ratings/Items (ratings), the card source on Browse (ratings.cards), and the
         // administrator's Settings/Ratings, Test, Status and manual refresh (settings.ratings).
         "ratings",
