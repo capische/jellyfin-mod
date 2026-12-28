@@ -228,7 +228,7 @@ public sealed class RetentionExecutor(
         // Read again under the locks: nothing below may act on a binding another writer changed meanwhile.
         target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
         if (target is null) return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.BindingUnavailable);
-        if (confirmed is not null && confirmed.File != RemovalConfirmation.FileOf(target.Path, target.Fingerprint))
+        if (confirmed is not null && confirmed.File != RemovalConfirmation.FileOf(target.Path, target.Fingerprint, target.EpisodeId))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MediaIdentityChanged);
         // Whether another copy stays is what the question said (Codex review 2026-12-23, web P1 1).
         if (confirmed is not null && confirmed.LastCopy == await OtherCopyAsync(target, batch!, cancellationToken).ConfigureAwait(false))
@@ -304,8 +304,15 @@ public sealed class RetentionExecutor(
         var shared = new RetentionPreviewService.SharedOwners();
         var batch = versions.Select(version => version.BindingId).ToHashSet();
         var results = new List<RetentionExecutionResult>();
+        var titles = await database.EpisodeBindings.AsNoTracking().Where(binding => batch.Contains(binding.Id))
+            .ToDictionaryAsync(binding => binding.Id, binding => binding.EpisodeId, cancellationToken).ConfigureAwait(false);
+        var removed = new HashSet<Guid>();
         foreach (var (bindingId, confirmed) in versions)
         {
+            // Another version of what went before it: Jellyfin may have made it the main one, so who is merged into whom is read again
+            // (Astra review of ip.50, P2 7).
+            var title = titles.GetValueOrDefault(bindingId, entryId);
+            if (!removed.Add(title)) shared.ByPath = null;
             RetentionExecutionResult result;
             try
             {

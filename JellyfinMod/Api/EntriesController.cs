@@ -701,7 +701,7 @@ public sealed class EntriesController(
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
-        if (request.Files is not { Count: > 0 } files || files.Any(file => string.IsNullOrEmpty(file?.Confirmed))) return BadRequest();
+        if (request.WatchedOnly is not { } watchedOnly || request.Files is not { Count: > 0 } files || files.Any(file => string.IsNullOrEmpty(file?.Confirmed))) return BadRequest();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken)
             .ConfigureAwait(false);
         if (entry is null || !access.CanManage(user, entry) || !access.CanRead(user, entry)) return NotFound();
@@ -712,15 +712,17 @@ public sealed class EntriesController(
         // One reading of the library's items for the whole removal: the torrents' checks before it, each file's, and each torrent's after it.
         using var sharedPaths = LibraryExposure.ShareItemPaths();
         // All of them before the first goes; the executor asks again for each.
-        if (request.WatchedOnly)
+        if (watchedOnly)
             foreach (var file in files)
                 if (!await liveCheck.IsWatchedAsync(user, file.BindingId, cancellationToken).ConfigureAwait(false))
                     return Conflict(new VersionsDeleteResult([], RetentionExecutionReasons.ConfirmationChanged, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
-        var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, request.WatchedOnly, downloads, inspector, cancellationToken).ConfigureAwait(false);
+        // Watched episodes leave every torrent alone: what else is in it, nobody was asked about (Astra reviews of ip.48 and ip.50).
+        var (torrents, refusal) = watchedOnly ? ([], null)
+            : await TorrentsToEndAsync(user, entry, files, downloads, inspector, cancellationToken).ConfigureAwait(false);
         if (refusal is not null)
             return Conflict(new VersionsDeleteResult([], refusal, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
         var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken,
-                request.WatchedOnly ? user : null)
+                watchedOnly ? user : null)
             .ConfigureAwait(false);
         var removed = new List<VersionRemoveResult>();
         foreach (var result in results.Where(result => result.State == RetentionOperationStates.Completed))
@@ -752,7 +754,7 @@ public sealed class EntriesController(
     /// removed. A torrent that was not confirmed is left alone.
     /// </summary>
     private async Task<(IReadOnlyList<(SeedingTorrent Torrent, IReadOnlyList<Guid> Bindings)> Torrents, string? Refusal)> TorrentsToEndAsync(
-        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, bool watchedOnly, DownloadRemoval downloads,
+        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, DownloadRemoval downloads,
         UnixFileInspector inspector, CancellationToken cancellationToken)
     {
         if (!requested.Any(file => file.EndsSeeding)) return ([], null);
@@ -765,7 +767,7 @@ public sealed class EntriesController(
         var leaving = new Dictionary<Guid, UnixFileSnapshot>();
         foreach (var file in requested)
             if (paths.GetValueOrDefault(file.BindingId) is { } path && inspector.TryInspect(path, out var found)) leaving[file.BindingId] = found;
-        var torrents = await downloads.JudgeAsync(user, leaving.Values, TimeSpan.Zero, true, cancellationToken, watchedOnly).ConfigureAwait(false);
+        var torrents = await downloads.JudgeAsync(user, leaving.Values, TimeSpan.Zero, true, cancellationToken).ConfigureAwait(false);
         var ending = new List<(SeedingTorrent, IReadOnlyList<Guid>)>();
         foreach (var file in requested.Where(file => file.EndsSeeding && leaving.ContainsKey(file.BindingId)))
         {

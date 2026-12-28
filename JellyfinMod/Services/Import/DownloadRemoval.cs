@@ -73,6 +73,9 @@ public sealed class DownloadRemoval(
     // the files are not deleted (Codex review 2026-12-23, fifth round, P1 1).
     private const string OnAnotherClient = "Another download client has this torrent too, so its files cannot be deleted; remove it without deleting them.";
 
+    // The clients' torrents as read for a list of titles, which asks for one title after another (this service lives for one request).
+    private readonly Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?> listed = [];
+
     // How long a client that confirmed a delete may still be deleting.
     private static readonly TimeSpan DeleteWait = TimeSpan.FromSeconds(10);
 
@@ -291,11 +294,9 @@ public sealed class DownloadRemoval(
     /// each may keep one more name of a downloaded file, and nothing else may. Reads the client no older than
     /// <paramref name="freshness"/>. <paramref name="items"/> also asks whether a Jellyfin item reaches the data through a link, which reads
     /// the whole library, so a list leaves it to the press.
-    /// With <paramref name="allVideos"/> a torrent goes only when every video in it is among the files that go: one that was never imported may be
-    /// an episode nobody has watched (Astra review of ip.48, P1 5).
     /// </summary>
     public async Task<IReadOnlyList<SeedingTorrent>> JudgeAsync(User user, IReadOnlyCollection<UnixFileSnapshot> leaving, TimeSpan freshness,
-        bool items, CancellationToken cancellationToken, bool allVideos = false)
+        bool items, CancellationToken cancellationToken)
     {
         var identities = leaving.Select(file => file.PhysicalIdentity).Distinct().ToArray();
         var seeds = await database.SeedReleaseOperations.AsNoTracking()
@@ -305,8 +306,9 @@ public sealed class DownloadRemoval(
         var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken).ConfigureAwait(false);
         var result = new List<SeedingTorrent>();
         var snapshots = new Dictionary<Guid, ClientSnapshot>();
-        // At the press, every torrent of each client once: before anything goes, one whose files another uses too is known to stay.
-        var lists = new Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?>();
+        // Every torrent of each client: one whose files another uses too is known to stay, before anything goes and before it is offered. Read once
+        // for a whole list of titles, and anew for each press.
+        var lists = freshness > TimeSpan.Zero ? listed : new Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?>();
         foreach (var torrentSeeds in seeds.GroupBy(seed => (seed.DownloadClientId, seed.InfoHash)))
         {
             var seed = torrentSeeds.First();
@@ -346,13 +348,7 @@ public sealed class DownloadRemoval(
             if (snapshot.Find(seed.InfoHash) is not { } torrent) continue;
             var held = await OpenSeedsAsync(operation, cancellationToken).ConfigureAwait(false);
             var (data, refusal) = await CheckAsync(torrent, grab, client, held, true, leaving, false, cancellationToken).ConfigureAwait(false);
-            if (refusal is null && allVideos && data.Any(file => ImportFileSelector.IsVideo(file.Path, settings.VideoExtensions) && !identities.Contains(file.PhysicalIdentity)))
-            {
-                result.Add(Verdict(SeedingTorrent.Used));
-                continue;
-            }
-
-            if (refusal is null && items)
+            if (refusal is null)
             {
                 if (!lists.TryGetValue(client.Id, out var all)) lists[client.Id] = all = await clientReader.ListAsync(client, cancellationToken).ConfigureAwait(false);
                 var mappings = await database.DownloadClientPathMappings.AsNoTracking().Where(mapping => mapping.DownloadClientId == client.Id)
@@ -473,22 +469,38 @@ public sealed class DownloadRemoval(
         return (verified, null);
     }
 
-    // Whether another of the client's torrents (`all`, null when they cannot be read) keeps its data in one of these files.
+    // Whether another of the client's torrents (`all`, null when they cannot be read) may keep its data in one of these files, under any name:
+    // what cannot be told counts, but a place where nothing lies does not.
     private bool SharedWithAnother(ClientTorrentStatus torrent, AcquisitionDownloadClient client, IReadOnlyCollection<DownloadClientPathMapping> mappings,
         IReadOnlyList<VerifiedTorrentFile> data, IReadOnlyList<ClientTorrentStatus>? all)
     {
         if (all is null) return true;
-        var names = torrent.Files.SelectMany(torrent.DataLocations).Select(ImportPaths.Normalize).OfType<string>().ToHashSet(StringComparer.Ordinal);
-        var lengths = torrent.Files.Select(file => file.Length).ToHashSet();
+        string? Local(string location) => ImportPaths.Normalize(location) is { } place ? ImportPaths.Map(place, mappings, client) : null;
+        // The files as they are, and as the client names them where one lies: two torrents of one name can expect different sizes of it.
+        var paths = data.Select(file => file.Path).Concat(torrent.Files.SelectMany(torrent.DataLocations).Select(Local).OfType<string>()
+            .Where(path => files.Probe(path) != PathPresence.Absent)).ToHashSet(StringComparer.Ordinal);
         var identities = data.Select(file => file.PhysicalIdentity).ToHashSet(StringComparer.Ordinal);
+        var lengths = torrent.Files.Select(file => file.Length).ToHashSet();
+        var largest = torrent.Files.Select(file => file.Length).DefaultIfEmpty().Max();
         foreach (var other in all.Where(other => !string.Equals(other.InfoHash, torrent.InfoHash, StringComparison.OrdinalIgnoreCase)))
             foreach (var file in other.Files)
-                foreach (var location in other.DataLocations(file).Select(ImportPaths.Normalize).OfType<string>())
+                foreach (var location in other.DataLocations(file))
                 {
-                    if (names.Contains(location)) return true;
-                    // The same file under another name of its folder; only one of the same size can be, so no other is looked at.
-                    if (lengths.Contains(file.Length) && ImportPaths.Map(location, mappings, client) is { } local &&
-                        files.TryInspect(local, out var found) && identities.Contains(found.PhysicalIdentity))
+                    var local = Local(location);
+                    if (local is not null && paths.Contains(local)) return true;
+                    // Only a file of the same size can be one of these under another name, so nothing else is looked at.
+                    if (!lengths.Contains(file.Length)) continue;
+                    // At a place this server cannot see, one as large as the torrent's own main file may be that file; the small ones that many
+                    // torrents share say nothing.
+                    if (local is null)
+                    {
+                        if (file.Length == largest) return true;
+                        continue;
+                    }
+
+                    if (files.Probe(local) == PathPresence.Absent && new FileInfo(local).LinkTarget is null) continue;
+                    if (!files.TryResolveForDeletion(local, out var resolved) || paths.Contains(resolved) ||
+                        !files.TryInspect(resolved, out var found) || identities.Contains(found.PhysicalIdentity))
                         return true;
                 }
 

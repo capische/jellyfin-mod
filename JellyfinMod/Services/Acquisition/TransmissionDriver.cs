@@ -166,6 +166,9 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
                 var hash = ReadString(torrent, "hashString")?.ToLowerInvariant();
                 if (hash is null && wanted is null) throw new FormatException("A torrent has no hash.");
                 if (hash is null || wanted?.Contains(hash) == false) continue;
+                // Read to find out who uses a file: one whose files are not named uses it, for all that is known.
+                if (wanted is null && (!torrent.TryGetProperty("files", out var named) || named.ValueKind != JsonValueKind.Array))
+                    throw new FormatException("A torrent's files are not listed.");
                 result.Add(ParseStatus(hash, torrent, session));
             }
         }

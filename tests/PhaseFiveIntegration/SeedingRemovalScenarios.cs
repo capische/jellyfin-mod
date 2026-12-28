@@ -55,14 +55,19 @@ internal static partial class Phase5
         static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         string Torrent(string goal, params string?[] data) => Hash(goal + string.Concat(data.Where(path => path is not null && File.Exists(path))
             .Select(path => inspector.TryInspect(path!, out var file) ? "\n" + file.CanonicalPath + "\0" + file.PhysicalIdentity + "\0" + file.ContentStamp : "").Order(StringComparer.Ordinal)));
+        var watchedOnly = false;
         async Task<(int Status, JsonElement Body)> DeleteAsync(Guid entryId, bool endsSeeding, bool last, params (Guid Id, string? Path, string? Fingerprint, string? Torrent)[] files)
         {
+            var bindingIds = files.Select(file => file.Id).ToArray();
+            await using var bound = new ModDbContext(dbPath);
+            var episodeOf = await bound.EpisodeBindings.AsNoTracking().Where(value => bindingIds.Contains(value.Id)).ToDictionaryAsync(value => value.Id, value => "\0" + value.EpisodeId.ToString("N"));
             using var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
                 new
                 {
+                    watchedOnly,
                     files = files.Select(file => new
                     {
-                        bindingId = file.Id, confirm = $"{Hash(file.Path + "\0" + file.Fingerprint)}.{(last ? "last" : "more")}.{file.Torrent}", endsSeeding
+                        bindingId = file.Id, confirm = $"{Hash(file.Path + "\0" + file.Fingerprint + episodeOf.GetValueOrDefault(file.Id))}.{(last ? "last" : "more")}.{file.Torrent}", endsSeeding
                     })
                 });
             return ((int)response.StatusCode, Json.Parse(await response.Content.ReadAsStringAsync()));
@@ -154,19 +159,44 @@ internal static partial class Phase5
         Untouched(guarded, "Another torrent seeds the same file");
         transmission.Torrents.TryRemove(cross, out _);
 
-        // A video of the torrent that was never imported: Remove Watched Episodes leaves the torrent, as it may be an episode nobody has watched (P1 5).
-        var extra = Path.Combine(Path.GetDirectoryName(guarded.Import.SourceLocalPath!)!, "Seeding.Guarded.S01E02.mkv");
-        await File.WriteAllTextAsync(extra, "an episode that was never imported");
-        ours.Files.Add(new HeldFile { Name = Path.Combine(Path.GetDirectoryName(ours.Files[0].Name) ?? string.Empty, Path.GetFileName(extra)),
-            Length = new FileInfo(extra).Length, Completed = new FileInfo(extra).Length });
+        // The other torrent's file is a link to this one, under a name of its own (Astra review of ip.50, P1 3).
+        var root = Path.GetDirectoryName(guarded.Import.SourceLocalPath!)!;
+        var alias = Path.Combine(root, "seeding-alias.mkv");
+        File.CreateSymbolicLink(alias, guarded.Import.SourceLocalPath!);
+        var length = ours.Files.Max(file => file.Length);
+        void Other(string directory, string name) => transmission.Torrents[cross] = new HeldTorrent { Hash = cross, Name = name, DownloadDir = directory, Labels = [],
+            Files = [new HeldFile { Name = name, Length = length, Completed = length }] };
+        Other(ours.DownloadDir, Path.GetRelativePath(transmission.Local(ours.DownloadDir), alias));
+        (status, body) = await DeleteMovieAsync(guarded, true);
+        Assert(status == 409 && Reason(body) == "seeding_copy_stays", $"A copy another torrent reaches through a link stays: {status} {body}");
+        Untouched(guarded, "Another torrent links to it");
+        File.Delete(alias);
+        // Both name the same file through a folder that is a link, and expect different sizes of it (Astra's last review of ip.50, P1 1).
         Assert(inspector.TryInspect(guarded.Binding.MediaPath!, out var library), "The library file is read");
-        async Task<string> VerdictAsync(bool allVideos) => (await host.Service<JellyfinMod.Services.Import.DownloadRemoval>()
-            .JudgeAsync(world.Admin, [library], TimeSpan.Zero, true, CancellationToken.None, allVideos)).Single().Verdict;
-        var (whole, watchedOnly) = (await VerdictAsync(false), await VerdictAsync(true));
-        Assert(whole == "ends" && watchedOnly == "used", $"A torrent with a video nobody asked for goes with the whole title, never with its watched part: {whole} {watchedOnly}");
-        ours.Files.RemoveAt(ours.Files.Count - 1);
-        File.Delete(extra);
-        Assert(await VerdictAsync(true) == "ends", "Without it the watched part takes its torrent");
+        async Task<string> VerdictAsync() => (await host.Service<JellyfinMod.Services.Import.DownloadRemoval>()
+            .JudgeAsync(world.Admin, [library], TimeSpan.Zero, true, CancellationToken.None)).Single().Verdict;
+        var (kept, linkedFolder) = (ours.DownloadDir, transmission.Local(ours.DownloadDir) + "-linked");
+        Directory.CreateSymbolicLink(linkedFolder, transmission.Local(kept));
+        ours.DownloadDir = kept + "-linked";
+        transmission.Torrents.TryRemove(cross, out _);
+        var single = await VerdictAsync();
+        length++;
+        Other(ours.DownloadDir, ours.Files.MaxBy(file => file.Length)!.Name);
+        var together = await VerdictAsync();
+        Assert(single == "ends" && together == "stays", $"A file two torrents name with different sizes stays: {single} {together}");
+        length--;
+        ours.DownloadDir = kept;
+        Directory.Delete(linkedFolder);
+        // A small file many torrents have says nothing at a place nobody can look at; one of the main file's size may be this one.
+        length--;
+        Other("/somewhere/not/mapped", "unseen.txt");
+        Assert(await VerdictAsync() == "ends", "Another torrent's unseen file of another size keeps nothing");
+        length++;
+        Other("/somewhere/not/mapped", "unseen.mkv");
+        (status, body) = await DeleteMovieAsync(guarded, true);
+        Assert(status == 409 && Reason(body) == "seeding_copy_stays", $"A copy that may be another torrent's stays: {status} {body}");
+        Untouched(guarded, "Another torrent's file cannot be looked at");
+        transmission.Torrents.TryRemove(cross, out _);
 
         // A Jellyfin item that is a link to the copy, and a copy that is itself a link into the library.
         var linkFolder = Path.Combine(world.Folder, "seeding-links", "Linked Film (2018)");
@@ -328,6 +358,19 @@ internal static partial class Phase5
             singles.Take(2).All(single => !transmission.Torrents.ContainsKey(single.Hash) && !File.Exists(single.Import.SourceLocalPath) && !File.Exists(single.Binding.MediaPath)) &&
             transmission.Torrents.ContainsKey(singles[2].Hash) && File.Exists(singles[2].Import.SourceLocalPath) && File.Exists(singles[2].Binding.MediaPath),
             $"Each finished episode's torrent goes, and the one that plays seeds on: {status} {body}");
+
+        // Remove Watched Episodes takes the library file alone, even when the torrent holds nothing else and its end was asked for (Astra reviews of
+        // ip.48 and ip.50: what else a torrent holds, nobody was asked about).
+        await using (var database = new ModDbContext(dbPath))
+            await database.EpisodeBindings.Where(value => value.Id == singles[2].Binding.Id).ExecuteUpdateAsync(set => set.SetProperty(value => value.IdentityUnverified, false));
+        var seenKey = (world.Admin.Id, singles[2].Binding.JellyfinItemId);
+        world.Native.UserData[seenKey] = new MediaBrowser.Controller.Entities.UserItemData { Key = singles[2].Binding.JellyfinItemId.ToString("N"), Played = true };
+        watchedOnly = true;
+        (status, body) = await DeleteAsync(ids["seedSingles"], true, true, (singles[2].Binding.Id, singles[2].Binding.MediaPath, singles[2].Binding.FileFingerprint, null));
+        watchedOnly = false;
+        world.Native.UserData.TryRemove(seenKey, out _);
+        Assert(status == 200 && !File.Exists(singles[2].Binding.MediaPath) && transmission.Torrents.ContainsKey(singles[2].Hash) && File.Exists(singles[2].Import.SourceLocalPath) &&
+            body.GetProperty("seedingBytesReleased").GetInt64() == 0, $"The watched part leaves its torrent seeding: {status} {body}");
 
         await ConfirmedRemovalAsync();
         await SeedingPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, DeleteAsync, data => Torrent("before", data), QueueRemoveAsync, QueueRowAsync);

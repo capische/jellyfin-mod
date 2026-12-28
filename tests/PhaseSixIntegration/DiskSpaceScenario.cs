@@ -181,7 +181,7 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         async Task<(int, JsonElement)> WatchedAsync(params EpisodeBinding[] files)
         {
             using var response = await admin.PostAsJsonAsync(Address(seriesId), new
-                { watchedOnly = true, files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) });
+                { watchedOnly = true, files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint, file.EpisodeId) }) });
             return ((int)response.StatusCode, JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement);
         }
 
@@ -247,13 +247,59 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         await StaysAsync("Which episode the second copy is waits for an administrator", second);
         await using (var database = new ModDbContext(dbPath)) await database.EpisodeConflicts.Where(value => value.Id == conflict).ExecuteDeleteAsync();
 
+        // A page from before this rule does not say which it asks for (Astra review of ip.50, P1 5).
+        using (var old = await admin.PostAsJsonAsync(Address(seriesId), new { files = new[] { new { bindingId = first.Id, confirm = Confirm(first.MediaPath, first.FileFingerprint, first.EpisodeId) } } }))
+            Check((int)old.StatusCode == 400 && paths.All(File.Exists), $"A request that does not say whether only watched files go is refused: {(int)old.StatusCode}");
+
+        // The file was moved to another episode after it was shown, which was watched too (P1 1).
+        Guid was = second.EpisodeId, now;
+        await using (var database = new ModDbContext(dbPath))
+            now = (await database.Episodes.AsNoTracking().FirstAsync(value => value.EntryId == seriesId && value.Id != was)).Id;
+        await ChangeAsync((_, binding) => binding.EpisodeId = now);
+        await StaysAsync("The file is another episode's by now", second);
+        using (var moved = await admin.PostAsJsonAsync(Address(seriesId), Body([second])))
+            Check((int)moved.StatusCode == 409 && paths.All(File.Exists), $"Nor does Remove All take it: {(int)moved.StatusCode}");
+        await ChangeAsync((_, binding) => binding.EpisodeId = was);
+
+        // Somebody is in the middle of this episode in a file that holds it with the one before (P1 4).
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var other = await database.EpisodeBindings.AsNoTracking().FirstAsync(value => value.EpisodeId != was && database.Episodes.Any(episode => episode.Id == value.EpisodeId &&
+                episode.EntryId == seriesId && episode.SeasonNumber == 1));
+            var both = (MediaBrowser.Controller.Entities.TV.Episode)world.Native.Items.Single(item => item.Id == other.JellyfinItemId);
+            var (from, to) = (both.IndexNumber, both.IndexNumberEnd);
+            (both.IndexNumber, both.IndexNumberEnd) = (1, 2);
+            State(world.Ordinary.Id, both.Id, false, 8);
+            await StaysAsync("Somebody is in the middle of a file that holds this episode too", first);
+            (both.IndexNumber, both.IndexNumberEnd) = (8, 9);
+            await MayGoAsync("That file holds other episodes");
+            // One whose name alone says so (Astra's last review of ip.50, P2 2).
+            (both.IndexNumber, both.IndexNumberEnd) = (1, null);
+            async Task NamedAsync(string? name) => await ChangePathAsync(other.Id, name is null ? other.MediaPath : Path.Combine(season, name));
+            await NamedAsync("Auto Show S01E01- S01E02 (2).mkv");
+            await StaysAsync("Somebody is in the middle of a file whose name says it holds this episode too", first);
+            await NamedAsync("Auto Show S01E08- S01E09 (2).mkv");
+            await MayGoAsync("Its name says other episodes");
+            await NamedAsync(null);
+            (both.IndexNumber, both.IndexNumberEnd) = (from, to);
+            world.Native.UserData.TryRemove((world.Ordinary.Id, both.Id), out _);
+        }
+
+        async Task ChangePathAsync(Guid id, string? path)
+        {
+            await using var database = new ModDbContext(dbPath);
+            await database.EpisodeBindings.Where(value => value.Id == id).ExecuteUpdateAsync(set => set.SetProperty(value => value.MediaPath, path));
+        }
+
         // Every check has passed and the removal is recorded when somebody's place in it is saved.
         var (late, said) = await WithSessionAsync(3, () => State(world.Ordinary.Id, main.Id, false, 20), () => WatchedAsync(first));
         Check(late == 409 && said.GetProperty("reason").GetString() == "confirmation_changed" && paths.All(File.Exists), $"A place saved right before the file goes keeps it: {late} {said}");
 
         Fresh(true);
-        // The further copy first: this world does not make it the main one when that goes.
-        var (status, answer) = await WatchedAsync(second, first);
+        // Two items merged into one, the main one first: the other becomes the main one when it goes (P2 7).
+        (main.LocalAlternateVersions, further.OwnerId) = ([], Guid.Empty);
+        main.LinkedAlternateVersions = [new MediaBrowser.Controller.Entities.LinkedChild { ItemId = further.Id, Type = MediaBrowser.Controller.Entities.LinkedChildType.LinkedAlternateVersion }];
+        var (status, answer) = await WatchedAsync(first, second);
         Check(status == 200 && Deleted(answer).SequenceEqual([true, true]) && !paths.Any(File.Exists), $"Watched, and nobody in the middle of it, both copies go: {status} {answer}");
         foreach (var user in world.Users)
             foreach (var item in new[] { main.Id, further.Id }) world.Native.UserData.TryRemove((user.Id, item), out _);
@@ -450,18 +496,18 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
 
     private static string Address(Guid entryId) => $"/JellyfinMod/Entries/{entryId}/Versions/Delete";
 
-    private static object Body(EntryBinding file) => new { files = new[] { new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) } } };
+    private static object Body(EntryBinding file) => new { watchedOnly = false, files = new[] { new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) } } };
 
-    private static object Body(EpisodeBinding[] files) => new { files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) };
+    private static object Body(EpisodeBinding[] files) => new { watchedOnly = false, files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint, file.EpisodeId) }) };
 
     // As GET /DiskSpace/Titles names a file, which this host cannot answer: it has no Jellyfin database. Every case here leaves other copies
     // of the movie and of the season.
-    private static string Confirm(string? path, string? fingerprint) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint))) + ".more.";
+    private static string Confirm(string? path, string? fingerprint, Guid? episode = null) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path + "\0" + fingerprint + (episode is { } id ? "\0" + id.ToString("N") : null)))) + ".more.";
 
     private async Task<(int, JsonElement)> DeleteAsync(Guid entryId, params EntryBinding[] files)
     {
-        using var response = await admin.PostAsJsonAsync(Address(entryId), new { files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) });
+        using var response = await admin.PostAsJsonAsync(Address(entryId), new { watchedOnly = false, files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) });
         return ((int)response.StatusCode, JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement);
     }
 

@@ -422,7 +422,7 @@ internal sealed partial class NativeWorld
         _items.TryRemove(item.Id, out _);
         // Removing the main item of merged versions (other items pointing at it, with no owner) promotes the oldest
         // remaining one.
-        var orphans = _items.Values.OfType<Movie>().Where(movie => movie.PrimaryVersionId == item.Id && movie.OwnerId.Equals(Guid.Empty))
+        var orphans = _items.Values.OfType<Video>().Where(movie => movie.PrimaryVersionId == item.Id && movie.OwnerId.Equals(Guid.Empty))
             .OrderBy(movie => movie.DateCreated).ToArray();
         if (orphans.Length > 0)
         {

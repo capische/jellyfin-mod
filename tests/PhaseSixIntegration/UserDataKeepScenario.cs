@@ -199,7 +199,7 @@ internal sealed class UserDataKeepScenario(World world, PluginHost host, BaseIte
         var confirm = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(survivor.MediaPath + "\0" + survivor.FileFingerprint))) + ".more.";
         using (var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{entryId}/Versions/Delete",
-            new { files = new[] { new { bindingId = survivor.Id, confirm } } }))
+            new { watchedOnly = false, files = new[] { new { bindingId = survivor.Id, confirm } } }))
         {
             var body = await response.Content.ReadAsStringAsync();
             Check(response.IsSuccessStatusCode && !File.Exists(survivor.MediaPath) && File.Exists(last.MediaPath),

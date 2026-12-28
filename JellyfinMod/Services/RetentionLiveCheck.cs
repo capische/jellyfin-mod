@@ -299,6 +299,14 @@ public sealed class RetentionLiveCheck(
                 cancellationToken).ConfigureAwait(false))
             return false;
         if (own is { } item) ids.Add(item);
+        // A file of the season that holds several episodes can hold this one as well: somebody's place in it is a place in this episode too.
+        foreach (var other in await database.EpisodeBindings.AsNoTracking()
+                     .Where(value => database.Episodes.Any(episode => episode.Id == value.EpisodeId && database.Episodes.Any(this_ => this_.Id == file.EpisodeId &&
+                         this_.EntryId == episode.EntryId && this_.SeasonNumber == episode.SeasonNumber)))
+                     .Select(value => new { value.JellyfinItemId, value.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            if (!ids.Contains(other.JellyfinItemId) && HoldsSeveralEpisodes(library, other.JellyfinItemId, other.MediaPath) &&
+                await MayHoldAsync(other.JellyfinItemId, other.MediaPath, file.EpisodeId, cancellationToken).ConfigureAwait(false))
+                ids.Add(other.JellyfinItemId);
         if (IsPlaying(ids) != false) return false;
 
         var trusted = copies.Where(Known).Select(copy => copy.JellyfinItemId).ToHashSet();
@@ -324,6 +332,34 @@ public sealed class RetentionLiveCheck(
         }
 
         return watched;
+    }
+
+    internal bool HoldsSeveralEpisodes(Guid itemId, string? path) => HoldsSeveralEpisodes(library, itemId, path);
+
+    /// <summary>The last episode a file holds when it holds several; null when it holds one or nothing says.</summary>
+    internal int? LastEpisode(Guid itemId, string? path) => EpisodesIn(itemId, path) is { } numbers ? numbers.Max() : null;
+
+    // Whether this file of several episodes holds that one; when nothing says which it holds, it may.
+    private async Task<bool> MayHoldAsync(Guid itemId, string? path, Guid episodeId, CancellationToken cancellationToken) =>
+        EpisodesIn(itemId, path) is not { } numbers || numbers.Contains(await database.Episodes.AsNoTracking().Where(episode => episode.Id == episodeId)
+            .Select(episode => episode.EpisodeNumber).SingleAsync(cancellationToken).ConfigureAwait(false));
+
+    // The episodes a file of several holds, by Jellyfin's numbers and by its name, which can say it where Jellyfin does not (S01E01- S01E02 (2)).
+    private HashSet<int>? EpisodesIn(Guid itemId, string? path)
+    {
+        var parsed = string.IsNullOrWhiteSpace(path) ? null : Acquisition.ReleaseParser.Parse(Path.GetFileNameWithoutExtension(path));
+        HashSet<int> numbers = [.. parsed?.EpisodeNumbers ?? [], .. parsed?.PackEpisodes ?? []];
+        try
+        {
+            if (library.GetItemById(itemId) is MediaBrowser.Controller.Entities.TV.Episode { IndexNumber: { } first, IndexNumberEnd: { } last } && last > first)
+                numbers.UnionWith(Enumerable.Range(first, last - first + 1));
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return null;
+        }
+
+        return numbers.Count > 1 ? numbers : null;
     }
 
     /// <summary>Whether an episode's file holds more than one episode: by Jellyfin's ending number, or by its name. Unreadable counts.</summary>

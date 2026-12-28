@@ -193,10 +193,6 @@ public static partial class ImportFileSelector
         videoExtensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(extension => extension.TrimStart('.').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
 
-    /// <summary>Whether a file is a video by its name: one imports take, or one they would by default, whatever they are set to.</summary>
-    public static bool IsVideo(string path, string videoExtensions) =>
-        Extensions(videoExtensions).Concat(Extensions(ImportDefaults.VideoExtensions)).Contains(Extension(path));
-
     /// <summary>
     /// Exactly one allow-listed video file of at least 90 % of the largest such file, excluding samples, trailers and
     /// extras. An episode's file must also parse to the grabbed season and episode.

@@ -17,8 +17,9 @@ internal sealed record RemovalConfirmation(string File, bool LastCopy, string? T
     private const string Last = "last";
     private const string More = "more";
 
-    /// <summary>The file: its path and the content reconciliation recorded for it.</summary>
-    public static string FileOf(string? path, string? fingerprint) => Hash(path + "\0" + fingerprint);
+    /// <summary>The file: its path, the content reconciliation recorded for it and, for an episode's, which episode it was shown as: a binding
+    /// keeps its id and file when it is moved to another one (Astra review of ip.50, P1 1).</summary>
+    public static string FileOf(string? path, string? fingerprint, Guid? episodeId) => Hash(path + "\0" + fingerprint + (episodeId is { } id ? "\0" + id.ToString("N") : null));
 
     /// <summary>The torrent: every file it would delete, where, which and with what content, and what is known of its goal.</summary>
     public static string TorrentOf(SeedingTorrent torrent) => Hash((torrent.BeforeGoal switch { true => "before", false => "met", null => "unknown" }) +

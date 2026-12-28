@@ -67,6 +67,11 @@ internal static partial class Phase5
         Assert(transmission.Torrents.ContainsKey(hashDel) && File.Exists(partial) && (await ImportFor(dbPath, grabDel)).State == ImportStates.Waiting,
             "The refused removal changed nothing");
 
+        // Every file of this suite is as large as every other: a torrent an earlier scenario left where the server cannot look would pass for this one.
+        foreach (var unseen in transmission.Torrents.Values.Where(torrent => torrent.DownloadDir.StartsWith("/unmapped", StringComparison.Ordinal)))
+            for (var index = 0; index < unseen.Files.Count; index++)
+                unseen.Files[index] = new HeldFile { Name = unseen.Files[index].Name, Length = unseen.Files[index].Length + 1, Completed = unseen.Files[index].Completed + 1 };
+
         // A second name for the partial file, as a person's own hardlink outside every library: its data is never deleted.
         var second = Path.Combine(Path.GetDirectoryName(partial)!, "..", "delete-movie-second-name.mkv");
         using (var link = Process.Start("ln", [partial, second])!)
