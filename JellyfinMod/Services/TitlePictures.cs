@@ -25,9 +25,8 @@ namespace JellyfinMod.Services;
 /// options its image controller builds for the same address, so the cache file is the one the browser's request finds.
 /// </summary>
 /// <remarks>
-/// Only fixed sizes are prepared: the TV's at 1920 × 1080, the backdrop's larger one for a computer's sharp screen (jellyfin-web
-/// `backdropSize.ts` asks for one of the two, ip.47) and the fixed-width stills. Card posters follow the window, so no size can be
-/// chosen for them.
+/// Only fixed sizes are prepared, the ones jellyfin-web asks for: its `preparedSizes.ts` picks the smallest of the backdrop's two and the
+/// poster's three that fills its place on the screen (ip.47, ip.49), and the stills have fixed widths.
 /// Logos are asked without a size and are served as the original file, so there is nothing to make.
 /// </remarks>
 public sealed class TitlePictures(ILibraryManager library, IImageProcessor images, ILogger<TitlePictures> logger) : IHostedService
@@ -37,6 +36,9 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
 
     /// <summary>A picture made faster than this was already in the cache, so no pause follows it.</summary>
     private static readonly TimeSpan Hit = TimeSpan.FromMilliseconds(10);
+
+    /// <summary>The widths a poster is asked for at (jellyfin-web `preparedSizes.ts`).</summary>
+    private static readonly int[] PosterWidths = [320, 480, 640];
 
     /// <summary>The cast pictures prepared per title: about the first row of Cast on a TV.</summary>
     private const int People = 8;
@@ -103,7 +105,7 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
     private void OnItemUpdated(object? sender, ItemChangeEventArgs eventArgs)
     {
         if ((eventArgs.UpdateReason & ItemUpdateType.ImageUpdate) == 0) return;
-        if (eventArgs.Item is not (Movie or Series or Episode) || eventArgs.Item.IsVirtualItem) return;
+        if (eventArgs.Item is not (Movie or Series or Season or Episode) || eventArgs.Item.IsVirtualItem) return;
         if (queued.TryAdd(eventArgs.Item.Id, 0) && !pending.Writer.TryWrite(eventArgs.Item.Id)) queued.TryRemove(eventArgs.Item.Id, out _);
     }
 
@@ -144,12 +146,12 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
             yield break;
         }
 
-        if (item is not (Movie or Series)) yield break;
-        // The title page's backdrop on the TV and on a sharper screen, its poster (the page and More Like This) and the TV's Home and grid poster.
+        if (item is not (Movie or Series or Season)) yield break;
+        foreach (var width in PosterWidths) yield return (item, ImageType.Primary, 0, new(FillWidth: width, Quality: 96));
+        if (item is Season) yield break;
+        // The title page's backdrop on the TV and on a sharper screen.
         yield return (item, ImageType.Backdrop, 0, new(MaxWidth: 1920, Quality: 80));
         yield return (item, ImageType.Backdrop, 0, new(MaxWidth: 3840, Quality: 80));
-        yield return (item, ImageType.Primary, 0, new(FillWidth: 298, FillHeight: 447, Quality: 96));
-        yield return (item, ImageType.Primary, 0, new(FillWidth: 320, FillHeight: 480, Quality: 96));
         // The computer's episodes row draws the series' backdrop at a fixed width.
         if (item is Series) yield return (item, ImageType.Backdrop, 0, new(FillWidth: 640, Quality: 90));
         // Cast, in the order Jellyfin lists the title's people.
@@ -158,11 +160,16 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
             .ThenBy(person => person.Type == PersonKind.Actor ? 0 : person.Type == PersonKind.GuestStar ? 1 : 2)
             .Select(person => person.Name).Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(Person).OfType<Person>().Where(person => person.HasImage(ImageType.Primary)).Take(People).ToList();
-        foreach (var person in cast) yield return (person, ImageType.Primary, 0, new(FillWidth: 240, Quality: 90));
-        if (!episodes || item is not Series series) yield break;
-        foreach (var episode in series.GetRecursiveChildren(child => child is Episode { IsVirtualItem: false }))
+        foreach (var person in cast)
         {
-            foreach (var wanted in Wanted(episode, false)) yield return wanted;
+            yield return (person, ImageType.Primary, 0, new(FillWidth: 240, Quality: 90));
+            foreach (var width in PosterWidths) yield return (person, ImageType.Primary, 0, new(FillWidth: width, Quality: 96));
+        }
+
+        if (!episodes || item is not Series series) yield break;
+        foreach (var child in series.GetRecursiveChildren(one => one is Season or Episode { IsVirtualItem: false }))
+        {
+            foreach (var wanted in Wanted(child, false)) yield return wanted;
         }
     }
 
@@ -192,7 +199,6 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
             ItemId = owner.Id,
             MaxWidth = size.MaxWidth,
             FillWidth = size.FillWidth,
-            FillHeight = size.FillHeight,
             Quality = size.Quality,
             PercentPlayed = 0,
             SupportedOutputFormats = BrowserFormats
@@ -216,7 +222,7 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
         }
     }
 
-    private readonly record struct Size(int Quality, int? MaxWidth = null, int? FillWidth = null, int? FillHeight = null);
+    private readonly record struct Size(int Quality, int? MaxWidth = null, int? FillWidth = null);
 }
 
 /// <summary>
