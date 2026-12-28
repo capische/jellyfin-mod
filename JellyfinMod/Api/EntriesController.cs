@@ -72,6 +72,11 @@ public sealed class EntriesController(
         }
     }
 
+    /// <summary>The entries whose selected item, or any other bound copy of the title, is one of these items.</summary>
+    internal static IQueryable<Guid> TitleEntries(ModDbContext database, Guid[] itemIds) =>
+        database.Entries.Where(entry => entry.JellyfinItemId != null && itemIds.Contains(entry.JellyfinItemId.Value)).Select(entry => entry.Id)
+            .Concat(database.EntryBindings.Where(binding => itemIds.Contains(binding.JellyfinItemId)).Select(binding => binding.EntryId));
+
     /// <summary>The main item of a native version, or null when the item is its own main item or cannot be read (V1).</summary>
     private Guid? MainVersionOf(Guid itemId)
     {
@@ -153,14 +158,18 @@ public sealed class EntriesController(
         {
             var titleId = PlaceholderSeriesOf(itemId) ?? itemId;
             var ids = new[] { itemId, MainVersionOf(itemId) ?? itemId, titleId }.Distinct().ToArray();
-            var placeholderTitleEntries = await PlaceholderTitleEntriesAsync(titleId, cancellationToken);
-            candidates = candidates.Where(entry => entry.JellyfinItemId != null && ids.Contains(entry.JellyfinItemId.Value) ||
-                placeholderTitleEntries.Contains(entry.Id) ||
-                database.EntryBindings.Any(binding => binding.EntryId == entry.Id && ids.Contains(binding.JellyfinItemId)) ||
-                database.Episodes.Any(episode => episode.EntryId == entry.Id && (episode.JellyfinItemId != null && ids.Contains(episode.JellyfinItemId.Value) ||
-                    database.EpisodeBindings.Any(binding => binding.EpisodeId == episode.Id && ids.Contains(binding.JellyfinItemId)))) ||
-                database.RetentionOperations.Any(operation => operation.EntryId == entry.Id &&
-                    operation.JellyfinItemId == itemId && operation.State == RetentionOperationStates.Completed));
+            // Each way to an entry is its own lookup by the item's id, so each uses its index: one condition with them all read the
+            // whole catalog, its episodes and their bindings for one item.
+            var entryIds = await TitleEntries(database, ids)
+                .Concat(database.Episodes.Where(episode => episode.JellyfinItemId != null && ids.Contains(episode.JellyfinItemId.Value))
+                    .Select(episode => episode.EntryId))
+                .Concat(database.EpisodeBindings.Where(binding => ids.Contains(binding.JellyfinItemId))
+                    .Join(database.Episodes, binding => binding.EpisodeId, episode => episode.Id, (_, episode) => episode.EntryId))
+                .Concat(database.RetentionOperations.Where(operation => operation.JellyfinItemId == itemId && operation.EntryId != null &&
+                    operation.State == RetentionOperationStates.Completed).Select(operation => operation.EntryId!.Value))
+                .ToListAsync(cancellationToken);
+            entryIds.AddRange(await PlaceholderTitleEntriesAsync(titleId, cancellationToken));
+            candidates = candidates.Where(entry => entryIds.Contains(entry.Id));
         }
         var candidateRows = await candidates.ToListAsync(cancellationToken);
         // A lookup by item checks its few candidates one by one; a list reads each library's items once.

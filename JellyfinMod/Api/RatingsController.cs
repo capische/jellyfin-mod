@@ -189,10 +189,9 @@ public sealed class RatingsController(
         if (item is not (Movie or Series)) return new ItemRatingsDto(null, []);
         var ids = new[] { item.Id, access.MainVersionOf(item.Id) ?? item.Id }.Distinct().ToArray();
         // A file-less title's placeholder item is bound to nothing: it finds its entry by its TMDB id, as the entry lookup does.
-        var placeholderEntries = await EntriesController.PlaceholderTitleEntriesAsync(library, database, item.Id, cancellationToken);
-        var candidates = await database.Entries.AsNoTracking()
-            .Where(entry => entry.JellyfinItemId != null && ids.Contains(entry.JellyfinItemId.Value) || placeholderEntries.Contains(entry.Id) ||
-                database.EntryBindings.Any(binding => binding.EntryId == entry.Id && ids.Contains(binding.JellyfinItemId)))
+        var entryIds = await EntriesController.TitleEntries(database, ids).ToListAsync(cancellationToken);
+        entryIds.AddRange(await EntriesController.PlaceholderTitleEntriesAsync(library, database, item.Id, cancellationToken));
+        var candidates = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
             .OrderBy(entry => entry.Id).ToListAsync(cancellationToken);
         var entry = candidates.FirstOrDefault(candidate => access.CanRead(user, candidate));
         var settings = await ratings.ReadSettingsAsync(cancellationToken);
