@@ -271,6 +271,76 @@ public sealed class RetentionLiveCheck(
         }
     }
 
+    /// <summary>
+    /// Whether this file may go because <paramref name="user"/> has watched its episode (the Free Up Space page's Remove Watched Episodes,
+    /// ip.50): the one rule its list offers by and its delete is held to, asked again right before each file goes. Every copy of the episode counts,
+    /// on any disk and also one hidden from this user: one of them watched by this user, and none that anybody is in the middle of or plays now. The file
+    /// itself must be known to be this one episode: not one that holds others, nor one bound by its number only or in dispute. What cannot
+    /// be read is a no.
+    /// </summary>
+    internal async Task<bool> IsWatchedAsync(User user, Guid bindingId, CancellationToken cancellationToken)
+    {
+        if (await database.EpisodeBindings.AsNoTracking().SingleOrDefaultAsync(value => value.Id == bindingId, cancellationToken)
+                .ConfigureAwait(false) is not { } file)
+            return false;
+        var copies = await database.EpisodeBindings.AsNoTracking().Where(value => value.EpisodeId == file.EpisodeId)
+            .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+        var ids = copies.Select(copy => copy.JellyfinItemId).ToHashSet();
+        var disputed = (await database.EpisodeConflicts.AsNoTracking()
+            .Where(conflict => conflict.State == EpisodeConflictStates.Open && ids.Contains(conflict.JellyfinItemId))
+            .Select(conflict => conflict.JellyfinItemId).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
+        bool Known(EpisodeBinding copy) => !copy.IdentityUnverified && !disputed.Contains(copy.JellyfinItemId);
+        if (!Known(file) || HoldsSeveralEpisodes(library, file.JellyfinItemId, file.MediaPath)) return false;
+        // The episode's own item can be one that no binding of it names: another episode's file that holds this one too.
+        var own = await database.Episodes.AsNoTracking().Where(episode => episode.Id == file.EpisodeId).Select(episode => episode.JellyfinItemId)
+            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        // And this file's item can stand for another episode, which then has no other file.
+        if (await database.Episodes.AsNoTracking().AnyAsync(episode => episode.JellyfinItemId == file.JellyfinItemId && episode.Id != file.EpisodeId,
+                cancellationToken).ConfigureAwait(false))
+            return false;
+        if (own is { } item) ids.Add(item);
+        if (IsPlaying(ids) != false) return false;
+
+        var trusted = copies.Where(Known).Select(copy => copy.JellyfinItemId).ToHashSet();
+        var watched = false;
+        try
+        {
+            var everybody = users.GetUsers().ToArray();
+            foreach (var id in ids)
+            {
+                var read = StoredUserData.TryItem(library, id, out var stored, out _);
+                if (read == StoredRead.Error) return false;
+                if (read != StoredRead.Found) continue;
+                foreach (var one in everybody)
+                {
+                    if (userData.GetUserData(one, stored!) is not { } state || state.PlaybackPositionTicks > 0) return false;
+                    watched |= one.Id == user.Id && state.Played && trusted.Contains(id);
+                }
+            }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException and not OperationCanceledException)
+        {
+            return false;
+        }
+
+        return watched;
+    }
+
+    /// <summary>Whether an episode's file holds more than one episode: by Jellyfin's ending number, or by its name. Unreadable counts.</summary>
+    internal static bool HoldsSeveralEpisodes(ILibraryManager library, Guid itemId, string? path)
+    {
+        if (Automation.VersionQuality.NamesSeveralEpisodes(path)) return true;
+        try
+        {
+            return library.GetItemById(itemId) is MediaBrowser.Controller.Entities.TV.Episode { IndexNumberEnd: { } last } episode &&
+                (episode.IndexNumber is not { } first || last > first);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return true;
+        }
+    }
+
     private static bool IsActive(User user) =>
         !user.Permissions.Any(permission => permission.Kind == PermissionKind.IsDisabled && permission.Value);
 }

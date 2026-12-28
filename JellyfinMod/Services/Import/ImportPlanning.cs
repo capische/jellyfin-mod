@@ -189,14 +189,21 @@ public sealed record PackMapping(IReadOnlyDictionary<(int Season, int Episode), 
 /// <summary>Chooses the one file of a torrent that is the title (P5.I1 defaults table).</summary>
 public static partial class ImportFileSelector
 {
+    private static HashSet<string> Extensions(string videoExtensions) =>
+        videoExtensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(extension => extension.TrimStart('.').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>Whether a file is a video by its name: one imports take, or one they would by default, whatever they are set to.</summary>
+    public static bool IsVideo(string path, string videoExtensions) =>
+        Extensions(videoExtensions).Concat(Extensions(ImportDefaults.VideoExtensions)).Contains(Extension(path));
+
     /// <summary>
     /// Exactly one allow-listed video file of at least 90 % of the largest such file, excluding samples, trailers and
     /// extras. An episode's file must also parse to the grabbed season and episode.
     /// </summary>
     public static ImportFileChoice Choose(ClientTorrentStatus torrent, string videoExtensions, Episode? episode)
     {
-        var allowed = videoExtensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(extension => extension.TrimStart('.').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+        var allowed = Extensions(videoExtensions);
         var wanted = torrent.Files.Where(file => file.Wanted).ToArray();
         var videos = wanted.Where(file => allowed.Contains(Extension(file.Name)) && !IsExtra(file.Name, torrent.Name)).ToArray();
         if (videos.Length == 0)
@@ -229,8 +236,7 @@ public static partial class ImportFileSelector
     /// </summary>
     public static PackMapping MapPack(ClientTorrentStatus torrent, string videoExtensions, IReadOnlySet<(int Season, int Episode)> claimed)
     {
-        var allowed = videoExtensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(extension => extension.TrimStart('.').ToLowerInvariant()).ToHashSet(StringComparer.Ordinal);
+        var allowed = Extensions(videoExtensions);
         var wanted = torrent.Files.Where(file => file.Wanted).ToArray();
         var videos = wanted.Where(file => allowed.Contains(Extension(file.Name)) && !InExtrasFolder(file.Name, torrent.Name)).ToArray();
         if (videos.Length == 0)

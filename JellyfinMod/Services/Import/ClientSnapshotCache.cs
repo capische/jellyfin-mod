@@ -131,6 +131,25 @@ public sealed class ClientSnapshotReader(
         }
     }
 
+    /// <summary>Reads every torrent one client holds, or null when it cannot be read.</summary>
+    public async Task<IReadOnlyList<ClientTorrentStatus>?> ListAsync(AcquisitionDownloadClient client, CancellationToken cancellationToken)
+    {
+        if (drivers.Get(client.Kind) is not { } driver) return null;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(ReadTimeout);
+            var connection = await configuration.ConnectAsync(client, timeout.Token).ConfigureAwait(false);
+            return await driver.ListAsync(connection, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is DownloadClientRejectedException or DownloadClientUnavailableException or
+            HttpRequestException or OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogInformation("The torrents of download client {Client} could not be listed: {Reason}", client.Name, error.Message);
+            return null;
+        }
+    }
+
     /// <summary>Returns the infohashes of every open import and seed release of one client.</summary>
     public static async Task<IReadOnlyCollection<string>> TrackedHashesAsync(ModDbContext database, Guid clientId,
         CancellationToken cancellationToken)

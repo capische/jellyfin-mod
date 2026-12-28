@@ -213,7 +213,8 @@ public sealed class RetentionExecutor(
     /// for the ordinary purge. <see cref="RetentionExecutionResult.Deleted"/> says which.
     /// </summary>
     private async Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, RemovalConfirmation? confirmed,
-        IReadOnlySet<Guid>? batch, RetentionPreviewService.SharedOwners? shared, CancellationToken cancellationToken)
+        IReadOnlySet<Guid>? batch, RetentionPreviewService.SharedOwners? shared, Jellyfin.Database.Implementations.Entities.User? watchedBy,
+        CancellationToken cancellationToken)
     {
         await using var executionLease = await executionGate.AcquireAsync(cancellationToken).ConfigureAwait(false);
         var target = await LoadVersionAsync(entryId, bindingId, cancellationToken).ConfigureAwait(false);
@@ -234,6 +235,9 @@ public sealed class RetentionExecutor(
             return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.ConfirmationChanged);
         var (reason, observed) = await CheckRemovableAsync(target, cancellationToken, shared).ConfigureAwait(false);
         if (reason is not null) return RetentionExecutionResult.NotStarted(bindingId, reason);
+        // Only what this user has watched was asked for: what the page read may not be so any more (Astra review of ip.48, P1 2).
+        if (watchedBy is not null && !await liveCheck.IsWatchedAsync(watchedBy, bindingId, cancellationToken).ConfigureAwait(false))
+            return RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.ConfirmationChanged);
         var policy = await database.RetentionPolicySnapshots.AsNoTracking()
             .SingleOrDefaultAsync(snapshot => snapshot.Id == RetentionPolicyService.PolicyId, cancellationToken).ConfigureAwait(false);
         var operation = new RetentionOperation
@@ -259,6 +263,9 @@ public sealed class RetentionExecutor(
         // Playback that started while the operation was saved is seen here, right before the move (Astra review of disk space, P1 2).
         if (PlayingReason(target.ItemId) is { } started)
             return await FinishAsync([operation], bindingId, RetentionOperationStates.Blocked, started, null, cancellationToken).ConfigureAwait(false);
+        if (watchedBy is not null && !await liveCheck.IsWatchedAsync(watchedBy, bindingId, cancellationToken).ConfigureAwait(false))
+            return await FinishAsync([operation], bindingId, RetentionOperationStates.Blocked, RetentionExecutionReasons.ConfirmationChanged, null,
+                cancellationToken).ConfigureAwait(false);
         var unlink = Quarantine(operation.MediaPath, observed.WriteStamp, operation.QuarantineEntryId!);
         if (!unlink.Removed)
             return await FinishAsync([operation], bindingId,
@@ -279,7 +286,7 @@ public sealed class RetentionExecutor(
 
     /// <summary>Removes one version's file and holds it in the quarantine for a week.</summary>
     public Task<RetentionExecutionResult> RemoveVersionAsync(Guid entryId, Guid bindingId, CancellationToken cancellationToken) =>
-        RemoveVersionAsync(entryId, bindingId, null, null, null, cancellationToken);
+        RemoveVersionAsync(entryId, bindingId, null, null, null, null, cancellationToken);
 
     /// <summary>
     /// Deletes the files of one title an administrator confirmed (the Free Up Space page), one after another, each with every check, lock
@@ -287,9 +294,11 @@ public sealed class RetentionExecutor(
     /// of the whole library are shared by the batch (Astra review of disk space, P2 11): the items' paths
     /// (<see cref="Import.LibraryExposure.ShareItemPaths"/>, which looks again at whatever may show a file) and the tracked titles' merges
     /// (<see cref="RetentionPreviewService.SharedOwners"/>, beside which Jellyfin's own list of merges is read for every file).
+    /// With <paramref name="watchedBy"/> a file goes only while its episode is one that user has watched (<see cref="RetentionLiveCheck.IsWatchedAsync"/>).
     /// </summary>
     public async Task<IReadOnlyList<RetentionExecutionResult>> DeleteVersionsAsync(Guid entryId,
-        IReadOnlyList<(Guid BindingId, string Confirmed)> versions, CancellationToken cancellationToken)
+        IReadOnlyList<(Guid BindingId, string Confirmed)> versions, CancellationToken cancellationToken,
+        Jellyfin.Database.Implementations.Entities.User? watchedBy = null)
     {
         using var sharedPaths = Import.LibraryExposure.ShareItemPaths();
         var shared = new RetentionPreviewService.SharedOwners();
@@ -302,7 +311,7 @@ public sealed class RetentionExecutor(
             {
                 result = RemovalConfirmation.Parse(confirmed) is not { } shown
                     ? RetentionExecutionResult.NotStarted(bindingId, RetentionExecutionReasons.ConfirmationChanged)
-                    : await RemoveVersionAsync(entryId, bindingId, shown, batch, shared, cancellationToken).ConfigureAwait(false);
+                    : await RemoveVersionAsync(entryId, bindingId, shown, batch, shared, watchedBy, cancellationToken).ConfigureAwait(false);
             }
             // The caller left after a file went: the rest stays, and what went is still answered, so its torrent can be ended (ds.t31).
             catch (OperationCanceledException) when (results.Count > 0)
@@ -375,7 +384,7 @@ public sealed class RetentionExecutor(
         // A file that holds several episodes is never replaced, as an upgrade never replaces one (Astra re-review, P1 3): the
         // successor is one episode's file, and an episode the old file also holds may have no other file or binding of its own.
         // Read here, under the locks, by Jellyfin's ending number and by the file's own name.
-        if (episodeId is not null && SpansEpisodes(target.ItemId, target.Path))
+        if (episodeId is not null && RetentionLiveCheck.HoldsSeveralEpisodes(library, target.ItemId, target.Path))
             return RetentionExecutionResult.NotStarted(bindingId, RetentionPreviewReasons.MultiEpisodeUnsupported);
         if (!await ImportedFilePresentAsync(successorImportId, entryId, episodeId, cancellationToken).ConfigureAwait(false) ||
             await SuccessorIsTargetAsync(successorImportId, bindingId, observed, cancellationToken).ConfigureAwait(false))
@@ -545,21 +554,6 @@ public sealed class RetentionExecutor(
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             return false;
-        }
-    }
-
-    /// <summary>Whether an episode's file holds more than one episode: by Jellyfin's ending number, or by its name. Unreadable counts.</summary>
-    private bool SpansEpisodes(Guid itemId, string? path)
-    {
-        if (Automation.VersionQuality.NamesSeveralEpisodes(path)) return true;
-        try
-        {
-            return library.GetItemById(itemId) is MediaBrowser.Controller.Entities.TV.Episode { IndexNumberEnd: { } last } episode &&
-                (episode.IndexNumber is not { } first || last > first);
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            return true;
         }
     }
 

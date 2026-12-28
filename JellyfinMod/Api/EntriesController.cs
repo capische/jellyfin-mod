@@ -695,6 +695,7 @@ public sealed class EntriesController(
     [HttpPost("{id:guid}/Versions/Delete"), Authorize(Policy = Policies.RequiresElevation)]
     public async Task<ActionResult<VersionsDeleteResult>> DeleteVersions(Guid id, [FromBody] VersionsDeleteRequest request,
         [FromServices] RetentionExecutor executor, [FromServices] DiskSpaceReader disk, [FromServices] DownloadRemoval downloads, [FromServices] UnixFileInspector inspector,
+        [FromServices] RetentionLiveCheck liveCheck,
         CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
@@ -710,10 +711,16 @@ public sealed class EntriesController(
 
         // One reading of the library's items for the whole removal: the torrents' checks before it, each file's, and each torrent's after it.
         using var sharedPaths = LibraryExposure.ShareItemPaths();
-        var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, downloads, inspector, cancellationToken).ConfigureAwait(false);
+        // All of them before the first goes; the executor asks again for each.
+        if (request.WatchedOnly)
+            foreach (var file in files)
+                if (!await liveCheck.IsWatchedAsync(user, file.BindingId, cancellationToken).ConfigureAwait(false))
+                    return Conflict(new VersionsDeleteResult([], RetentionExecutionReasons.ConfirmationChanged, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
+        var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, request.WatchedOnly, downloads, inspector, cancellationToken).ConfigureAwait(false);
         if (refusal is not null)
             return Conflict(new VersionsDeleteResult([], refusal, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
-        var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken)
+        var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken,
+                request.WatchedOnly ? user : null)
             .ConfigureAwait(false);
         var removed = new List<VersionRemoveResult>();
         foreach (var result in results.Where(result => result.State == RetentionOperationStates.Completed))
@@ -745,7 +752,7 @@ public sealed class EntriesController(
     /// removed. A torrent that was not confirmed is left alone.
     /// </summary>
     private async Task<(IReadOnlyList<(SeedingTorrent Torrent, IReadOnlyList<Guid> Bindings)> Torrents, string? Refusal)> TorrentsToEndAsync(
-        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, DownloadRemoval downloads,
+        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, bool watchedOnly, DownloadRemoval downloads,
         UnixFileInspector inspector, CancellationToken cancellationToken)
     {
         if (!requested.Any(file => file.EndsSeeding)) return ([], null);
@@ -758,7 +765,7 @@ public sealed class EntriesController(
         var leaving = new Dictionary<Guid, UnixFileSnapshot>();
         foreach (var file in requested)
             if (paths.GetValueOrDefault(file.BindingId) is { } path && inspector.TryInspect(path, out var found)) leaving[file.BindingId] = found;
-        var torrents = await downloads.JudgeAsync(user, leaving.Values, TimeSpan.Zero, true, cancellationToken).ConfigureAwait(false);
+        var torrents = await downloads.JudgeAsync(user, leaving.Values, TimeSpan.Zero, true, cancellationToken, watchedOnly).ConfigureAwait(false);
         var ending = new List<(SeedingTorrent, IReadOnlyList<Guid>)>();
         foreach (var file in requested.Where(file => file.EndsSeeding && leaving.ContainsKey(file.BindingId)))
         {

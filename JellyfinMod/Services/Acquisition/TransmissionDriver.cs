@@ -132,8 +132,16 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
     /// <inheritdoc />
     public async Task<IReadOnlyList<ClientTorrentStatus>> GetStatusAsync(DownloadClientConnection connection,
         IReadOnlyCollection<string> infoHashes, CancellationToken cancellationToken)
+        => infoHashes.Count == 0 ? [] : await ReadAsync(connection, infoHashes, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ClientTorrentStatus>> ListAsync(DownloadClientConnection connection, CancellationToken cancellationToken) =>
+        ReadAsync(connection, null, cancellationToken);
+
+    // Without hashes Transmission answers with every torrent it holds.
+    private async Task<IReadOnlyList<ClientTorrentStatus>> ReadAsync(DownloadClientConnection connection, IReadOnlyCollection<string>? infoHashes,
+        CancellationToken cancellationToken)
     {
-        if (infoHashes.Count == 0) return [];
         // The session decides a torrent's ratio goal in mode 0 and where an unfinished torrent's data lies, so it is read with
         // every status read (one small call; hard-coded audit, findings 1 and 2).
         TransmissionSessionSettings session;
@@ -144,19 +152,20 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
             session = TransmissionSessionSettings.Parse(sessionArguments);
         }
 
-        using var document = await CallAsync(connection, "torrent-get", new { ids = infoHashes.ToArray(), fields = StatusFields },
+        using var document = await CallAsync(connection, "torrent-get", infoHashes is null ? (object)new { fields = StatusFields } : new { ids = infoHashes.ToArray(), fields = StatusFields },
             cancellationToken, definite: false).ConfigureAwait(false);
         TransmissionRpc.Success(document.RootElement, out var arguments);
         if (!arguments.TryGetProperty("torrents", out var torrents) || torrents.ValueKind != JsonValueKind.Array)
             throw new DownloadClientUnavailableException("client_invalid_response", "Transmission returned an invalid torrent list.");
-        var wanted = infoHashes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var wanted = infoHashes?.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var result = new List<ClientTorrentStatus>();
         try
         {
             foreach (var torrent in torrents.EnumerateArray())
             {
                 var hash = ReadString(torrent, "hashString")?.ToLowerInvariant();
-                if (hash is null || !wanted.Contains(hash)) continue;
+                if (hash is null && wanted is null) throw new FormatException("A torrent has no hash.");
+                if (hash is null || wanted?.Contains(hash) == false) continue;
                 result.Add(ParseStatus(hash, torrent, session));
             }
         }

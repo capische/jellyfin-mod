@@ -135,6 +135,9 @@ public interface IDownloadClientDriver
     Task<IReadOnlyList<ClientTorrentStatus>> GetStatusAsync(DownloadClientConnection connection, IReadOnlyCollection<string> infoHashes,
         CancellationToken cancellationToken);
 
+    /// <summary>Reads every torrent the client holds, as <see cref="GetStatusAsync"/> reads the ones named, with the same exceptions.</summary>
+    Task<IReadOnlyList<ClientTorrentStatus>> ListAsync(DownloadClientConnection connection, CancellationToken cancellationToken);
+
     /// <summary>
     /// Sets which files of a torrent download first, and the torrent's own priority (next-up priority, P4.FU2). Files are
     /// indexes in the client's file order; an empty list changes nothing (never "every file"). Callers prove ownership first.

@@ -17,7 +17,7 @@ namespace JellyfinMod.Services;
 /// bound file's size and link count, never the libraries' folders. Only files the user may see, by the removal's own rules.
 /// </summary>
 public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reader, LibraryAccess access, IUserManager users,
-    UnixFileInspector files, DownloadRemoval downloads, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
+    UnixFileInspector files, DownloadRemoval downloads, RetentionLiveCheck liveCheck, IDbContextFactory<JellyfinDbContext>? jellyfin = null)
 {
     private sealed record Bound(Guid EntryId, Guid Target, int? Season, int Episode, Guid? EpisodeItemId,
         Guid BindingId, Guid ItemId, string? Path, string? Fingerprint);
@@ -91,15 +91,16 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         var rows = new List<DiskSpaceTitleDto>();
         foreach (var group in groups)
         {
-            var row = await RowAsync(group.Key, group.ToArray()).ConfigureAwait(false);
+            var row = await RowAsync(group.Key, group.ToArray(), false).ConfigureAwait(false);
             // What to remove to go on watching a season (ip.48): a part of it, judged as the removal of that part alone.
-            rows.Add(Watched(group.ToArray()) is { Length: > 0 } seen
-                ? row with { Watched = await RowAsync(group.Key, seen).ConfigureAwait(false) } : row);
+            rows.Add(await WatchedAsync(group.ToArray()).ConfigureAwait(false) is { Length: > 0 } seen
+                ? row with { Watched = await RowAsync(group.Key, seen, true).ConfigureAwait(false) } : row);
         }
 
-        // The files of the episodes this user has watched and nobody is in the middle of. None for a movie, nor when it is all that Remove
-        // takes. A file that holds another episode too goes only when that one may.
-        Held[] Watched(Held[] group)
+        // The files of the episodes this user has watched and nobody is in the middle of, by the very rule their removal is held to
+        // (RetentionLiveCheck.IsWatchedAsync), which is asked only for what the one read above does not rule out. None for a movie, nor when it is
+        // all that Remove takes.
+        async Task<Held[]> WatchedAsync(Held[] group)
         {
             if (group[0].Bound.Season is null) return [];
             var done = group.GroupBy(file => file.Bound.Target).Where(episode =>
@@ -109,15 +110,19 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             }).Select(episode => episode.Key).ToHashSet();
             var stays = group.Where(file => file.Kept || !done.Contains(file.Bound.Target)).Select(file => file.File.PhysicalIdentity).ToHashSet(StringComparer.Ordinal);
             var seen = group.Where(file => !stays.Contains(file.File.PhysicalIdentity)).ToArray();
-            return seen.Length < group.Count(file => !file.Kept) ? seen : [];
+            if (seen.Length == group.Count(file => !file.Kept)) return [];
+            var may = new List<Held>();
+            foreach (var file in seen)
+                if (await liveCheck.IsWatchedAsync(user, file.Bound.BindingId, cancellationToken).ConfigureAwait(false)) may.Add(file);
+            return [.. may];
         }
 
-        async Task<DiskSpaceTitleDto> RowAsync((Guid EntryId, int? Season) key, Held[] group)
+        async Task<DiskSpaceTitleDto> RowAsync((Guid EntryId, int? Season) key, Held[] group, bool watched)
         {
             // What removing these files would do to the torrents that seed them (ds.t31), asked only where one does.
             var ending = group.Any(file => !file.Kept && seeding.Contains(file.File.PhysicalIdentity))
                 ? await downloads.JudgeAsync(user, group.Where(file => !file.Kept).Select(file => file.File).ToArray(), QueuePush.Freshness, false,
-                    cancellationToken).ConfigureAwait(false) : [];
+                    cancellationToken, watched).ConfigureAwait(false) : [];
             string? Seeding(Held file)
             {
                 if (file.Kept || ending.FirstOrDefault(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity)) is not { } torrent) return null;

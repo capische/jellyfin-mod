@@ -15,7 +15,7 @@ using Microsoft.EntityFrameworkCore;
 internal static partial class Phase5
 {
     private static async Task SeedingRemovalAsync(Func<Task> tick, HttpClient admin, World world, string dbPath, Dictionary<string, Guid> ids,
-        TorznabBoundary torznab, TransmissionBoundary transmission, UnixFileInspector inspector)
+        TorznabBoundary torznab, TransmissionBoundary transmission, UnixFileInspector inspector, PluginHost host)
     {
         uint Links(string path) => inspector.TryInspect(path, out var file) ? file.HardlinkCount : 0;
         async Task<int> LnAsync(params string[] arguments)
@@ -143,6 +143,30 @@ internal static partial class Phase5
         Assert(status == 409 && Reason(body) == "seeding_copy_stays", $"A copy with another name elsewhere stays: {status} {body}");
         Untouched(guarded, "Another hardlink");
         File.Delete(second);
+
+        // Another torrent of the client keeps its data in the same file: one name on the disk, so nothing there tells (Astra review of ip.48, P1 6).
+        var ours = transmission.Torrents[guarded.Hash];
+        var cross = new string('c', 40);
+        transmission.Torrents[cross] = new HeldTorrent { Hash = cross, Name = ours.Name, DownloadDir = ours.DownloadDir, Labels = [],
+            Files = ours.Files.Select(file => new HeldFile { Name = file.Name, Length = file.Length }).ToList() };
+        (status, body) = await DeleteMovieAsync(guarded, true);
+        Assert(status == 409 && Reason(body) == "seeding_copy_stays", $"A copy another torrent seeds stays: {status} {body}");
+        Untouched(guarded, "Another torrent seeds the same file");
+        transmission.Torrents.TryRemove(cross, out _);
+
+        // A video of the torrent that was never imported: Remove Watched Episodes leaves the torrent, as it may be an episode nobody has watched (P1 5).
+        var extra = Path.Combine(Path.GetDirectoryName(guarded.Import.SourceLocalPath!)!, "Seeding.Guarded.S01E02.mkv");
+        await File.WriteAllTextAsync(extra, "an episode that was never imported");
+        ours.Files.Add(new HeldFile { Name = Path.Combine(Path.GetDirectoryName(ours.Files[0].Name) ?? string.Empty, Path.GetFileName(extra)),
+            Length = new FileInfo(extra).Length, Completed = new FileInfo(extra).Length });
+        Assert(inspector.TryInspect(guarded.Binding.MediaPath!, out var library), "The library file is read");
+        async Task<string> VerdictAsync(bool allVideos) => (await host.Service<JellyfinMod.Services.Import.DownloadRemoval>()
+            .JudgeAsync(world.Admin, [library], TimeSpan.Zero, true, CancellationToken.None, allVideos)).Single().Verdict;
+        var (whole, watchedOnly) = (await VerdictAsync(false), await VerdictAsync(true));
+        Assert(whole == "ends" && watchedOnly == "used", $"A torrent with a video nobody asked for goes with the whole title, never with its watched part: {whole} {watchedOnly}");
+        ours.Files.RemoveAt(ours.Files.Count - 1);
+        File.Delete(extra);
+        Assert(await VerdictAsync(true) == "ends", "Without it the watched part takes its torrent");
 
         // A Jellyfin item that is a link to the copy, and a copy that is itself a link into the library.
         var linkFolder = Path.Combine(world.Folder, "seeding-links", "Linked Film (2018)");

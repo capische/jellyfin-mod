@@ -28,8 +28,10 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         await NativeCleanupAsync();
         await HiddenEpisodeAsync();
         await HiddenCopyAsync();
+        await WatchedOnlyAsync();
         await FiguresAsync();
         Console.WriteLine("PASS: disk space: a replaced file, late playback, a writable quarantine, a failed native cleanup and a hidden episode keep their files; " +
+            "Remove Watched Episodes takes only what its user has watched and nobody is in the middle of, asked again right before each file goes; " +
             "the queue's figures count each download once, name the downloads' own disk only, and show each user their own part");
     }
 
@@ -141,6 +143,120 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
 
         using var response = await admin.PostAsJsonAsync(Address(seriesId), Body(bindings));
         Check(response.IsSuccessStatusCode && !paths.Any(File.Exists), "Seen, both are deleted: " + await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>
+    /// Remove Watched Episodes is held to by the server, whatever the page read before (Astra review of ip.48, P1 1 to 4): the caller's own
+    /// watched state, everybody's place in any copy, a file that holds more than the episode, one that may be another, and a change at the last moment.
+    /// </summary>
+    private async Task WatchedOnlyAsync()
+    {
+        string season;
+        await using (var database = new ModDbContext(dbPath))
+            season = Path.GetDirectoryName((await database.EpisodeBindings.AsNoTracking().FirstAsync(value => value.MediaPath != null &&
+                database.Episodes.Any(episode => episode.Id == value.EpisodeId && episode.EntryId == seriesId))).MediaPath)!;
+        var paths = new[] { "Auto Show (2024) S01E01 - seen 1080p.mkv", "Auto Show (2024) S01E01 - seen 720p.mkv" }.Select(name => Path.Combine(season, name)).ToArray();
+        foreach (var path in paths) await File.WriteAllTextAsync(path, path);
+        world.Native.Scan(paths[0]);
+        var main = (MediaBrowser.Controller.Entities.TV.Episode)world.Native.Items.Single(item => item.Path == paths[0]);
+        var further = (MediaBrowser.Controller.Entities.TV.Episode)world.Native.AddEpisodeVersion(main, paths[1]);
+        EpisodeBinding[] bound = [];
+        await UntilAsync(async () =>
+        {
+            await using var database = new ModDbContext(dbPath);
+            bound = await database.EpisodeBindings.AsNoTracking().Where(value => paths.Contains(value.MediaPath) && value.FileFingerprint != null)
+                .OrderBy(value => value.MediaPath).ToArrayAsync();
+            return bound.Length == 2;
+        }, "Both copies of the watched episode are bound");
+        var (first, second) = (bound.Single(value => value.JellyfinItemId == main.Id), bound.Single(value => value.JellyfinItemId == further.Id));
+        void State(Guid user, Guid item, bool played, int minutes = 0) => world.Native.UserData[(user, item)] =
+            new MediaBrowser.Controller.Entities.UserItemData { Key = item.ToString("N"), Played = played, PlaybackPositionTicks = TimeSpan.FromMinutes(minutes).Ticks };
+        void Fresh(bool watched)
+        {
+            foreach (var user in world.Users)
+                foreach (var item in new[] { main.Id, further.Id }) State(user.Id, item, false);
+            if (watched) State(world.Admin.Id, main.Id, true);
+        }
+
+        async Task<(int, JsonElement)> WatchedAsync(params EpisodeBinding[] files)
+        {
+            using var response = await admin.PostAsJsonAsync(Address(seriesId), new
+                { watchedOnly = true, files = files.Select(file => new { bindingId = file.Id, confirm = Confirm(file.MediaPath, file.FileFingerprint) }) });
+            return ((int)response.StatusCode, JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement);
+        }
+
+        // The rule says yes to both as they are now: only then is a file's name in the request looked at, and this one is wrong.
+        async Task MayGoAsync(string when)
+        {
+            foreach (var file in new[] { first, second })
+            {
+                using var response = await admin.PostAsJsonAsync(Address(seriesId), new
+                    { watchedOnly = true, files = new[] { new { bindingId = file.Id, confirm = Confirm(file.MediaPath, "another file") } } });
+                var reason = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("reason").GetString();
+                Check(reason == "media_identity_changed" && paths.All(File.Exists), $"{when}: the rule lets {Path.GetFileName(file.MediaPath)} go: {reason}");
+            }
+        }
+
+        async Task StaysAsync(string when, params EpisodeBinding[] files)
+        {
+            var (status, answer) = await WatchedAsync(files);
+            Check(status == 409 && answer.GetProperty("reason").GetString() == "confirmation_changed" && answer.GetProperty("files").GetArrayLength() == 0 && paths.All(File.Exists),
+                $"{when}: nothing goes: {status} {answer}");
+        }
+
+        async Task ChangeAsync(Action<ModDbContext, EpisodeBinding> change)
+        {
+            await using var database = new ModDbContext(dbPath);
+            change(database, await database.EpisodeBindings.SingleAsync(value => value.Id == second.Id));
+            await database.SaveChangesAsync();
+        }
+
+        // This world's scan gives no TMDB id, so both are bound by their number only.
+        await using (var database = new ModDbContext(dbPath))
+            await database.EpisodeBindings.Where(value => value.Id == first.Id || value.Id == second.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(value => value.IdentityUnverified, false));
+        Fresh(true);
+        await MayGoAsync("Watched");
+        Fresh(false);
+        await StaysAsync("Not watched, or marked unwatched since the page was read", first, second);
+        State(world.Ordinary.Id, main.Id, true);
+        await StaysAsync("Watched by somebody else only", first, second);
+        Fresh(true);
+        State(world.Ordinary.Id, further.Id, false, 12);
+        await StaysAsync("Somebody is in the middle of the other copy", first);
+        Fresh(true);
+        world.Native.Playing[further.Id] = true;
+        await StaysAsync("Somebody plays the other copy", first);
+        world.Native.Playing.Clear();
+        await MayGoAsync("Nobody plays it now");
+        further.IndexNumberEnd = 2;
+        await StaysAsync("The second copy holds the next episode too", second);
+        further.IndexNumberEnd = null;
+        await ChangeAsync((_, binding) => binding.IdentityUnverified = true);
+        await StaysAsync("The second copy may be another episode", second);
+        // Watched there only, it says nothing of this episode.
+        State(world.Admin.Id, main.Id, false);
+        State(world.Admin.Id, further.Id, true);
+        await StaysAsync("Only the copy that may be another episode was watched", first);
+        await ChangeAsync((_, binding) => binding.IdentityUnverified = false);
+        Fresh(true);
+        await MayGoAsync("Both are known again");
+        var conflict = Guid.NewGuid();
+        await ChangeAsync((database, binding) => database.EpisodeConflicts.Add(new EpisodeConflict { Id = conflict, EntryId = seriesId, EpisodeId = binding.EpisodeId,
+            JellyfinItemId = binding.JellyfinItemId, ObservedTmdbId = 990001, ObservedSeasonNumber = 1, ObservedEpisodeNumber = 9 }));
+        await StaysAsync("Which episode the second copy is waits for an administrator", second);
+        await using (var database = new ModDbContext(dbPath)) await database.EpisodeConflicts.Where(value => value.Id == conflict).ExecuteDeleteAsync();
+
+        // Every check has passed and the removal is recorded when somebody's place in it is saved.
+        var (late, said) = await WithSessionAsync(3, () => State(world.Ordinary.Id, main.Id, false, 20), () => WatchedAsync(first));
+        Check(late == 409 && said.GetProperty("reason").GetString() == "confirmation_changed" && paths.All(File.Exists), $"A place saved right before the file goes keeps it: {late} {said}");
+
+        Fresh(true);
+        // The further copy first: this world does not make it the main one when that goes.
+        var (status, answer) = await WatchedAsync(second, first);
+        Check(status == 200 && Deleted(answer).SequenceEqual([true, true]) && !paths.Any(File.Exists), $"Watched, and nobody in the middle of it, both copies go: {status} {answer}");
+        foreach (var user in world.Users)
+            foreach (var item in new[] { main.Id, further.Id }) world.Native.UserData.TryRemove((user.Id, item), out _);
     }
 
     /// <summary>A second copy of the movie that Jellyfin files as an item of its own, hidden from this administrator, answers as none (Codex
