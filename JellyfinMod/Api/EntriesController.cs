@@ -390,6 +390,7 @@ public sealed class EntriesController(
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
+        access.RememberNativeItems();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(e => e.Id == id, cancellationToken);
         if (entry is null || !await CanOpenAsync(user, entry)) return NotFound();
         return await BuildDetail(entry, cancellationToken);
@@ -414,6 +415,7 @@ public sealed class EntriesController(
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
+        access.RememberNativeItems();
         // The list's own lookup and order, without its rows' queue state, which the detail reads itself.
         var visible = await VisibleAsync(user, database.Entries.AsNoTracking(), null, itemId, cancellationToken);
         var entry = visible.OrderBy(found => found.Title).ThenBy(found => found.Id).FirstOrDefault();

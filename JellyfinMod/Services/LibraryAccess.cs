@@ -194,6 +194,24 @@ public sealed class LibraryAccess(IUserManager users, ILibraryManager library, I
     /// </summary>
     public BaseItem? NativeItem(User user, string mediaType, Guid? libraryId, Guid itemId)
     {
+        if (_nativeItems is null) return ReadNativeItem(user, mediaType, libraryId, itemId);
+        // Every library (none given) and one library are different questions, each kept under its own key.
+        var key = (user.Id, mediaType, libraryId, itemId);
+        if (!_nativeItems.TryGetValue(key, out var item)) _nativeItems[key] = item = ReadNativeItem(user, mediaType, libraryId, itemId);
+        return item;
+    }
+
+    private Dictionary<(Guid User, string MediaType, Guid? Library, Guid Item), BaseItem?>? _nativeItems;
+
+    /// <summary>
+    /// Keeps every <see cref="NativeItem"/> answer of this instance from now on, for one read request that asks for the same title
+    /// more than once. Never for a request that changes something, whose check after its lock must read Jellyfin again, nor for an
+    /// instance that outlives a request.
+    /// </summary>
+    public void RememberNativeItems() => _nativeItems ??= new();
+
+    private BaseItem? ReadNativeItem(User user, string mediaType, Guid? libraryId, Guid itemId)
+    {
         var key = library.GetItemById(itemId)?.PresentationUniqueKey;
         if (!string.IsNullOrWhiteSpace(key))
         {
