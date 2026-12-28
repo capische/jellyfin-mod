@@ -77,24 +77,6 @@ public sealed class LibraryNotifications(IServiceScopeFactory scopeFactory, ILib
     public bool IsMovieLibrary(Guid libraryId) => library.GetVirtualFolders().Any(folder =>
         Guid.TryParse(folder.ItemId, out var id) && id == libraryId && folder.CollectionType == CollectionTypeOptions.movies);
 
-    /// <summary>
-    /// Queues the change for items Jellyfin now holds at <paramref name="files"/> (found by path) and the folders they and
-    /// <paramref name="folders"/> sit in; never throws.
-    /// </summary>
-    public void NotifyAdded(Guid libraryId, IEnumerable<string> files, IEnumerable<string> folders)
-    {
-        try
-        {
-            var added = files.Select(path => library.FindByPath(path, false)?.Id).OfType<Guid>().Distinct().ToArray();
-            var folderIds = folders.Select(path => library.FindByPath(path, true)?.Id).OfType<Guid>().Append(libraryId).Distinct().ToArray();
-            Notify(new(libraryId, IsMovieLibrary(libraryId), added, [], folderIds));
-        }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            logger.LogDebug(error, "JellyfinMod could not queue a library change for the clients; Jellyfin's own message still follows");
-        }
-    }
-
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
