@@ -34,7 +34,9 @@ namespace JellyfinMod.Api.Filters;
 /// carry a position from the file it stands in for).</description></item>
 /// <item><term><c>GET /Shows/{id}/Episodes</c> with <c>startItemId</c></term><description>placeholders after the start item are left out
 /// (P1.FU28): <c>startItemId</c> is what play-queue builders send ("play from this episode": upstream web, Jellyfin for Android
-/// TV), and no known client sends it for a listing, so season and series listings keep their placeholders.</description></item>
+/// TV), and no known client sends it for a listing, so season and series listings keep their placeholders. Jellyfin only chooses the
+/// episodes; the ones that stay are then built with the request's own fields, so a play does not wait for what is thrown away
+/// (ip.43, see <see cref="PlayQueue"/>).</description></item>
 /// <item><term><c>/Items/{id}/PlaybackInfo</c></term><description><c>ErrorCode: NotAllowed</c> and no media source, so no
 /// client starts a stream or a transcode.</description></item>
 /// <item><term><c>/Items/{id}/Download</c>, <c>/Videos/{id}/stream*</c>, the HLS playlists and segments</term><description>404.</description></item>
@@ -67,6 +69,9 @@ public sealed class PlaceholderFilter(
 
     /// <summary>Where the action phase keeps a shaped list action's bound arguments for the result phase.</summary>
     private const string ArgumentsKey = "JellyfinMod.PlaceholderFilter.Arguments";
+
+    /// <summary>Set while a play queue's answer holds only what chooses its episodes, never to be sent (<see cref="PlayQueue"/>).</summary>
+    private const string LightKey = "JellyfinMod.PlaceholderFilter.Light";
 
     private static readonly Dictionary<string, Kind> Actions = new(StringComparer.Ordinal)
     {
@@ -107,7 +112,16 @@ public sealed class PlaceholderFilter(
             var kind = KindOf(context.ActionDescriptor);
             // The list shapes below need the request's own bound values (fields, images, user, start item) in the result phase.
             if (kind is Kind.NextUp or Kind.Episodes)
+            {
                 context.HttpContext.Items[ArgumentsKey] = new Dictionary<string, object?>(context.ActionArguments, StringComparer.OrdinalIgnoreCase);
+                if (kind == Kind.Episodes && context.ActionArguments.TryGetValue("startItemId", out var start) && start is Guid id && id != Guid.Empty)
+                {
+                    context.HttpContext.Items[LightKey] = true;
+                    context.ActionArguments["fields"] = Array.Empty<ItemFields>();
+                    context.ActionArguments["enableImages"] = false;
+                    context.ActionArguments["enableUserData"] = false;
+                }
+            }
             else if (kind is not (null or Kind.Latest or Kind.Resume) && ItemIdOf(context) is { } itemId && IsPlaceholder(itemId))
             {
                 replacement = kind switch
@@ -155,21 +169,54 @@ public sealed class PlaceholderFilter(
                     result.Value = latest.Where(item => item.IsPlaceHolder != true || !IsPlaceholder(item.Id)).ToArray();
                 else if (kind == Kind.Resume && result.Value is QueryResult<BaseItemDto> resume)
                     result.Value = WithoutPlaceholders(resume, keep: null);
-                else if (kind == Kind.Episodes && result.Value is QueryResult<BaseItemDto> episodes
-                    && arguments?.GetValueOrDefault("startItemId") is Guid startItemId && startItemId != Guid.Empty)
-                    // The start item itself stays even when it is a placeholder: the client asked for it, and its playback is refused
-                    // with NotAllowed as before; only the placeholders the queue would run into after it are left out.
-                    result.Value = WithoutPlaceholders(episodes, keep: startItemId);
+                else if (result.Value is QueryResult<BaseItemDto> episodes && context.HttpContext.Items.ContainsKey(LightKey))
+                {
+                    result.Value = PlayQueue(context, episodes, arguments!);
+                    context.HttpContext.Items.Remove(LightKey);
+                }
 
                 if (result.Value is not null && kind is not Kind.Latest) ClearDownload(result.Value);
             }
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        // A play queue that could not be built in full is an error, as the stock action's own would be: its light form is never sent.
+        catch (Exception error) when (error is not OutOfMemoryException && !context.HttpContext.Items.ContainsKey(LightKey))
         {
             Failed(error);
         }
 
         await next().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The episodes a player queues from its start item, without the placeholders after it. The start item itself stays even when it is
+    /// a placeholder: the client asked for it, and its playback is refused with NotAllowed as before. Jellyfin chose the page with none
+    /// of the request's fields, images or user data; what stays is built with them here, from the items read as the stock action reads
+    /// them. When that fails the stock action answers again, with the request's own arguments.
+    /// </summary>
+    private QueryResult<BaseItemDto> PlayQueue(ResultExecutingContext context, QueryResult<BaseItemDto> light, IReadOnlyDictionary<string, object?> arguments)
+    {
+        try
+        {
+            var kept = WithoutPlaceholders(light, keep: arguments.GetValueOrDefault("startItemId") as Guid?);
+            if (kept.Items.Count == 0) return kept;
+            var user = UserOf(arguments, context.HttpContext.User);
+            var options = DtoOptionsOf(arguments);
+            var items = library.GetItemList(new InternalItemsQuery(user)
+            {
+                ItemIds = kept.Items.Select(item => item.Id).ToArray(), GroupByPresentationUniqueKey = false, DtoOptions = options
+            }).ToDictionary(item => item.Id);
+            var full = dtos.GetBaseItemDtos(kept.Items.Select(item => items[item.Id]).ToArray(), options, user);
+            if (full.Count != kept.Items.Count) throw new InvalidOperationException("An episode of the queue could not be read.");
+            return new QueryResult<BaseItemDto>(kept.StartIndex, kept.TotalRecordCount, full);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            Failed(error);
+            var action = ((ControllerActionDescriptor)context.ActionDescriptor).MethodInfo;
+            var answer = (Microsoft.AspNetCore.Mvc.Infrastructure.IConvertToActionResult)action.Invoke(context.Controller,
+                action.GetParameters().Select(parameter => arguments.GetValueOrDefault(parameter.Name!)).ToArray())!;
+            return (QueryResult<BaseItemDto>)((ObjectResult)answer.Convert()).Value!;
+        }
     }
 
     /// <summary>
