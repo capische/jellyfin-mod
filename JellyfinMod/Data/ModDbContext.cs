@@ -144,7 +144,11 @@ public class ModDbContext : DbContext
         // A save that changes what New Releases reads (entries, episodes, their bindings) tells its cache, once saved.
         var catalog = ChangeTracker.Entries().Any(entry => entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted &&
             entry.Entity is JellyfinMod.Data.Entry or Episode or EntryBinding or EpisodeBinding);
+        // One that changes a setting the bell's checks read makes its next read check again.
+        var settings = ChangeTracker.Entries().Any(entry => entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted &&
+            entry.Entity is JellyfinMod.Data.AcquisitionSettings or AcquisitionDownloadClient or DownloadClientPathMapping or AcquisitionIndexer or AcquisitionQualityProfile);
         var saved = await SaveWithRetryAsync(acceptAllChangesOnSuccess, cancellationToken).ConfigureAwait(false);
+        if (settings) JellyfinMod.Services.NotificationChecks.SettingsSaved();
         if (catalog)
         {
             // Inside a transaction another reader still sees the old rows until the commit, so a build started now would keep them as

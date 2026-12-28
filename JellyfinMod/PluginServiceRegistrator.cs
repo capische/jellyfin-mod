@@ -152,6 +152,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // Every open websocket connection and its own user, so the queue reaches each tab and never another account (Astra review).
         services.AddSingleton<QueueSockets>();
         services.AddSingleton<IWebSocketListener>(provider => provider.GetRequiredService<QueueSockets>());
+        // The problems the bell lists while they last, checked beside its reads (ip.43).
+        services.AddSingleton<NotificationChecks>();
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<NotificationChecks>());
         services.AddSingleton<QueuePush>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<QueuePush>());
         // Jellyfin holds the files the import links at once, by its own folder validation (P4.FU12).

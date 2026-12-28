@@ -39,6 +39,7 @@ public sealed class NotificationsController(
     ILibraryManager library,
     HomeRowsCache homeRows,
     IAuthorizationService authorization,
+    NotificationChecks checks,
     ILogger<NotificationsController> logger) : ControllerBase
 {
     /// <summary>The newest rows (stored ones and New Releases cards of the last 30 days), at most 50, and how many are unread.</summary>
@@ -49,9 +50,8 @@ public sealed class NotificationsController(
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
         var administrator = (await authorization.AuthorizeAsync(User, Policies.RequiresElevation).ConfigureAwait(false)).Succeeded;
-        // The problems that last (nm): their System rows are brought up to date before the list is read.
-        await NotificationConditions.EvaluateAsync(HttpContext.RequestServices, database, administrator, logger, cancellationToken)
-            .ConfigureAwait(false);
+        // The problems that last (nm): their System rows are kept up to date in the background.
+        if (administrator) await checks.ReadingAsync(cancellationToken).ConfigureAwait(false);
         var now = DateTime.UtcNow;
         var cutoff = now - NotificationStore.Kept;
         var seenAt = await database.NotificationsSeen.AsNoTracking().Where(seen => seen.UserId == user.Id)
@@ -68,8 +68,7 @@ public sealed class NotificationsController(
         var entries = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
             .ToDictionaryAsync(entry => entry.Id, cancellationToken).ConfigureAwait(false);
         var episodeIds = stored.Where(row => row.Type == NotificationTypes.Available && row.ItemId is not null).Select(row => row.ItemId!.Value).ToList();
-        var episodes = await database.Episodes.AsNoTracking().Where(episode => episodeIds.Contains(episode.Id))
-            .ToDictionaryAsync(episode => episode.Id, cancellationToken).ConfigureAwait(false);
+        var episodes = await EpisodesAsync(episodeIds, cancellationToken).ConfigureAwait(false);
         var bound = (await database.EntryBindings.AsNoTracking().Where(binding => entryIds.Contains(binding.EntryId))
             .Select(binding => new { binding.EntryId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false))
             .ToLookup(binding => binding.EntryId, binding => binding.JellyfinItemId);
@@ -81,7 +80,7 @@ public sealed class NotificationsController(
             BaseItem? item = null;
             if (row.Type == NotificationTypes.Available)
             {
-                if (row.EntryId is not { } entryId || !entries.TryGetValue(entryId, out var entry) || !access.CanRead(user, entry)) continue;
+                if (row.EntryId is not { } entryId || !entries.TryGetValue(entryId, out var entry) || !CanRead(user, entry)) continue;
                 item = ItemsOf(entry, row.ItemId is { } episodeId ? episodes.GetValueOrDefault(episodeId) : null, bound[entryId])
                     .FirstOrDefault(found => Visible(user, found));
             }
@@ -122,6 +121,24 @@ public sealed class NotificationsController(
         var list = rows.OrderByDescending(row => row.CreatedAt).Take(NotificationStore.MaxRows).ToList();
         return new NotificationsResult(list.Count(row => row.Unread), list, now);
     }
+
+    private readonly Dictionary<Guid, bool> _readable = new();
+
+    /// <summary>Whether the user may read the title, judged once however many rows name it.</summary>
+    private bool CanRead(User user, Entry entry)
+    {
+        if (!_readable.TryGetValue(entry.Id, out var readable)) _readable[entry.Id] = readable = access.CanRead(user, entry);
+        return readable;
+    }
+
+    /// <summary>These episodes, with only their item and numbers (an episode's overview and credits are the most of its row).</summary>
+    private async Task<Dictionary<Guid, Episode>> EpisodesAsync(List<Guid> ids, CancellationToken cancellationToken) =>
+        await database.Episodes.AsNoTracking().Where(episode => ids.Contains(episode.Id))
+            .Select(episode => new Episode
+            {
+                Id = episode.Id, EntryId = episode.EntryId, JellyfinItemId = episode.JellyfinItemId, SeasonNumber = episode.SeasonNumber,
+                EpisodeNumber = episode.EpisodeNumber
+            }).ToDictionaryAsync(episode => episode.Id, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Needs Attention (nm, the user 2026-12-02): the downloads the Queue shows as stopped, read when the list is read: blocked (not
@@ -164,8 +181,7 @@ public sealed class NotificationsController(
         var entries = await database.Entries.AsNoTracking().Where(entry => entryIds.Contains(entry.Id))
             .ToDictionaryAsync(entry => entry.Id, cancellationToken).ConfigureAwait(false);
         var episodeIds = operations.Where(operation => operation.EpisodeId is not null).Select(operation => operation.EpisodeId!.Value).ToList();
-        var episodes = await database.Episodes.AsNoTracking().Where(episode => episodeIds.Contains(episode.Id))
-            .ToDictionaryAsync(episode => episode.Id, cancellationToken).ConfigureAwait(false);
+        var episodes = await EpisodesAsync(episodeIds, cancellationToken).ConfigureAwait(false);
         var bound = (await database.EntryBindings.AsNoTracking().Where(binding => entryIds.Contains(binding.EntryId))
             .Select(binding => new { binding.EntryId, binding.JellyfinItemId }).ToListAsync(cancellationToken).ConfigureAwait(false))
             .ToLookup(binding => binding.EntryId, binding => binding.JellyfinItemId);
@@ -195,7 +211,7 @@ public sealed class NotificationsController(
                      }).GroupBy(value => value.Operation.GrabId))
         {
             var (operation, when) = grab.OrderByDescending(value => value.When).First();
-            if (!entries.TryGetValue(operation.EntryId!.Value, out var entry) || !access.CanRead(user, entry)) continue;
+            if (!entries.TryGetValue(operation.EntryId!.Value, out var entry) || !CanRead(user, entry)) continue;
             var episode = operation.EpisodeId is { } episodeId ? episodes.GetValueOrDefault(episodeId) : null;
             var item = ItemsOf(entry, episode, bound[entry.Id]).FirstOrDefault(found => Visible(user, found));
             var code = episode is null ? "" : $"S{episode.SeasonNumber}:E{episode.EpisodeNumber} · ";

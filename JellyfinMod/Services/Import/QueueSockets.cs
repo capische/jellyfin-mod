@@ -16,6 +16,9 @@ public sealed class QueueSockets : IWebSocketListener
 {
     private readonly ConcurrentDictionary<IWebSocketConnection, Guid> _open = new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>Raised when a signed-in connection opens.</summary>
+    public event Action? Opened;
+
     /// <summary>Gets each open connection with the user its token signed in; connections without a user are left out.</summary>
     public IReadOnlyList<(IWebSocketConnection Connection, Guid UserId)> Open()
     {
@@ -39,6 +42,7 @@ public sealed class QueueSockets : IWebSocketListener
         _open[connection] = userId;
         // A connection that closed before the handler was attached is dropped here; one closing later raises Closed.
         if (connection.State is WebSocketState.Closed or WebSocketState.Aborted) Forget(connection);
+        Opened?.Invoke();
         return Task.CompletedTask;
     }
 

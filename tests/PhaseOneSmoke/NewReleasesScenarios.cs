@@ -158,6 +158,7 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton<HomeRowsCache>();
         builder.Services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(provider => provider.GetRequiredService<HomeRowsCache>());
         builder.Services.AddTransient(_ => new LibraryAccess(users, library, localization));
+        builder.Services.AddSingleton<NotificationChecks>();
         // The notifications bar's restart condition (nm) reads the host's pending-restart flag.
         builder.Services.AddSingleton(Stub<MediaBrowser.Controller.IServerApplicationHost>.Create((method, _) =>
             method.Name == "get_HasPendingRestart" ? NotificationsScenarios.PendingRestart : null));
@@ -177,6 +178,7 @@ internal static class NewReleasesScenarios
         builder.Services.AddSingleton(provider => new EpisodeListPreloader(provider.GetRequiredService<IServiceScopeFactory>(), library,
             NullLogger<EpisodeListPreloader>.Instance));
         await using var app = builder.Build();
+        NotificationsScenarios.Checks = app.Services.GetRequiredService<NotificationChecks>();
         app.UseAuthentication();
         app.UseAuthorization();
         app.MapControllers();

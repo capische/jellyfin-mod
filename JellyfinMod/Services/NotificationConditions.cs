@@ -12,9 +12,9 @@ namespace JellyfinMod.Services;
 
 /// <summary>
 /// The problems the notifications bar lists for as long as they last (nm, the user 2026-12-02: "move all jellyfin / jellyfinmod
-/// messages into bar"; workspace <c>reviews/notifications/messages/PROPOSAL.md</c>, rows 2–7): checked when a list is read and
+/// messages into bar"; workspace <c>reviews/notifications/messages/PROPOSAL.md</c>, rows 2–7): checked by <see cref="NotificationChecks"/> and
 /// written as System rows through <see cref="NotificationStore.ConditionAsync"/>, so a row appears when its problem is first found,
-/// stays while it holds and goes when it clears, all of them for administrators and checked on an administrator's read. A person's
+/// stays while it holds and goes when it clears, all of them for administrators. A person's
 /// Trakt sign-in row is Phase 14's (<c>TraktAccounts</c>, written when it happens). A check whose service the host lacks, or that
 /// fails, leaves its row as it is.
 /// </summary>
@@ -29,11 +29,9 @@ public static class NotificationConditions
     private static readonly Lock ProbeGate = new();
     private static (Guid Client, int Revision, DateTime At, bool? Reachable)? _probe;
 
-    /// <summary>Checks the conditions the reader may see and brings their rows up to date.</summary>
-    public static async Task EvaluateAsync(IServiceProvider services, ModDbContext database, bool administrator, ILogger logger,
-        CancellationToken cancellationToken)
+    /// <summary>Checks the conditions and brings their rows up to date.</summary>
+    public static async Task EvaluateAsync(IServiceProvider services, ModDbContext database, ILogger logger, CancellationToken cancellationToken)
     {
-        if (!administrator) return;
         await CheckAsync("restart", () => RestartAsync(services, database, cancellationToken), logger).ConfigureAwait(false);
         await CheckAsync("setup", () => SetupAsync(services, database, cancellationToken), logger).ConfigureAwait(false);
         await CheckAsync("automation", () => AutomationAsync(services, database, cancellationToken), logger).ConfigureAwait(false);

@@ -481,6 +481,9 @@ internal static class NotificationsScenarios
     /// <summary>Whether the host reports a restart pending, for the condition rows (the host's stubbed IServerApplicationHost reads it).</summary>
     public static bool PendingRestart { get; set; }
 
+    /// <summary>The host's background checks: the list only reads what they last found (ip.43), so the scenario runs one when the host changes.</summary>
+    public static JellyfinMod.Services.NotificationChecks Checks { get; set; } = null!;
+
     /// <summary>Needs Attention and the condition rows (nm, the user 2026-12-02).</summary>
     private static async Task MessagesAsync(string address, string dbPath, Guid libraryId, User viewer, User blocked, User other, TvEpisode missing)
     {
@@ -613,6 +616,7 @@ internal static class NotificationsScenarios
             Of(list, "system").Where(row => row.GetProperty("title").GetString() == "Restart Jellyfin to finish").Cast<JsonElement?>().FirstOrDefault();
         Assert(Restart(await List(viewer, admin: true)) is null, "No restart row while none is pending");
         PendingRestart = true;
+        await Checks.CheckAsync(CancellationToken.None);
         var first = Restart(await List(viewer, admin: true));
         Assert(first is { } found && found.GetProperty("unread").GetBoolean() && Text(found, "href") == "#/dashboard" && Text(found, "icon") == "refresh",
             $"A pending restart writes its row, new, opening the Dashboard: {first}");
@@ -633,11 +637,13 @@ internal static class NotificationsScenarios
             await database.SaveChangesAsync();
         }
 
+        await Checks.CheckAsync(CancellationToken.None);
         var again = Restart(await List(viewer, admin: true));
         Assert(again is { } renewed && renewed.GetProperty("unread").GetBoolean() &&
             DateTime.UtcNow - renewed.GetProperty("createdAt").GetDateTime().ToUniversalTime() < TimeSpan.FromMinutes(1),
             $"A condition still there after the 30 days kept is dated again and new once more: {again}");
         PendingRestart = false;
+        await Checks.CheckAsync(CancellationToken.None);
         Assert(Restart(await List(viewer, admin: true)) is null, "The row goes when the condition clears");
 
         // Phase 14's Trakt rows, written the way TraktAccounts writes them: the person's sign-in row and the administrators' Trakt
