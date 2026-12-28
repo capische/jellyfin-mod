@@ -8,8 +8,8 @@ using Microsoft.Extensions.Logging;
 namespace JellyfinMod.Services;
 
 /// <summary>
-/// Runs the <see cref="NotificationConditions"/> in the background, so reading the bell only reads (ip.43): when an app connects,
-/// before it asks for the list, and each minute while one is connected. An administrator's read asks for a check when the last one is
+/// Runs the <see cref="NotificationConditions"/> in the background, so reading the bell only reads (ip.43): at the server's start,
+/// when an app connects, before it asks for the list, and each minute while one is connected. An administrator's read asks for a check when the last one is
 /// older, without waiting for it; only a read that follows a saved setting waits, so the row of a problem just settled is gone from it.
 /// </summary>
 public sealed class NotificationChecks(IServiceScopeFactory scopes, DatabaseInitializer readiness, TimeProvider time,
@@ -86,10 +86,11 @@ public sealed class NotificationChecks(IServiceScopeFactory scopes, DatabaseInit
     {
         if (sockets is not null) sockets.Opened += CheckInBackground;
         if (Plugin.Instance is { } plugin) plugin.ConfigurationChanged += OnConfiguration;
+        // Once at the server's start, so a row of before it (a restart that was pending) is not read again; then while an app is connected.
         _timer = time.CreateTimer(_ =>
         {
-            if (sockets?.Open().Count > 0) CheckInBackground();
-        }, null, Interval, Interval);
+            if (_checkedAt == default || sockets?.Open().Count > 0) CheckInBackground();
+        }, null, TimeSpan.Zero, Interval);
         return Task.CompletedTask;
     }
 
