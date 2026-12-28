@@ -95,6 +95,8 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         if (user is null) return Unauthorized();
         if (!TryCutoff(nextUpDateCutoff, out var cutoff) || ParseIds(libraryIds) is not { } ids) return BadRequest();
         var clock = System.Diagnostics.Stopwatch.StartNew();
+        // The same user and libraries for all three rows.
+        _access = cache.AccessOf(user);
         // Side by side, and not ended with this request: a row that is late is kept for the next one.
         var continuing = InTimeAsync(() => ContinueWatchingAsync(user, resume, nextUp, nextUpDateCutoff, cutoff, rewatching, CancellationToken.None));
         var starting = latest ? InTimeAsync(() => StartWatchingAsync(user, ids, CancellationToken.None)) : Task.FromResult<HomeRead?>(null);
@@ -195,6 +197,9 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         return StatusCode(503, "Home's row changed while it was built; ask again");
     }
 
+    // What the rows are checked against, when one request reads them all; else each row reads it.
+    private string? _access;
+
     /// <summary>The row, or null when every build was made old during it: the request then gets 503 with a Retry-After of 1 s.</summary>
     private async Task<HomeRead?> ReadAsync(User user, HomeRow row, string parameters,
         Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
@@ -202,7 +207,7 @@ public sealed class HomeController(DatabaseInitializer readiness, LibraryAccess 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            var (answer, hit) = await cache.GetAsync(user, row, parameters, build, cancellationToken).ConfigureAwait(false);
+            var (answer, hit) = await cache.GetAsync(user, row, parameters, build, cancellationToken, _access).ConfigureAwait(false);
             return new HomeRead(answer, hit, clock.ElapsedMilliseconds);
         }
         catch (HomeRowBusyException)

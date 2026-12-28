@@ -48,6 +48,12 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     /// <summary>How long the background rebuild waits after the last event, so a library scan's many events give one rebuild.</summary>
     public static readonly TimeSpan RebuildDelay = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// How long one user's rebuild waits after what they did themselves (a play that stopped, a watched mark): just long enough to take
+    /// the marks of a whole season as one, so Home is ready when they go back to it.
+    /// </summary>
+    public static readonly TimeSpan UserRebuildDelay = TimeSpan.FromMilliseconds(100);
+
     /// <summary>A user who has not asked for this long is not rebuilt in the background.</summary>
     private static readonly TimeSpan RecentlyAsked = TimeSpan.FromDays(2);
 
@@ -58,8 +64,10 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     private readonly ConcurrentDictionary<(Guid User, HomeRow Row), long> _userDroppedAt = new();
     private readonly ConcurrentDictionary<HomeRow, long> _rowDroppedAt = new();
     private readonly ConcurrentDictionary<(Guid User, HomeRow Row), SemaphoreSlim> _gates = new();
+    private readonly ConcurrentDictionary<Guid, bool> _changedUsers = new();
     private long _counter;
     private ITimer? _rebuild;
+    private ITimer? _userRebuild;
     private ITimer? _midnight;
     private int _rebuilding;
 
@@ -70,21 +78,21 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     /// <summary>
     /// The user's row for these parameters: from memory when it is current, else built now with <paramref name="build"/> (in its own
     /// scope) and kept. Throws <see cref="HomeRowBusyException"/> when an event made every build old before it was kept.
+    /// <paramref name="access"/> is <see cref="AccessOf"/> of this user, for a request that reads more than one row.
     /// </summary>
     public Task<(HomeAnswer Answer, bool Hit)> GetAsync(User user, HomeRow row, string parameters,
-        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
+        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken, string? access = null)
     {
         // Only a request renews the user's last ask: the background's own rebuilds never keep an inactive user active (review P3).
         _asked[(user.Id, row)] = new Asked(time.GetUtcNow(), parameters, build);
-        return ReadOrBuildAsync(user, row, parameters, build, cancellationToken);
+        return ReadOrBuildAsync(user, row, parameters, build, access ?? AccessOf(user), cancellationToken);
     }
 
     private async Task<(HomeAnswer Answer, bool Hit)> ReadOrBuildAsync(User user, HomeRow row, string parameters,
-        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, CancellationToken cancellationToken)
+        Func<IServiceProvider, User, CancellationToken, Task<HomeAnswer>> build, string access, CancellationToken cancellationToken)
     {
+        // The access is the user's as this request read them, so an answer built for an older policy is never served (AccessOf).
         var key = (user.Id, row);
-        // The user as this request read them, so an answer built for an older policy is never served (AccessOf).
-        var access = AccessOf(user);
         if (Current(key, parameters, access) is { } hit) return (hit.Answer, true);
         var gate = _gates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -121,7 +129,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
         }
     }
 
-    /// <summary>Drops one user's answers of these rows now; <paramref name="rebuild"/> builds them again shortly.</summary>
+    /// <summary>Drops one user's answers of these rows now; <paramref name="rebuild"/> builds that user's again at once.</summary>
     public void Drop(Guid userId, IReadOnlyCollection<HomeRow> rows, bool rebuild = true)
     {
         var mark = Interlocked.Increment(ref _counter);
@@ -131,7 +139,9 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
             _slots.TryRemove((userId, row), out _);
         }
 
-        if (rebuild) ScheduleRebuild();
+        if (!rebuild) return;
+        _changedUsers[userId] = true;
+        _userRebuild?.Change(UserRebuildDelay, Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>Drops every user's answers of these rows now (an item, a library, the catalog, the settings, midnight).</summary>
@@ -170,7 +180,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     /// <c>OnUserUpdated</c> is raised only on a rename), and a removed library leaves the user's views without an event of its own,
     /// so every read compares the user it read from Jellyfin's database with the one the answer was built for (review, 2026-11-28).
     /// </summary>
-    private string AccessOf(User user)
+    public string AccessOf(User user)
     {
         var text = new System.Text.StringBuilder();
         text.Append(user.MaxParentalRatingScore).Append('/').Append(user.MaxParentalRatingSubScore).Append('|').Append(user.HidePlayedInLatest)
@@ -202,20 +212,24 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
         _rebuild.Change(RebuildDelay, Timeout.InfiniteTimeSpan);
     }
 
-    private async Task RebuildAsync()
+    /// <summary>Builds the old rows again: every recent user's, or only those of the users who changed something themselves.</summary>
+    private async Task RebuildAsync(bool changedUsers)
     {
         if (Interlocked.Exchange(ref _rebuilding, 1) == 1)
         {
             // One rebuild at a time; the running one's events scheduled another.
-            ScheduleRebuild();
+            if (changedUsers) _userRebuild?.Change(UserRebuildDelay, Timeout.InfiniteTimeSpan);
+            else ScheduleRebuild();
             return;
         }
 
         try
         {
+            var only = changedUsers ? _changedUsers.Keys.Where(id => _changedUsers.TryRemove(id, out _)).ToHashSet() : null;
             var now = time.GetUtcNow();
             foreach (var (key, asked) in _asked.ToArray())
             {
+                if (only?.Contains(key.User) == false) continue;
                 if (now - asked.At > RecentlyAsked)
                 {
                     _asked.TryRemove(key, out _);
@@ -230,10 +244,11 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
                     continue;
                 }
 
-                if (Current(key, asked.Parameters, AccessOf(user)) is not null) continue;
+                var access = AccessOf(user);
+                if (Current(key, asked.Parameters, access) is not null) continue;
                 try
                 {
-                    await ReadOrBuildAsync(user, key.Row, asked.Parameters, asked.Build, CancellationToken.None).ConfigureAwait(false);
+                    await ReadOrBuildAsync(user, key.Row, asked.Parameters, asked.Build, access, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is not OutOfMemoryException)
                 {
@@ -252,7 +267,8 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _rebuild = time.CreateTimer(_ => _ = RebuildAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _rebuild = time.CreateTimer(_ => _ = RebuildAsync(false), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _userRebuild = time.CreateTimer(_ => _ = RebuildAsync(true), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _midnight = time.CreateTimer(_ =>
         {
             DropAll();
@@ -327,6 +343,7 @@ public sealed class HomeRowsCache(IServiceScopeFactory scopes, ILibraryManager l
     public void Dispose()
     {
         _rebuild?.Dispose();
+        _userRebuild?.Dispose();
         _midnight?.Dispose();
     }
 }
