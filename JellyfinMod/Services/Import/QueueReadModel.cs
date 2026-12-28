@@ -66,9 +66,10 @@ public static class QueueReadModel
 
     /// <summary>One file's own progress, 0–1, by its client path; null when the torrent does not list it.</summary>
     public static double? FileProgress(ClientTorrentStatus torrent, string? clientPath) =>
-        ImportPaths.FileIndex(torrent, clientPath) is >= 0 and var index && torrent.Files[index].Length > 0
-            ? Math.Round(Math.Clamp((double)torrent.Files[index].BytesCompleted / torrent.Files[index].Length, 0, 1), 4)
-            : null;
+        ImportPaths.FileIndex(torrent, clientPath) is >= 0 and var index ? FileProgress(torrent.Files[index]) : null;
+
+    private static double? FileProgress(ClientTorrentFile file) =>
+        file.Length > 0 ? Math.Round(Math.Clamp((double)file.BytesCompleted / file.Length, 0, 1), 4) : null;
 
     /// <summary>Builds one queue row. Physical paths and client links appear only for administrators.</summary>
     public static QueueRowDto Row(ImportOperation operation, SeedReleaseOperation? seed, Entry? entry, Episode? episode,
@@ -112,16 +113,22 @@ public static class QueueReadModel
             ? $"Season {seasons[0]} pack · {claimed.Count} episode{(claimed.Count == 1 ? string.Empty : "s")}"
             : claimed.Count == 0 ? GrabService.PackLabel(parsed)
             : $"{GrabService.PackLabel(parsed)} · S{claimed.Min(value => value.SeasonNumber):00}–S{claimed.Max(value => value.SeasonNumber):00}";
+        // Each claimed episode's newest import and each file by its client path, looked up once for the whole pack.
+        var imports = new Dictionary<Guid, ImportOperation>();
+        foreach (var child in children.Where(child => child.GrabId == grab.Id && child.EpisodeId is not null).OrderByDescending(child => child.CreatedAt))
+            imports.TryAdd(child.EpisodeId!.Value, child);
+        var files = new Dictionary<string, ClientTorrentFile>(StringComparer.Ordinal);
+        foreach (var file in torrent?.Files ?? [])
+            if (ImportPaths.ClientPath(torrent!, file) is { } path) files.TryAdd(path, file);
         return new QueuePackDto(grab.Scope, label, grab.Mode, claimed.Select(episode =>
         {
-            var import = children.Where(child => child.GrabId == grab.Id && child.EpisodeId == episode.Id)
-                .OrderByDescending(child => child.CreatedAt).FirstOrDefault();
+            var import = imports.GetValueOrDefault(episode.Id);
+            var file = import?.SourceClientPath is { } path ? files.GetValueOrDefault(path) : null;
             var progress = import is null ? null
                 : import.State is not (ImportStates.Waiting or ImportStates.Blocked) ? import.CompletedDownloadAt is not null ? 1 : null
-                : torrent is null ? null : FileProgress(torrent, import.SourceClientPath);
-            var file = torrent is null || import is null ? -1 : ImportPaths.FileIndex(torrent, import.SourceClientPath);
+                : file is null ? null : FileProgress(file);
             return new QueuePackEpisodeDto(episode.Id, episode.SeasonNumber, episode.EpisodeNumber, import?.Id, import?.State, import?.Reason,
-                progress, file >= 0 ? torrent!.Files[file].Length : null, held?.Contains(episode.Id) == true);
+                progress, file?.Length, held?.Contains(episode.Id) == true);
         }).ToArray());
     }
 

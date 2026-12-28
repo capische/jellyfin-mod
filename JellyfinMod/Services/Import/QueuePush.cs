@@ -237,6 +237,7 @@ public sealed class QueuePush(
                      .Select(grab => new { grab.Id, grab.State, grab.UpdatedAt }).OrderBy(grab => grab.Id).ToListAsync(token).ConfigureAwait(false))
             text.Append(grab.Id).Append(grab.State).Append(grab.UpdatedAt.Ticks).Append(';');
         text.Append('|');
+        var seededImports = new List<Guid>();
         // A seeding copy by what its row shows, not by its last change (Astra re-review, P2 8): the seed release records the ratio and
         // seeding time at every client read, which changes nothing a row shows but the counters, sent with Refresh. Its goals and what
         // it waits for are read as the row reads them, from the client's latest read where there is one.
@@ -244,10 +245,11 @@ public sealed class QueuePush(
                      .Select(seed => new
                      {
                          seed.Id, seed.State, seed.Reason, seed.GoalRatio, seed.GoalSeconds, seed.GoalMetAt, seed.DownloadClientId, seed.InfoHash,
-                         seed.IndexerRatio, seed.IndexerSeconds
+                         seed.ImportOperationId, seed.IndexerRatio, seed.IndexerSeconds
                      })
                      .OrderBy(seed => seed.Id).ToListAsync(token).ConfigureAwait(false))
         {
+            seededImports.Add(seed.ImportOperationId);
             var torrent = snapshots.Latest(seed.DownloadClientId)?.Find(seed.InfoHash);
             var goal = torrent is null ? null : SeedReleaseService.Evaluate(torrent, seed.IndexerRatio, seed.IndexerSeconds, settings);
             text.Append(seed.Id).Append(seed.State).Append(',').Append(seed.Reason).Append(',').Append(goal?.Ratio ?? seed.GoalRatio).Append(',')
@@ -256,8 +258,7 @@ public sealed class QueuePush(
         }
         text.Append('|');
         foreach (var operation in await database.ImportOperations.AsNoTracking()
-                     .Where(operation => ImportStates.Open.Contains(operation.State) || operation.State == ImportStates.Failed ||
-                         database.SeedReleaseOperations.Any(seed => seed.ImportOperationId == operation.Id && SeedReleaseStates.Open.Contains(seed.State)))
+                     .Where(operation => ImportStates.Open.Contains(operation.State) || operation.State == ImportStates.Failed || seededImports.Contains(operation.Id))
                      .Select(operation => new { operation.Id, operation.State, operation.UpdatedAt, operation.DownloadClientId })
                      .OrderBy(operation => operation.Id).ToListAsync(token).ConfigureAwait(false))
             text.Append(operation.Id).Append(operation.State).Append(operation.UpdatedAt.Ticks).Append(';');
@@ -273,9 +274,11 @@ public sealed class QueuePush(
     /// monitor reads the client every two seconds while a download runs, and a read that changed nothing a row shows builds no queue.
     /// The counters go out with <see cref="Refresh"/>, as before.
     /// </summary>
-    private static string Fingerprint(ClientSnapshot? snapshot)
+    private string Fingerprint(ClientSnapshot? snapshot)
     {
         if (snapshot is null) return string.Empty;
+        // Every torrent's files are walked once per client read, not at every look.
+        if (_fingerprints.TryGetValue(snapshot.ClientId, out var known) && ReferenceEquals(known.Snapshot, snapshot)) return known.Text;
         var text = new StringBuilder().Append(snapshot.Reachable).Append(snapshot.Reason).Append(':');
         foreach (var torrent in snapshot.Torrents.Values.OrderBy(torrent => torrent.InfoHash, StringComparer.Ordinal))
         {
@@ -287,8 +290,13 @@ public sealed class QueuePush(
             text.Append(';');
         }
 
-        return text.ToString();
+        var result = text.ToString();
+        _fingerprints[snapshot.ClientId] = (snapshot, result);
+        return result;
     }
+
+    // What the last read of each client shows, for that read (only the loop uses it).
+    private readonly Dictionary<Guid, (ClientSnapshot Snapshot, string Text)> _fingerprints = new();
 
     /// <summary>
     /// The queue without the read times and the disk's free space, which change on every read, and unless <paramref name="counters"/> without a seeding

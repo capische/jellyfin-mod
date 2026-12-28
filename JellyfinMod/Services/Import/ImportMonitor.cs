@@ -124,11 +124,18 @@ public sealed class ImportMonitor(
                         var settings = await AcquisitionConfiguration.GetSettingsAsync(database, token).ConfigureAwait(false);
                         poll = TimeSpan.FromSeconds(Math.Clamp(settings.ImportPollSeconds, 1, 3600));
                         var service = scope.ServiceProvider.GetRequiredService<ImportService>();
+                        // With no open work there is no waiting download and no binding work either: both are kinds of it.
                         if (await service.HasOpenWorkAsync(token).ConfigureAwait(false))
+                        {
                             await TickOnceAsync(token).ConfigureAwait(false);
-                        // Imports awaiting a download are watched closely; everything else keeps the configured pace.
-                        if (await service.HasWaitingDownloadAsync(token).ConfigureAwait(false)) poll = poll < ActivePoll ? poll : ActivePoll;
-                        observing = await service.HasBindingWorkAsync(token).ConfigureAwait(false);
+                            // Imports awaiting a download are watched closely; everything else keeps the configured pace.
+                            if (await service.HasWaitingDownloadAsync(token).ConfigureAwait(false)) poll = poll < ActivePoll ? poll : ActivePoll;
+                            observing = await service.HasBindingWorkAsync(token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            observing = false;
+                        }
                     }
                     catch (Exception error) when (error is not OperationCanceledException)
                     {
@@ -149,8 +156,9 @@ public sealed class ImportMonitor(
                     }
                 }
 
-                // Idle or not, the monitor only wakes early when asked; an idle tick costs one database query. Wakes that came
-                // together (a scan binding many titles) are one pass. An import waiting for Jellyfin is looked at every LocalPoll.
+                // Idle or not, the monitor only wakes early when asked; an idle tick only asks the database whether anything is open.
+                // Wakes that came together (a scan binding many titles) are one pass. An import waiting for Jellyfin is looked at every
+                // LocalPoll.
                 var wait = nextFull - DateTime.UtcNow;
                 if (observing && wait > LocalPoll) wait = LocalPoll;
                 if (wait < TimeSpan.Zero) wait = TimeSpan.Zero;
