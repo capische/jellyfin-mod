@@ -25,8 +25,9 @@ namespace JellyfinMod.Services;
 /// options its image controller builds for the same address, so the cache file is the one the browser's request finds.
 /// </summary>
 /// <remarks>
-/// Only fixed sizes are prepared: the TV's at 1920 × 1080 and the computer's fixed-width stills. The computer's backdrop
-/// (<c>maxWidth</c> = the window's width × devicePixelRatio) and card posters follow the window, so no size can be chosen for them.
+/// Only fixed sizes are prepared: the TV's at 1920 × 1080, the backdrop's larger one for a computer's sharp screen (jellyfin-web
+/// `backdropSize.ts` asks for one of the two, ip.47) and the fixed-width stills. Card posters follow the window, so no size can be
+/// chosen for them.
 /// Logos are asked without a size and are served as the original file, so there is nothing to make.
 /// </remarks>
 public sealed class TitlePictures(ILibraryManager library, IImageProcessor images, ILogger<TitlePictures> logger) : IHostedService
@@ -144,8 +145,9 @@ public sealed class TitlePictures(ILibraryManager library, IImageProcessor image
         }
 
         if (item is not (Movie or Series)) yield break;
-        // The title page's backdrop on the TV, its poster (the page and More Like This) and the TV's Home and grid poster.
+        // The title page's backdrop on the TV and on a sharper screen, its poster (the page and More Like This) and the TV's Home and grid poster.
         yield return (item, ImageType.Backdrop, 0, new(MaxWidth: 1920, Quality: 80));
+        yield return (item, ImageType.Backdrop, 0, new(MaxWidth: 3840, Quality: 80));
         yield return (item, ImageType.Primary, 0, new(FillWidth: 298, FillHeight: 447, Quality: 96));
         yield return (item, ImageType.Primary, 0, new(FillWidth: 320, FillHeight: 480, Quality: 96));
         // The computer's episodes row draws the series' backdrop at a fixed width.
