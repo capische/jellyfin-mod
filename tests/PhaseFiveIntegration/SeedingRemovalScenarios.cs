@@ -877,10 +877,29 @@ internal static partial class Phase5
                 "The last ones are emptied and stay for the Queue");
 
         // Another file of that size has the name of one now: the Queue does not delete it, and does delete the rest once it is not there.
-        File.WriteAllBytes(copies[3], before[3]);
-        using (var other = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) }))
-            Assert((int)other.StatusCode == 409 && Same(3), $"A file that took an emptied one's name is not deleted: {(int)other.StatusCode}");
-        File.Delete(copies[3]);
+        // So for one whose release ended long before (the first), and for one the client has under another name.
+        async Task RefusedAsync(string what)
+        {
+            using var other = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) });
+            Assert((int)other.StatusCode == 409 && transmission.Torrents.ContainsKey(pack.InfoHash) && File.Exists(copies[2]), $"{what}: {(int)other.StatusCode}");
+        }
+
+        foreach (var index in new[] { 3, 0 })
+        {
+            File.WriteAllBytes(copies[index], before[index]);
+            await RefusedAsync("A file that took an emptied one's name is not deleted");
+            Assert(Same(index), "It is as it was");
+            File.Delete(copies[index]);
+        }
+
+        var renamed = held.Files.Single(file => file.Name.Contains("S01E04", StringComparison.Ordinal));
+        var (named, elsewhere) = (renamed.Name, copies[3] + ".renamed.mkv");
+        renamed.Name = named + ".renamed.mkv";
+        File.WriteAllBytes(elsewhere, before[3]);
+        await RefusedAsync("A file under a name the client gave it since is not deleted");
+        Assert(File.ReadAllBytes(elsewhere).SequenceEqual(before[3]), "It is as it was");
+        renamed.Name = named;
+        File.Delete(elsewhere);
         using var row = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) });
         Assert(row.IsSuccessStatusCode && !copies.Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
     }

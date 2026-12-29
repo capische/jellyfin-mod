@@ -174,7 +174,7 @@ internal sealed class TorznabBoundary : IAsyncDisposable
 /// <summary>One file of a torrent the Transmission boundary holds.</summary>
 internal sealed class HeldFile
 {
-    public required string Name { get; init; }
+    public required string Name { get; set; }
     public required long Length { get; init; }
     public long Completed { get; set; }
     public bool Wanted { get; set; } = true;

@@ -727,6 +727,19 @@ public sealed class DownloadRemoval(
         await reader.CanSeeAsync(user, true, operation, cancellationToken).ConfigureAwait(false) &&
         (grab is null || !ReleaseScopes.IsPack(grab.Scope) || await reader.CanSeePackAsync(user, true, grab, cancellationToken).ConfigureAwait(false));
 
+    // Whether each file of the torrent that was emptied, its release ended or not, is the one that was made in its place or is gone altogether. Asked at that file's own
+    // place in the torrent, so another file there is never taken for it; one the client has under another name since cannot be told.
+    private async Task<bool> EmptiedAsAreAsync(ClientTorrentStatus torrent, GrabOperation grab, IReadOnlyCollection<DownloadClientPathMapping> mappings,
+        AcquisitionDownloadClient client, CancellationToken cancellationToken)
+    {
+        var emptied = await database.SeedReleaseOperations.AsNoTracking().Where(seed => seed.GrabId == grab.Id && seed.Reason == SeedReleaseReasons.Emptied)
+            .Join(database.ImportOperations, seed => seed.ImportOperationId, import => import.Id, (seed, import) => new { seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes, import.SourceClientPath })
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        return emptied.All(file => ImportPaths.FileIndex(torrent, file.SourceClientPath) is >= 0 and var index &&
+            ImportPaths.ResolveTorrentData(torrent with { Files = [torrent.Files[index]] }, mappings, client, files, deleting: true) is { } paths &&
+            TorrentDataRemoval.Inspect(paths, files) is { } found && found.All(there => there.PhysicalIdentity == file.SeedingPhysicalIdentity && there.Size == file.SourceLogicalBytes));
+    }
+
     /// <summary>
     /// Whether the client may remove this torrent, and with <paramref name="deleting"/> what it downloaded: the files it would delete, each
     /// checked where the client keeps it now, or why it may not. Library files in <paramref name="leaving"/> may still hold one more name of
@@ -754,10 +767,8 @@ public sealed class DownloadRemoval(
             return Refused(409, deleting ? DeleteNotAllowed : SeedReleaseReasons.SeedingInsideLibrary,
                 "The torrent's data is not in a mapped download folder outside every library, or a file of it is in two places; remove it in the client.");
         var held = verified.Select(file => (file.PhysicalIdentity, file.Size)).ToHashSet();
-        // An emptied one may be gone altogether: then no file has its name, nor the client's name for an unfinished one.
-        bool Gone(SeedReleaseOperation seed) => seed.Reason == SeedReleaseReasons.Emptied && new[] { seed.SeedingPath, seed.SeedingPath + ".part" }.All(path =>
-            files.Probe(path) == PathPresence.Absent && verified.All(file => Path.GetFileName(file.Path) != Path.GetFileName(path)));
-        if (deleting && !seeds.All(seed => seed.SourceLogicalBytes > 0 && (held.Contains((seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes)) || Gone(seed))))
+        if (deleting && (!seeds.Where(seed => seed.Reason != SeedReleaseReasons.Emptied).All(seed => seed.SourceLogicalBytes > 0 && held.Contains((seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes))) ||
+                !await EmptiedAsAreAsync(torrent, grab, mappings, client, cancellationToken).ConfigureAwait(false)))
             return Refused(409, DeleteNotAllowed,
                 "A file this download seeds is gone or is another one now, so its files cannot be deleted; remove it without deleting them.");
         // A downloaded file with a second name somewhere (a hardlink the records do not know of) is never deleted.
