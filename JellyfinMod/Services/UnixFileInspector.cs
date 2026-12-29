@@ -149,8 +149,17 @@ public sealed partial class UnixFileInspector
         var path = Path.Combine(folder, ThinPrefix + Guid.NewGuid().ToString("N"));
         try
         {
-            File.WriteAllBytes(path, Enumerable.Repeat((byte)1, 1 << 20).ToArray());
-            return TryInspect(path, out var probe) && Thin(probe, 1, 1) is not null && AllocatedBytes(path) < 1 << 20;
+            File.WriteAllBytes(path, [1, 1, 1]);
+            if (!TryInspect(path, out var probe) || Thin(probe, 1, 1) is null) return false;
+            // As large as an episode's middle, with nothing in it: some filesystems leave out only long stretches.
+            const long Empty = 1L << 28;
+            using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write))
+            {
+                RandomAccess.SetLength(handle, Empty);
+                RandomAccess.Write(handle, [1], Empty - 1);
+            }
+
+            return AllocatedBytes(path) < Empty / 2;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
