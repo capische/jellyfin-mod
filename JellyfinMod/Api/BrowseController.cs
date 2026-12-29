@@ -154,8 +154,11 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
         projections ??= await JellyfinMod.Services.Import.QueueReadModel.ProjectAsync(database, snapshots, pageEntries.Select(entry => entry.Id).ToArray(),
             cancellationToken);
         var cardRatings = await CardRatingsAsync(request.RatingSource, pageRows, cancellationToken).ConfigureAwait(false);
+        // Built together: Jellyfin reads the page's user data and counts once, not once per title. All were read for this user above.
+        var natives = dto.GetBaseItemDtos(pageRows.Where(row => row.Native is not null).Select(row => row.Native!).ToList(), options, user, skipVisibilityCheck: true)
+            .ToDictionary(item => item.Id);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
-            row.Native is null ? null : dto.GetBaseItemDto(row.Native, options, user), row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id))
+            row.Native is null ? null : natives[row.Native.Id], row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id), card: true)
             {
                 PlaceholderItemId = row.IsPlaceholder ? row.Native!.Id : null
             },

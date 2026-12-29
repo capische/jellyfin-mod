@@ -8,7 +8,7 @@ using JellyfinMod.Services.Automation;
 namespace JellyfinMod.Api.Contracts;
 
 /// <summary>The stable plugin wire representation, independent of host serializer defaults.</summary>
-public sealed class EntryDto(Entry entry, JellyfinMod.Services.Import.ProjectedAcquisition? acquisition = null)
+public sealed class EntryDto(Entry entry, JellyfinMod.Services.Import.ProjectedAcquisition? acquisition = null, bool card = false)
 {
     // Acquisition is projected only onto file-less entries; an on-disk title keeps its native state (P5.I3).
     private readonly JellyfinMod.Services.Import.ProjectedAcquisition? _projected =
@@ -84,9 +84,10 @@ public sealed class EntryDto(Entry entry, JellyfinMod.Services.Import.ProjectedA
     /// <summary>Gets the assigned quality profile; null inherits the configured default (P4.A2).</summary>
     [JsonPropertyName("qualityProfileId"), JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public Guid? QualityProfileId { get; } = entry.QualityProfileId;
-    /// <summary>Gets metadata.</summary>
+    /// <summary>Gets metadata. A card's (a Browse row) leaves out the seasons and the episodes' ratings, which only a title's own page shows.</summary>
     [JsonPropertyName("metadata")]
-    public TmdbMetadata? Metadata { get; } = entry.MetadataJson is { } json ? JsonSerializer.Deserialize<TmdbMetadata>(json) : null;
+    public TmdbMetadata? Metadata { get; } = entry.MetadataJson is not { } json || JsonSerializer.Deserialize<TmdbMetadata>(json) is not { } metadata ? null
+        : card ? metadata with { Seasons = [], EpisodeRatings = null } : metadata;
     private static DateTime? Utc(DateTime? value) => value.HasValue ? DateTime.SpecifyKind(value.Value, DateTimeKind.Utc) : null;
 }
 
