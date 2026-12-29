@@ -139,6 +139,8 @@ public sealed class SeedReleaseService(
             return;
         }
 
+        // The last watched episode of a torrent that holds other files: only the Queue ends it (DownloadRemoval.TrimAsync).
+        if (seed.Reason == SeedReleaseReasons.Emptied) return;
         var goal = Evaluate(torrent, seed.IndexerRatio, seed.IndexerSeconds, settings);
         var changed = seed.ObservedRatio != torrent.UploadRatio || seed.ObservedSeedingSeconds != torrent.SecondsSeeding ||
             seed.GoalRatio != goal.Ratio || seed.GoalSeconds != goal.Seconds;

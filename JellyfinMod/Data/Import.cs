@@ -403,7 +403,7 @@ public static class SeedReleaseReasons
 
     /// <summary>
     /// Of an open release: its copy is being emptied, or was and the client has not checked the torrent since. Recorded before the first change, so that a stop in
-    /// between is finished by the next tick (Astra review of ip.53, P2 5).
+    /// between is finished by the next tick (Astra review of ip.53, P2 5); its CleanupManifest is the quarantine entry the copy is moved to.
     /// </summary>
     public const string Emptying = "seeding_copy_emptying";
 

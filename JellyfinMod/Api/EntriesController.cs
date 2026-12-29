@@ -752,7 +752,8 @@ public sealed class EntriesController(
         {
             var emptied = await downloads.TrimAsync(user, emptying.Select(trim => trim.Library).ToArray(), emptying.Select(trim => trim.Trim).ToArray()).ConfigureAwait(false);
             released += emptied.Released;
-            seedingReason ??= emptied.Reason;
+            // What is still owed is said whatever else went wrong.
+            seedingReason = emptied.Reason == DownloadRemoval.RecheckFailed ? emptied.Reason : seedingReason ?? emptied.Reason;
         }
 
         var answer = new VersionsDeleteResult(removed, results[^1].Reason is var reason && reason != RetentionExecutionReasons.Reclaimed ? reason : null,
@@ -821,7 +822,7 @@ public sealed class EntriesController(
         }
 
         // Asked before anything goes, or the episode would be lost and nothing freed.
-        return result.Values.All(value => inspector.CanThin(value.Item2.File.Path)) ? (result, null) : ([], "seeding_copy_stays");
+        return result.Values.Select(value => Path.GetDirectoryName(value.Item2.File.Path)!).Distinct().All(inspector.CanMakeThin) ? (result, null) : ([], "seeding_copy_stays");
     }
 
     private async Task<VersionRemoveResult> RemovedAsync(Guid id, RetentionExecutionResult result, CancellationToken cancellationToken)

@@ -451,6 +451,10 @@ public sealed class GrabService(
                     .ConfigureAwait(false);
                 // A seeding copy being released may be gone from the client any moment: never imported from.
                 if (seeds.Any(value => value.State == SeedReleaseStates.Removing)) return null;
+                // Nor one that was emptied, or is being (ip.53): there is no episode in it any more.
+                if (await database.SeedReleaseOperations.AnyAsync(value => value.GrabId == owner.Id && (value.Reason == SeedReleaseReasons.Emptied ||
+                        value.Reason == SeedReleaseReasons.Emptying), cancellationToken).ConfigureAwait(false))
+                    return null;
                 // A Replace from the seeding copy removes what the title holds now, as a new Replace grab does (P1 1), and only the
                 // files the person confirmed (Astra re-review of the web, P1 2); checked before anything is written.
                 var replaceTargets = versionMode == GrabModes.Replace

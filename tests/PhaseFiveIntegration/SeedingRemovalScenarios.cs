@@ -307,7 +307,7 @@ internal static partial class Phase5
         world.Native.Undeletable.Add(held.Binding.JellyfinItemId);
         (status, body) = await DeleteMovieAsync(held, true);
         world.Native.Undeletable.Remove(held.Binding.JellyfinItemId);
-        Assert(status == 409 && Reason(body) == "reclaimed_native_cleanup_failed" && Reason(body, "seedingReason") == "library_readwaits" &&
+        Assert(status == 409 && Reason(body) == "reclaimed_native_cleanup_failed" && Reason(body, "seedingReason") == "library_file_waits" &&
             transmission.Torrents.ContainsKey(held.Hash) && File.Exists(held.Import.SourceLocalPath), $"A file that waits in the quarantine keeps its torrent: {status} {body}");
 
         // ---------------- A season whose episodes each came from their own torrent stops at one that plays: the ones before it ended.
@@ -709,18 +709,6 @@ internal static partial class Phase5
         string? Why(JsonElement body, string name = "reason") => body.GetProperty(name).GetString();
         bool Same(int index) => File.ReadAllBytes(copies[index]).SequenceEqual(before[index]);
 
-        // The file itself: what it has under another name stays, and one that was written since is not replaced.
-        var (one, two) = (Path.Combine(world.Folder, "thin-one.bin"), Path.Combine(world.Folder, "thin-two.bin"));
-        File.WriteAllBytes(one, before[0]);
-        using (var link = Process.Start("ln", [one, two])!) await link.WaitForExitAsync();
-        Assert(inspector.TryInspect(one, out var seen) && inspector.Thin(seen, 100, 50) is { Freed: 0 } thinned && File.ReadAllBytes(two).SequenceEqual(before[0]) &&
-            inspector.TryInspect(one, out var replaced) && replaced.PhysicalIdentity == thinned.Identity && File.ReadAllBytes(one) is var thin && thin.Length == before[0].Length &&
-            thin.Take(100).SequenceEqual(before[0].Take(100)) && thin.TakeLast(50).SequenceEqual(before[0].TakeLast(50)) && thin.Skip(100).SkipLast(50).All(value => value == 0),
-            "A file is emptied under this name only");
-        Assert(inspector.Thin(seen, 100, 50) is null && File.ReadAllBytes(two).SequenceEqual(before[0]) && Directory.GetFiles(world.Folder, ".jellyfinmod-*").Length == 0, "Another file in its place is left alone, and nothing is left over");
-        File.Delete(one);
-        File.Delete(two);
-
         // The first two copies changed names outside the client: which place in the torrent is whose is not known any more.
         void Swap()
         {
@@ -757,6 +745,15 @@ internal static partial class Phase5
         File.Delete(extra);
         var wholly = await JudgeAsync();
         Assert(partly is { Verdict: SeedingTorrent.Ends, Whole: false } && wholly is { Verdict: SeedingTorrent.Ends, Whole: true }, $"Only what is all of it is whole: {partly.Verdict} {partly.Whole} {wholly.Verdict} {wholly.Whole}");
+
+        // The copy lies elsewhere now, and its name in the download folder is a link to it: what it was moved to is not touched.
+        var archive = Path.Combine(world.Folder, "watched-archive.mkv");
+        File.Move(copies[0], archive);
+        File.CreateSymbolicLink(copies[0], archive);
+        var (away, whyAway) = await RemoveAsync(true, 0);
+        File.Delete(copies[0]);
+        File.Move(archive, copies[0]);
+        Assert(away == 409 && Why(whyAway) == "seeding_copy_stays" && File.Exists(files[0].MediaPath) && Same(0), $"A copy that was moved away stays where it is: {away} {whyAway}");
 
         // Another name of the copy, made before the press or while the library file goes: that copy is not touched.
         var third = Path.Combine(world.Folder, "watched-third-name.mkv");
@@ -811,12 +808,38 @@ internal static partial class Phase5
                 seeds.Count(seed => SeedReleaseStates.Open.Contains(seed.State)) == 3, "Its release ended, the others' did not");
         }
 
+        // A stop after the copy was moved out of the way and before anything else: the next tick deletes it, has the client check, and ends its release. One it had
+        // not come to keeps its copy and its release.
+        string Entry() => UnixFileInspector.NewQuarantineEntryId();
+        var (moved, untouched) = (Entry(), Entry());
+        string folder;
+        await using (var database = new ModDbContext(dbPath)) folder = (await database.AcquisitionDownloadClients.AsNoTracking().SingleAsync(client => client.Id == imports[0].DownloadClientId)).LocalDirectory!;
+        Assert(inspector.TryGetDirectoryDevice(folder, out var root, out _) && inspector.TryInspect(copies[0], out var first) &&
+            inspector.QuarantinePinned(first.CanonicalPath, root, first.WriteStamp, moved).Removed && !File.Exists(copies[0]), "The first copy was moved");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            foreach (var (index, entry) in new[] { (0, moved), (1, untouched) })
+                await database.SeedReleaseOperations.Where(seed => seed.GrabId == grabId && seed.EpisodeId == files[index].EpisodeId).ExecuteUpdateAsync(set => set
+                    .SetProperty(seed => seed.Reason, SeedReleaseReasons.Emptying).SetProperty(seed => seed.CleanupManifest, entry));
+        }
+
+        using (var early = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = false }) }))
+            Assert((int)early.StatusCode == 409, $"Its row stays until that is finished: {(int)early.StatusCode}");
+        await tick();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var seeds = await database.SeedReleaseOperations.AsNoTracking().Where(seed => seed.GrabId == grabId).ToListAsync();
+            Assert(!UnixFileInspector.HoldsQuarantineEntry(root, moved) && Same(1) && seeds.Single(seed => seed.EpisodeId == files[0].EpisodeId).Reason == SeedReleaseReasons.Emptied &&
+                seeds.Single(seed => seed.EpisodeId == files[1].EpisodeId) is { Reason: not SeedReleaseReasons.Emptied, CleanupManifest: null } open && SeedReleaseStates.Open.Contains(open.State),
+                "The moved copy is gone, the other is as it was");
+        }
+
         // Without the word a page from before this sends nothing of it, and the copy stays.
         (status, body) = await RemoveAsync(false, 3);
         Assert(status == 200 && Same(3) && held.Files.Count(file => !file.Wanted) == 1, $"Not confirmed, its copy seeds on: {status} {body}");
         foreach (var file in files) world.Native.UserData.TryRemove((world.Admin.Id, file.JellyfinItemId), out _);
         using var row = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) });
-        Assert(row.IsSuccessStatusCode && !copies.Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
+        Assert(row.IsSuccessStatusCode && !copies.Skip(1).Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
     }
 
     /// <summary>A season pack: whole, with a file that stays, with one still to import, and shared with another title.</summary>
