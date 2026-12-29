@@ -241,28 +241,20 @@ public sealed class AutomationRunner(
         }
     }
 
+    private Task<int> OpenImportsAsync(CancellationToken cancellationToken) => OpenDownloadsAsync(database, cancellationToken);
+
     /// <summary>
-    /// Open imports and the automatic or manual grabs that will become imports: held, submitting or unconfirmed grabs, and
-    /// accepted ones whose import row is not created yet, counted once each and read again before every target
-    /// (whole-review chunk 2c, P2 2).
+    /// The downloads that still run or wait to be imported: open imports and the grabs that will become one, counted in one
+    /// statement over one snapshot, so a grab whose import is created meanwhile is never missed (Codex delta review 2). Each
+    /// grab counts once, a pack too, however many episodes it brings (the user, 2026-12-29).
     /// </summary>
-    /// <summary>
-    /// Open imports and the grabs that will become one, counted in one statement over one snapshot: a grab whose import is
-    /// created meanwhile is counted once, as either, never neither (Codex delta review 2). A pack that has no imports yet counts
-    /// as the episodes it claimed, each of which becomes an import (Codex review of the pack plugin, finding 8).
-    /// </summary>
-    private async Task<int> OpenImportsAsync(CancellationToken cancellationToken) =>
-        await database.ImportOperations.Where(operation => ImportStates.Open.Contains(operation.State)).Select(operation => operation.Id)
-            .Concat(database.GrabOperations.Where(grab => grab.Scope != ReleaseScopes.Season && grab.Scope != ReleaseScopes.Series &&
-                (grab.State == GrabStates.Pending || grab.State == GrabStates.Submitting || grab.State == GrabStates.Unknown ||
-                 grab.State == GrabStates.Accepted && grab.ActiveTarget != null &&
-                 !database.ImportOperations.Any(operation => operation.GrabId == grab.Id))).Select(grab => grab.Id))
-            .Concat(database.GrabClaims.Where(claim => claim.ActiveKey != null && database.GrabOperations.Any(grab => grab.Id == claim.GrabId &&
-                (grab.Scope == ReleaseScopes.Season || grab.Scope == ReleaseScopes.Series) &&
-                (grab.State == GrabStates.Pending || grab.State == GrabStates.Submitting || grab.State == GrabStates.Unknown ||
-                 grab.State == GrabStates.Accepted && grab.ActiveTarget != null &&
-                 !database.ImportOperations.Any(operation => operation.GrabId == grab.Id)))).Select(claim => claim.Id))
-            .CountAsync(cancellationToken).ConfigureAwait(false);
+    internal static Task<int> OpenDownloadsAsync(ModDbContext database, CancellationToken cancellationToken) =>
+        database.ImportOperations.Where(operation => ImportStates.Open.Contains(operation.State)).Select(operation => operation.GrabId)
+            .Union(database.GrabOperations.Where(grab =>
+                grab.State == GrabStates.Pending || grab.State == GrabStates.Submitting || grab.State == GrabStates.Unknown ||
+                grab.State == GrabStates.Accepted && grab.ActiveTarget != null &&
+                !database.ImportOperations.Any(operation => operation.GrabId == grab.Id)).Select(grab => grab.Id))
+            .CountAsync(cancellationToken);
 
     /// <summary>
     /// Whether the target, read again now, is still one automation may grab: monitored (the series and the episode), and
@@ -580,9 +572,7 @@ public sealed class AutomationRunner(
             (!phone || PhoneCopies.Fits(candidate.Parsed.Resolution))).ToArray();
         HashSet<Guid> Fills(ReleaseCandidate candidate) =>
             ReleaseTargets.Holds(packTarget, candidate.Parsed).Select(episode => episode.Id).Where(missing.Contains).ToHashSet();
-        // One that brings more than may ever run at once would be put off for good: a smaller one, or the episodes one at a time, are taken instead.
-        var limit = Math.Max(0, settings.MaxConcurrentImports);
-        bool Suits(ReleaseCandidate candidate) => Fills(candidate).Count is var count && count >= PackMinimumMissing && count <= limit;
+        bool Suits(ReleaseCandidate candidate) => Fills(candidate).Count >= PackMinimumMissing;
         // One that numbers every episode is the whole season, which is not out while it airs.
         bool Whole(ReleaseCandidate candidate) => (candidate.Parsed.PackEpisodes ?? candidate.Parsed.EpisodeNumbers) is { } numbers &&
             seasonEpisodes.All(value => numbers.Contains(value.EpisodeNumber));
@@ -611,10 +601,10 @@ public sealed class AutomationRunner(
                     (current, episode) => current.Monitored && (episode is null || filled.Contains(episode.Id) && Wanted(episode) && Aired(episode)), cancellationToken,
                     async token =>
                     {
-                        // Every one of them must still be wanted after the search and the torrent's download, so what is counted here is what is claimed.
+                        // Every one of them must still be wanted after the search and the torrent's download, so the pack brings what it was chosen for.
                         var still = await database.Episodes.AsNoTracking().Where(value => filled.Contains(value.Id)).ToListAsync(token).ConfigureAwait(false);
                         return still.Count(value => Wanted(value) && Aired(value)) != filled.Count ? "nothing_to_fill"
-                            : await OpenImportsAsync(token).ConfigureAwait(false) + filled.Count > limit ? "too_many_open_imports" : null;
+                            : await OpenImportsAsync(token).ConfigureAwait(false) >= Math.Max(0, settings.MaxConcurrentImports) ? "too_many_open_imports" : null;
                     }).ConfigureAwait(false);
                 grab = operation;
                 if (created) createdGrab = operation;

@@ -241,6 +241,9 @@ internal static class Phase6
                 ?? throw new InvalidOperationException("A manual run always runs");
         }
 
+        async Task<int> OpenDownloadsAsync() => Json.Parse(await admin.GetStringAsync("/JellyfinMod/Automation/Status"))
+            .GetProperty("budgets").GetProperty("openImports").GetInt32();
+
         var health = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Health"));
         Assert(Strings(health.GetProperty("Capabilities")).Intersect(["automation", "versions", "history.files"]).Count() == 3,
             "Health advertises automation, versions and per-file history");
@@ -1831,7 +1834,7 @@ internal static class Phase6
         int openImports;
         await using (var database = new ModDbContext(dbPath))
         {
-            openImports = await database.ImportOperations.CountAsync(operation => ImportStates.Open.Contains(operation.State));
+            openImports = await OpenDownloadsAsync();
             var template = await database.GrabOperations.AsNoTracking().FirstAsync(value => value.EntryId == ids["seedy"]);
             database.GrabOperations.Add(new GrabOperation
             {
@@ -1867,12 +1870,7 @@ internal static class Phase6
         // Codex round 2 P2 and delta review 2: one slot is left when automation starts. An administrator grabs another
         // title by hand while automation searches; automation counts that grab again at its own insert and does not take
         // the slot twice.
-        int busyBefore;
-        await using (var database = new ModDbContext(dbPath))
-            busyBefore = await database.ImportOperations.CountAsync(operation => ImportStates.Open.Contains(operation.State)) +
-                await database.GrabOperations.CountAsync(grab => grab.State == GrabStates.Pending || grab.State == GrabStates.Submitting ||
-                    grab.State == GrabStates.Unknown || grab.State == GrabStates.Accepted && grab.ActiveTarget != null &&
-                    !database.ImportOperations.Any(operation => operation.GrabId == grab.Id));
+        var busyBefore = await OpenDownloadsAsync();
         capSettings = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Automation"));
         await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Automation", AutomationSettings(capSettings.GetProperty("revision").GetInt32(),
             enabled: true, batch: 3, grabs: 20, maxImports: busyBefore + 1)), 200, "The import cap is what is open now plus one");
@@ -2260,7 +2258,7 @@ internal static class Phase6
             await database.SaveChangesAsync();
         }
 
-        // A part that brings more than may ever run at once (20 here) is not waited for: the episode is searched by itself.
+        // A pack is one running download, however many episodes it brings (the user, 2026-12-29): with one place left, 22 episodes fit.
         await using (var database = new ModDbContext(dbPath))
         {
             var entry = new Entry
@@ -2281,11 +2279,19 @@ internal static class Phase6
 
         release(torznab, "bigAutoPart", "Big.Auto.Show.S01E01-E22.1080p.WEB-DL-GRP", null, "713");
         release(torznab, "bigAutoE1", "Big.Auto.Show.S01E01.1080p.WEB-DL-GRP", null, "713");
+        var openBeforePack = await OpenDownloadsAsync();
+        capSettings = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Automation"));
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Automation", AutomationSettings(capSettings.GetProperty("revision").GetInt32(),
+            enabled: true, batch: 3, grabs: 20, maxImports: openBeforePack + 1)), 200, "One place is left for the pack");
         await Run();
+        Assert(await OpenDownloadsAsync() == openBeforePack + 1, "The pack takes one place");
+        capSettings = Json.Parse(await admin.GetStringAsync("/JellyfinMod/Settings/Automation"));
+        await ReadAsync(await admin.PatchAsJsonAsync("/JellyfinMod/Settings/Automation", AutomationSettings(capSettings.GetProperty("revision").GetInt32(),
+            enabled: true, batch: 3, grabs: 20)), 200, "The import cap is restored after the pack");
         await using (var database = new ModDbContext(dbPath))
         {
             var grabs = await database.GrabOperations.AsNoTracking().Where(grab => grab.EntryId == ids["bigAuto"]).ToListAsync();
-            Assert(grabs.Count == 1 && grabs[0].RawTitle == "Big.Auto.Show.S01E01.1080p.WEB-DL-GRP", "One too large for the limit is left for the episode alone: " +
+            Assert(grabs.Count == 1 && grabs[0].RawTitle == "Big.Auto.Show.S01E01-E22.1080p.WEB-DL-GRP", "A pack of 22 episodes takes the one place that is left: " +
                 string.Join(" | ", grabs.Select(grab => grab.RawTitle)) + " / " + string.Join(" | ",
                 (await database.AutomationTargets.AsNoTracking().Where(value => value.EntryId == ids["bigAuto"]).ToListAsync()).Select(row => $"{row.LastOutcome}")));
             (await database.Entries.SingleAsync(value => value.Id == ids["bigAuto"])).Monitored = false;

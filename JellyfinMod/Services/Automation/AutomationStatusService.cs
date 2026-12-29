@@ -24,8 +24,7 @@ public sealed class AutomationStatusService(
         var today = now.Date;
         var grabsToday = await database.GrabOperations.CountAsync(grab => grab.Automatic && grab.CreatedAt >= today, cancellationToken)
             .ConfigureAwait(false);
-        var openImports = await database.ImportOperations.CountAsync(operation => ImportStates.Open.Contains(operation.State),
-            cancellationToken).ConfigureAwait(false);
+        var openImports = await AutomationRunner.OpenDownloadsAsync(database, cancellationToken).ConfigureAwait(false);
         var (free, floor) = TightestFreeSpace(settings);
         var lastRun = await database.AutomationRuns.AsNoTracking().OrderByDescending(run => run.StartedAt)
             .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
