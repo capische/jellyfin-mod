@@ -736,6 +736,8 @@ public sealed class DownloadRemoval(
             .Join(database.ImportOperations, seed => seed.ImportOperationId, import => import.Id, (seed, import) => new { seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes, import.SourceClientPath })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         return emptied.All(file => ImportPaths.FileIndex(torrent, file.SourceClientPath) is >= 0 and var index &&
+            // Another file of the torrent the client gave this one's old name is not it.
+            torrent.Files[index].Length == file.SourceLogicalBytes &&
             ImportPaths.ResolveTorrentData(torrent with { Files = [torrent.Files[index]] }, mappings, client, files, deleting: true) is { } paths &&
             TorrentDataRemoval.Inspect(paths, files) is { } found && found.All(there => there.PhysicalIdentity == file.SeedingPhysicalIdentity && there.Size == file.SourceLogicalBytes));
     }

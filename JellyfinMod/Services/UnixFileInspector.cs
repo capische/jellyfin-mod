@@ -96,8 +96,7 @@ public sealed partial class UnixFileInspector
         var thin = AllocatedBytes(path) < Size / 2;
         if (TryInspect(path, out var file) && file.PhysicalIdentity == made && QuarantinePinned(file.CanonicalPath, canonicalRoot, file.WriteStamp, entryId).Removed)
             return PurgeQuarantineEntry(canonicalRoot, entryId, (entry, identity, _) => entry == entryId && identity == made) == 1 && thin;
-        // Not moved, or moved back: only while the name is still this file's.
-        if (TryInspect(path, out file) && file.PhysicalIdentity == made) File.Delete(path);
+        // Not moved, or moved back: it stays, a few KB, since a delete by name alone could take a file that has the name by then.
         return false;
     }
 
