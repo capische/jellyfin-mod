@@ -5,6 +5,7 @@ using JellyfinMod.Data;
 using JellyfinMod.Services.Acquisition;
 using MediaBrowser.Controller.Library;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace JellyfinMod.Services.Import;
 
@@ -73,7 +74,7 @@ public sealed class DownloadRemoval(
     DownloadClientDrivers drivers,
     UnixFileInspector files,
     ILibraryManager library,
-    TimeProvider time)
+    ILogger<DownloadRemoval> logger, TimeProvider time)
 {
     /// <summary>Why a removal that would delete the downloaded files was refused, with nothing changed.</summary>
     public const string DeleteNotAllowed = "delete_not_allowed";
@@ -404,7 +405,7 @@ public sealed class DownloadRemoval(
     public async Task<(long Released, string? Reason)> EndAsync(User user, SeedingTorrent torrent)
     {
         // What each takes: a copy that was emptied before gave most of its space back then.
-        var taken = torrent.Data.ToDictionary(file => file.Path, file => files.AllocatedBytes(file.Path));
+        var taken = torrent.Data.DistinctBy(file => file.Path).ToDictionary(file => file.Path, file => files.AllocatedBytes(file.Path));
         var result = await RemoveAsync(user, torrent.ImportId, new QueueRemoveRequest { RemoveFromClient = true, DeleteFiles = true }, torrent,
             CancellationToken.None).ConfigureAwait(false);
         if (result.Refusal is { } refusal) return (0, refusal.Code);
@@ -467,8 +468,9 @@ public sealed class DownloadRemoval(
                     seed.SourceLogicalBytes <= 0 || place.File.Size != seed.SourceLogicalBytes || torrent.Files[place.Index].Length != seed.SourceLogicalBytes ||
                     // The entry it was imported from, not one its file was moved to since, nor a link to where it lies now (Astra reviews of ip.53).
                     sources[seed.ImportOperationId] is not { } source || source != ImportPaths.ClientPath(torrent, torrent.Files[place.Index]) ||
-                    !files.TryInspect(seed.SeedingPath, out var entry) || entry.CanonicalPath != place.File.Path ||
-                    ImportPaths.Map(source, mappings, client) is not { } named || !files.TryInspect(named, out entry) || entry.CanonicalPath != place.File.Path ||
+                    // The recorded path led through no link, so one that a folder of it has become since leads elsewhere.
+                    place.File.Path != seed.SeedingPath ||
+                    ImportPaths.Map(source, mappings, client) is not { } named || !files.TryInspect(named, out var entry) || entry.CanonicalPath != place.File.Path ||
                     !place.File.Path.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal) || InsideLibrary(place.File.Path) ||
                     group.Count(other => other.SeedingPhysicalIdentity == seed.SeedingPhysicalIdentity) != 1 ||
                     !files.TryInspect(place.File.Path, out var current) || current.HardlinkCount > 1 + (gone ? 0 : names.Count) ||
@@ -519,7 +521,8 @@ public sealed class DownloadRemoval(
                 foreach (var trim in group)
                 {
                     var seed = seeds.Single(seed => seed.Id == trim.SeedId);
-                    switch (Empty(seed, trim, out var freed))
+                    var (done, freed) = await EmptyAsync(seed, trim).ConfigureAwait(false);
+                    switch (done)
                     {
                         case true:
                             released += freed;
@@ -559,36 +562,44 @@ public sealed class DownloadRemoval(
 
     // Moves the copy out of the way as a removed library file is, puts a file with only the shared bytes in its place, and deletes the copy: true, with what the disk
     // got back. False when it was not touched, null when it was moved and could not be deleted yet.
-    private bool? Empty(SeedReleaseOperation seed, SeedingTrim trim, out long freed)
+    private async Task<(bool? Done, long Freed)> EmptyAsync(SeedReleaseOperation seed, SeedingTrim trim)
     {
-        freed = 0;
-        if (!files.TryInspect(trim.File.Path, out var file) || file.PhysicalIdentity != trim.File.PhysicalIdentity || file.ContentStamp != trim.File.ContentStamp) return false;
+        if (!files.TryInspect(trim.File.Path, out var file) || file.CanonicalPath != trim.File.Path || file.PhysicalIdentity != trim.File.PhysicalIdentity || file.ContentStamp != trim.File.ContentStamp) return (false, 0);
         var (size, head, tail) = ((long)file.LogicalBytes, new byte[trim.Head], new byte[trim.Tail]);
         int mode;
         try
         {
             using var copy = File.OpenHandle(file.CanonicalPath);
-            if (RandomAccess.Read(copy, head, 0) != head.Length || RandomAccess.Read(copy, tail, size - tail.Length) != tail.Length) return false;
-            if (!OperatingSystem.IsLinux()) return false;
+            if (RandomAccess.Read(copy, head, 0) != head.Length || RandomAccess.Read(copy, tail, size - tail.Length) != tail.Length || !OperatingSystem.IsLinux()) return (false, 0);
             mode = (int)File.GetUnixFileMode(copy);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return (false, 0);
         }
 
         var taken = files.AllocatedBytes(file.CanonicalPath) ?? 0;
         // Refused, with everything as it was, when it is not that very file, unwritten since it was read, at that moment.
-        if (!files.QuarantinePinned(file.CanonicalPath, trim.Root, file.WriteStamp, seed.CleanupManifest).Removed) return false;
+        if (!files.QuarantinePinned(file.CanonicalPath, trim.Root, file.WriteStamp, seed.CleanupManifest).Removed) return (false, 0);
         // A name taken meanwhile is somebody else's file now. Without the shared bytes the client fetches that piece again.
-        if (UnixFileInspector.TryMakeThin(file.CanonicalPath, size, head, tail, mode)) taken -= files.AllocatedBytes(file.CanonicalPath) ?? 0;
-        if (DeleteMoved(seed, trim.Root) is not { } links) return null;
-        freed = links == 1 ? Math.Max(0, taken) : 0;
-        return true;
+        var made = UnixFileInspector.TryMakeThin(file.CanonicalPath, size, head, tail, mode);
+        if (made is not null) taken -= files.AllocatedBytes(file.CanonicalPath) ?? 0;
+        await MovedAsync(seed, made).ConfigureAwait(false);
+        return DeleteMoved(seed, trim.Root) is { } links ? (true, links == 1 ? Math.Max(0, taken) : 0) : (null, 0);
+    }
+
+    // What an emptying release records in CleanupManifest: the quarantine entry its copy goes to and, once it went, which file was made in its place, if any.
+    private static (string Entry, bool Moved, string? Made) Emptying(SeedReleaseOperation seed) =>
+        seed.CleanupManifest?.Split(' ') is [var entry, .. var rest] ? (entry, rest.Length > 0, rest is [{ Length: > 0 } made] ? made : null) : (string.Empty, false, null);
+
+    private async Task MovedAsync(SeedReleaseOperation seed, string? made)
+    {
+        seed.CleanupManifest = Emptying(seed).Entry + " " + made;
+        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
     private uint? DeleteMoved(SeedReleaseOperation seed, string root) =>
-        files.PurgeQuarantineEntry(root, seed.CleanupManifest!, (entryId, identity, _) => entryId == seed.CleanupManifest && identity == seed.SeedingPhysicalIdentity);
+        files.PurgeQuarantineEntry(root, Emptying(seed).Entry, (entryId, identity, _) => entryId == Emptying(seed).Entry && identity == seed.SeedingPhysicalIdentity);
 
     /// <summary>
     /// Finishes what a stop, or a client that did not answer, left of <see cref="TrimAsync"/>: deletes the copies that were moved, has the client check the
@@ -601,12 +612,32 @@ public sealed class DownloadRemoval(
         foreach (var group in owed.GroupBy(seed => (seed.DownloadClientId, seed.InfoHash)))
         {
             var client = await database.AcquisitionDownloadClients.AsNoTracking().SingleOrDefaultAsync(value => value.Id == group.Key.DownloadClientId, cancellationToken).ConfigureAwait(false);
-            var held = client?.LocalDirectory is { } local && files.TryGetDirectoryDevice(local, out var root, out _) &&
-                group.Count(seed => DeleteMoved(seed, root) is null && UnixFileInspector.HoldsQuarantineEntry(root, seed.CleanupManifest!)) > 0;
-            // Not deletable yet: nothing more is asked of the client until it is.
-            if (held) continue;
-            // The original is in its place, or it was moved and is deleted: which of them, its own identity says.
-            var emptied = group.Where(seed => !files.TryInspect(seed.SeedingPath, out var there) || there.PhysicalIdentity != seed.SeedingPhysicalIdentity).ToArray();
+            var readable = true;
+            if (client is not null)
+            {
+                // The folder is not there now, a disk that is not mounted for one: asked again with the next tick.
+                if (client.LocalDirectory is not { } local || !files.TryGetDirectoryDevice(local, out var root, out _)) continue;
+                foreach (var seed in group)
+                {
+                    var (entry, moved, _) = Emptying(seed);
+                    if (!moved) UnixFileInspector.RestoreUnchecked(root, entry, seed.SeedingPath);
+                    if (UnixFileInspector.HoldsQuarantineEntry(root, entry) is not { } held)
+                    {
+                        readable = false;
+                        break;
+                    }
+
+                    if (!held) continue;
+                    // Recorded before it is deleted, which leaves nothing that would say so.
+                    if (!moved) await MovedAsync(seed, null).ConfigureAwait(false);
+                    if (DeleteMoved(seed, root) is null)
+                        logger.LogWarning("JellyfinMod emptied {Path} but could not delete the old file; it stays in the quarantine folder of {Folder} as {Entry}", seed.SeedingPath, root, entry);
+                }
+            }
+
+            if (!readable) continue;
+            // The others were not come to: their copies are as they were.
+            var emptied = group.Where(seed => Emptying(seed).Moved).ToArray();
             if (client is not null && emptied.Length > 0)
             {
                 var snapshot = await clientReader.ReadAsync(client, client.Id, [group.Key.InfoHash], cancellationToken).ConfigureAwait(false);
@@ -634,21 +665,19 @@ public sealed class DownloadRemoval(
     private async Task EndTrimmedAsync(Guid clientId, string infoHash, IReadOnlyCollection<SeedReleaseOperation> trimmed, IReadOnlyCollection<SeedReleaseOperation> emptied)
     {
         var now = time.GetUtcNow().UtcDateTime;
-        foreach (var seed in trimmed) (seed.Reason, seed.CleanupManifest) = (null, null);
+        foreach (var seed in trimmed)
+        {
+            // What the Queue may remove later is the file that was made, never another that has its name.
+            seed.SeedingPhysicalIdentity = Emptying(seed).Made ?? seed.SeedingPhysicalIdentity;
+            (seed.Reason, seed.CleanupManifest) = (null, null);
+        }
+
         var ids = emptied.Select(seed => seed.Id).ToArray();
         // With no other file of it in the library the row stays, held back, so that the Queue can remove what is left of the torrent.
         var others = await database.SeedReleaseOperations.AnyAsync(seed => seed.InfoHash == infoHash && seed.DownloadClientId == clientId &&
             SeedReleaseStates.Open.Contains(seed.State) && !ids.Contains(seed.Id), CancellationToken.None).ConfigureAwait(false);
         foreach (var seed in emptied)
         {
-            // What the Queue removes is checked against what is there now; the client may have given it its partial name since.
-            foreach (var path in new[] { seed.SeedingPath, seed.SeedingPath + ".part" })
-                if (files.TryInspect(path, out var there) && (long)there.LogicalBytes == seed.SourceLogicalBytes)
-                {
-                    seed.SeedingPhysicalIdentity = there.PhysicalIdentity;
-                    break;
-                }
-
             seed.Reason = SeedReleaseReasons.Emptied;
             seed.State = others ? SeedReleaseStates.Cancelled : SeedReleaseStates.Blocked;
             seed.CompletedAt = others ? now : null;
@@ -725,7 +754,10 @@ public sealed class DownloadRemoval(
             return Refused(409, deleting ? DeleteNotAllowed : SeedReleaseReasons.SeedingInsideLibrary,
                 "The torrent's data is not in a mapped download folder outside every library, or a file of it is in two places; remove it in the client.");
         var held = verified.Select(file => (file.PhysicalIdentity, file.Size)).ToHashSet();
-        if (deleting && !seeds.All(seed => seed.SourceLogicalBytes > 0 && held.Contains((seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes))))
+        // An emptied one may be gone altogether: then no file has its name, nor the client's name for an unfinished one.
+        bool Gone(SeedReleaseOperation seed) => seed.Reason == SeedReleaseReasons.Emptied && new[] { seed.SeedingPath, seed.SeedingPath + ".part" }.All(path =>
+            files.Probe(path) == PathPresence.Absent && verified.All(file => Path.GetFileName(file.Path) != Path.GetFileName(path)));
+        if (deleting && !seeds.All(seed => seed.SourceLogicalBytes > 0 && (held.Contains((seed.SeedingPhysicalIdentity, seed.SourceLogicalBytes)) || Gone(seed))))
             return Refused(409, DeleteNotAllowed,
                 "A file this download seeds is gone or is another one now, so its files cannot be deleted; remove it without deleting them.");
         // A downloaded file with a second name somewhere (a hardlink the records do not know of) is never deleted.

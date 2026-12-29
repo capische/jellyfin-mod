@@ -59,9 +59,11 @@ public sealed partial class UnixFileInspector
     /// Makes a file of a given size that holds only its first and last bytes and reads as zeros between them, taking no space there. Never over anything: a
     /// name that is taken, by a link too, is left as it is.
     /// </summary>
-    public static bool TryMakeThin(string path, long size, byte[] head, byte[] tail, int mode)
+    /// <returns>Which file it is, or null when it was not made.</returns>
+    public static string? TryMakeThin(string path, long size, byte[] head, byte[] tail, int mode)
     {
-        if (!OperatingSystem.IsLinux()) return false;
+        if (!OperatingSystem.IsLinux()) return null;
+        var buffer = Marshal.AllocHGlobal(256);
         try
         {
             using var stream = new FileStream(path, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = (UnixFileMode)mode });
@@ -69,23 +71,33 @@ public sealed partial class UnixFileInspector
             RandomAccess.SetLength(handle, size);
             RandomAccess.Write(handle, head, 0);
             RandomAccess.Write(handle, tail, size - tail.Length);
-            return true;
+            // Read from the open file, so it is this one whatever has its name by now.
+            return NativeMethods.Statx((int)handle.DangerousGetHandle(), string.Empty, AtEmptyPath, StatxBasicStats | StatxBirthTime, buffer) == 0 ? Identity(buffer) : null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
         }
     }
 
-    /// <summary>Whether a file in this folder may be made that takes no space where it is empty: tried on one of its own, as large as an episode.</summary>
-    public bool CanMakeThin(string folder)
+    /// <summary>
+    /// Whether a file in this folder can be emptied: all of it is done once with a file of its own, as large as an episode. It takes no space where it is empty, moves
+    /// into the quarantine of <paramref name="canonicalRoot"/>, and is deleted from there.
+    /// </summary>
+    public bool CanEmpty(string folder, string canonicalRoot)
     {
         const long Size = 1L << 28;
-        var path = Path.Combine(folder, ".jellyfinmod-" + Guid.NewGuid().ToString("N"));
-        if (!CanCreateIn(folder) || !TryMakeThin(path, Size, [1], [1], 0x180)) return false;
-        var taken = AllocatedBytes(path);
+        var (path, entryId) = (Path.Combine(folder, ".jellyfinmod-" + Guid.NewGuid().ToString("N")), NewQuarantineEntryId());
+        if (!CanCreateIn(folder) || TryMakeThin(path, Size, [1], [1], 0x180) is not { } made) return false;
+        var thin = AllocatedBytes(path) < Size / 2;
+        if (TryInspect(path, out var file) && file.PhysicalIdentity == made && QuarantinePinned(file.CanonicalPath, canonicalRoot, file.WriteStamp, entryId).Removed)
+            return PurgeQuarantineEntry(canonicalRoot, entryId, (entry, identity, _) => entry == entryId && identity == made) == 1 && thin;
         File.Delete(path);
-        return taken < Size / 2;
+        return false;
     }
 
     /// <summary>The space a file takes on the disk, less than its size when a part of it is empty; null when it cannot be read.</summary>
@@ -103,8 +115,8 @@ public sealed partial class UnixFileInspector
         }
     }
 
-    /// <summary>Whether the quarantine folder of <paramref name="canonicalRoot"/> still holds this entry, or cannot be read.</summary>
-    public static bool HoldsQuarantineEntry(string canonicalRoot, string entryId)
+    /// <summary>Whether the quarantine folder of <paramref name="canonicalRoot"/> holds this entry, in the folder of an interrupted purge too; null when it cannot be read.</summary>
+    public static bool? HoldsQuarantineEntry(string canonicalRoot, string entryId)
     {
         var folder = Path.Combine(canonicalRoot, QuarantineFolderName);
         try
@@ -113,7 +125,25 @@ public sealed partial class UnixFileInspector
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            return true;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Puts back an entry whose move into the quarantine was cut off before it was checked, whatever file it is: it had this name a moment before. Never over
+    /// another file, and never one that was checked (<see cref="Sealed"/>).
+    /// </summary>
+    public static void RestoreUnchecked(string canonicalRoot, string entryId, string path)
+    {
+        var folder = Path.Combine(canonicalRoot, QuarantineFolderName);
+        try
+        {
+            if (Directory.Exists(folder) && Directory.EnumerateFiles(folder, entryId + "*").Where(file => Sealed(Path.GetFileName(file)) is null).ToArray() is [var entry])
+                NativeMethods.RenameAt2(AtFileDescriptorCurrentWorkingDirectory, entry, AtFileDescriptorCurrentWorkingDirectory, path, RenameNoReplace);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // It stays where it is.
         }
     }
 
@@ -512,13 +542,18 @@ public sealed partial class UnixFileInspector
                 if (directory < 0) return null;
             }
 
-            if (Names(directory).Where(name => name.StartsWith(entryId, StringComparison.Ordinal) && Sealed(name) is not null).ToArray() is not [var entry])
-                return null;
+            string[] Entries(int folder) => Names(folder).Where(name => name.StartsWith(entryId, StringComparison.Ordinal) && Sealed(name) is not null).ToArray();
             var staging = OpenQuarantine(directory, PurgeFolderName);
             if (staging < 0) return null;
             using var stagingHandle = new SafeFileHandle(staging, true);
             if (!IsPrivate(directory) || !IsPrivate(staging)) return null;
-            if (NativeMethods.RenameAt2(directory, entry, staging, entry, RenameNoReplace) != 0) return null;
+            // One an interrupted purge left in the private folder is checked there like any other.
+            if (Entries(directory) is [var entry])
+            {
+                if (NativeMethods.RenameAt2(directory, entry, staging, entry, RenameNoReplace) != 0) return null;
+            }
+            else if (Entries(staging) is [var staged]) entry = staged;
+            else return null;
             if (Purgeable(staging, entry, owned, out var links) && NativeMethods.UnlinkAt(staging, entry, 0) == 0) return links;
             NativeMethods.RenameAt2(staging, entry, directory, entry, RenameNoReplace);
             return null;

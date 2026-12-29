@@ -822,7 +822,7 @@ public sealed class EntriesController(
         }
 
         // Asked before anything goes, or the episode would be lost and nothing freed.
-        return result.Values.Select(value => Path.GetDirectoryName(value.Item2.File.Path)!).Distinct().All(inspector.CanMakeThin) ? (result, null) : ([], "seeding_copy_stays");
+        return result.Values.Select(value => (Folder: Path.GetDirectoryName(value.Item2.File.Path)!, value.Item2.Root)).Distinct().All(value => inspector.CanEmpty(value.Folder, value.Root)) ? (result, null) : ([], "seeding_copy_stays");
     }
 
     private async Task<VersionRemoveResult> RemovedAsync(Guid id, RetentionExecutionResult result, CancellationToken cancellationToken)

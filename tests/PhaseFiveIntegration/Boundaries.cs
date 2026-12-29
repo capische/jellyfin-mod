@@ -488,7 +488,7 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
                 // What the client finds of a file that was emptied: the pieces it shares alone.
                 foreach (var id in arguments["ids"]!.AsArray().Select(value => value!.GetValue<string>()))
                     if (Torrents.TryGetValue(id.ToLowerInvariant(), out var checkedTorrent))
-                        foreach (var file in checkedTorrent.Files.Where(file => !file.Wanted)) file.Completed = 1;
+                        foreach (var file in checkedTorrent.Files.Where(file => !file.Wanted)) file.Completed = File.Exists(Local(checkedTorrent.DownloadDir) + "/" + file.Name) ? 1 : 0;
                 result = [];
                 break;
             case "queue-move-top":

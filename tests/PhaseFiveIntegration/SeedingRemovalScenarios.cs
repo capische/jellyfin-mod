@@ -700,7 +700,7 @@ internal static partial class Phase5
                 files = which.Select(index => new
                 {
                     bindingId = files[index].Id, trims,
-                    confirm = Hash(files[index].MediaPath + "\0" + files[index].FileFingerprint + "\0" + files[index].EpisodeId.ToString("N")) + ".more." + (trims ? Trim(copies[index]) : "")
+                    confirm = Hash(files[index].MediaPath + "\0" + files[index].FileFingerprint + "\0" + files[index].EpisodeId.ToString("N")) + (which is [3] ? ".last." : ".more.") + (trims ? Trim(copies[index]) : "")
                 })
             });
             return ((int)response.StatusCode, Json.Parse(await response.Content.ReadAsStringAsync()));
@@ -754,6 +754,15 @@ internal static partial class Phase5
         File.Delete(copies[0]);
         File.Move(archive, copies[0]);
         Assert(away == 409 && Why(whyAway) == "seeding_copy_stays" && File.Exists(files[0].MediaPath) && Same(0), $"A copy that was moved away stays where it is: {away} {whyAway}");
+
+        // Or its whole folder does, still inside the client's own.
+        var home = Path.GetDirectoryName(copies[0])!;
+        Directory.Move(home, home + "-archive");
+        Directory.CreateSymbolicLink(home, home + "-archive");
+        (away, whyAway) = await RemoveAsync(true, 0);
+        Directory.Delete(home);
+        Directory.Move(home + "-archive", home);
+        Assert(away == 409 && Why(whyAway) == "seeding_copy_stays" && File.Exists(files[0].MediaPath) && Same(0), $"A folder that was moved away stays as it is: {away} {whyAway}");
 
         // Another name of the copy, made before the press or while the library file goes: that copy is not touched.
         var third = Path.Combine(world.Folder, "watched-third-name.mkv");
@@ -823,23 +832,57 @@ internal static partial class Phase5
                     .SetProperty(seed => seed.Reason, SeedReleaseReasons.Emptying).SetProperty(seed => seed.CleanupManifest, entry));
         }
 
+        held.Files.Single(file => file.Name.Contains("S01E01", StringComparison.Ordinal)).Wanted = false;
         using (var early = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = false }) }))
             Assert((int)early.StatusCode == 409, $"Its row stays until that is finished: {(int)early.StatusCode}");
         await tick();
         await using (var database = new ModDbContext(dbPath))
         {
             var seeds = await database.SeedReleaseOperations.AsNoTracking().Where(seed => seed.GrabId == grabId).ToListAsync();
-            Assert(!UnixFileInspector.HoldsQuarantineEntry(root, moved) && Same(1) && seeds.Single(seed => seed.EpisodeId == files[0].EpisodeId).Reason == SeedReleaseReasons.Emptied &&
+            Assert(UnixFileInspector.HoldsQuarantineEntry(root, moved) == false && Same(1) && seeds.Single(seed => seed.EpisodeId == files[0].EpisodeId).Reason == SeedReleaseReasons.Emptied &&
                 seeds.Single(seed => seed.EpisodeId == files[1].EpisodeId) is { Reason: not SeedReleaseReasons.Emptied, CleanupManifest: null } open && SeedReleaseStates.Open.Contains(open.State),
                 "The moved copy is gone, the other is as it was");
         }
 
         // Without the word a page from before this sends nothing of it, and the copy stays.
         (status, body) = await RemoveAsync(false, 3);
-        Assert(status == 200 && Same(3) && held.Files.Count(file => !file.Wanted) == 1, $"Not confirmed, its copy seeds on: {status} {body}");
+        Assert(status == 200 && Same(3) && held.Files.Count(file => !file.Wanted) == 2, $"Not confirmed, its copy seeds on: {status} {body}");
         foreach (var file in files) world.Native.UserData.TryRemove((world.Admin.Id, file.JellyfinItemId), out _);
+        // Stops inside the move and inside the delete. One cut off before it was checked goes back; one left in the purge's own folder is deleted from there.
+        async Task<string> MoveAsync(int index, bool started, bool staged)
+        {
+            var entry = Entry();
+            Assert(inspector.TryInspect(copies[index], out var copy) && inspector.QuarantinePinned(copy.CanonicalPath, root, copy.WriteStamp, entry).Removed, "The copy was moved");
+            var path = Directory.GetFiles(Path.Combine(root, ".jellyfinmod-quarantine"), entry + "*").Single();
+            if (started) File.Move(path, Path.Combine(Path.GetDirectoryName(path)!, entry + "-" + Path.GetFileName(copies[index])));
+            if (staged) File.Move(path, Path.Combine(Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(path)!, ".purging")).FullName, Path.GetFileName(path)));
+            held.Files.Single(file => file.Name.Contains($"S01E0{index + 1}", StringComparison.Ordinal)).Wanted = false;
+            await using var database = new ModDbContext(dbPath);
+            await database.SeedReleaseOperations.Where(seed => seed.GrabId == grabId && seed.EpisodeId == files[index].EpisodeId).ExecuteUpdateAsync(set => set
+                .SetProperty(seed => seed.Reason, SeedReleaseReasons.Emptying).SetProperty(seed => seed.CleanupManifest, entry));
+            return entry;
+        }
+
+        var cut = await MoveAsync(1, true, false);
+        await tick();
+        await using (var database = new ModDbContext(dbPath))
+            Assert(Same(1) && UnixFileInspector.HoldsQuarantineEntry(root, cut) == false && await database.SeedReleaseOperations.AsNoTracking().SingleAsync(seed => seed.GrabId == grabId &&
+                seed.EpisodeId == files[1].EpisodeId) is { Reason: not (SeedReleaseReasons.Emptying or SeedReleaseReasons.Emptied) } back && SeedReleaseStates.Open.Contains(back.State),
+                "A move that was cut off is undone");
+        var last = new[] { await MoveAsync(1, false, false), await MoveAsync(3, false, true) };
+        await tick();
+        await using (var database = new ModDbContext(dbPath))
+            Assert(last.All(entry => UnixFileInspector.HoldsQuarantineEntry(root, entry) == false) && !File.Exists(copies[1]) && !File.Exists(copies[3]) &&
+                await database.SeedReleaseOperations.CountAsync(seed => seed.GrabId == grabId && seed.State == SeedReleaseStates.Blocked && seed.Reason == SeedReleaseReasons.Emptied) == 2,
+                "The last ones are emptied and stay for the Queue");
+
+        // Another file of that size has the name of one now: the Queue does not delete it, and does delete the rest once it is not there.
+        File.WriteAllBytes(copies[3], before[3]);
+        using (var other = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) }))
+            Assert((int)other.StatusCode == 409 && Same(3), $"A file that took an emptied one's name is not deleted: {(int)other.StatusCode}");
+        File.Delete(copies[3]);
         using var row = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) });
-        Assert(row.IsSuccessStatusCode && !copies.Skip(1).Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
+        Assert(row.IsSuccessStatusCode && !copies.Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
     }
 
     /// <summary>A season pack: whole, with a file that stays, with one still to import, and shared with another title.</summary>
