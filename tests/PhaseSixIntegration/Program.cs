@@ -2218,32 +2218,32 @@ internal static class Phase6
             };
             database.Entries.Add(entry);
             ids["partAuto"] = entry.Id;
-            for (var number = 1; number <= 5; number++)
+            for (var number = 1; number <= 6; number++)
                 database.Episodes.Add(new Episode
                 {
                     // The first is the first one asked for, so it is the one the part does not hold.
                     Id = new Guid(0, 0, 0, 0, 0, 0, 0, 0, 5, 12, (byte)number), EntryId = entry.Id, TmdbId = 5120 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "partAuto" + number,
-                    AirDate = number == 5 ? packNow.AddDays(9) : number == 4 ? packNow.AddMinutes(-30) : packNow.AddDays(-20 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
+                    AirDate = number == 6 ? packNow.AddDays(9) : number == 5 ? packNow.AddMinutes(-30) : packNow.AddDays(-20 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
                 });
             await database.SaveChangesAsync();
         }
 
         release(torznab, "partAutoE3E4", "Part.Auto.Show.S01E03-E04.1080p.WEB-DL-GRP", null, "712");
-        release(torznab, "partAutoE2E4", "Part.Auto.Show.S01E02-E04.1080p.WEB-DL-GRP", null, "712");
+        release(torznab, "partAutoE2E5", "Part.Auto.Show.S01E02-E05.1080p.WEB-DL-GRP", null, "712");
         release(torznab, "partAutoE1", "Part.Auto.Show.S01E01.1080p.WEB-DL-GRP", null, "712");
-        release(torznab, "partAutoE1E5", "Part.Auto.Show.S01E01-E05.1080p.WEB-DL-GRP", null, "712");
+        release(torznab, "partAutoE1E6", "Part.Auto.Show.S01E01-E06.1080p.WEB-DL-GRP", null, "712");
         release(torznab, "partAutoWhole", "Part.Auto.Show.S01.1080p.WEB-DL-GRP", null, "712");
         await Run();
         await using (var database = new ModDbContext(dbPath))
         {
             var partGrabs = await database.GrabOperations.AsNoTracking().Where(grab => grab.EntryId == ids["partAuto"]).ToListAsync();
             var single = partGrabs.RemoveAll(grab => grab.Scope != "season");
-            Assert(single == 0 && partGrabs.Count == 1 && partGrabs[0].RawTitle == "Part.Auto.Show.S01E02-E04.1080p.WEB-DL-GRP" && partGrabs[0].Scope == "season",
+            Assert(single == 0 && partGrabs.Count == 1 && partGrabs[0].RawTitle == "Part.Auto.Show.S01E02-E05.1080p.WEB-DL-GRP" && partGrabs[0].Scope == "season",
                 "Automation takes the part that fills the most, never a whole season that is still airing: " + string.Join(" | ", partGrabs.Select(grab => $"{grab.Scope} {grab.RawTitle}")));
             var grabId = partGrabs[0].Id;
             var claimed = await database.GrabClaims.AsNoTracking().Where(claim => claim.GrabId == grabId).Join(database.Episodes, claim => claim.EpisodeId, episode => episode.Id,
                 (_, episode) => episode.EpisodeNumber).OrderBy(number => number).ToListAsync();
-            Assert(claimed.SequenceEqual([2, 3]), "It holds its own episodes only, not the one that aired within the delay: " + string.Join(',', claimed));
+            Assert(claimed.SequenceEqual([2, 3, 4]), "It holds its own episodes only, not the one that aired within the delay: " + string.Join(',', claimed));
         }
 
         await Run();

@@ -611,10 +611,10 @@ public sealed class AutomationRunner(
                     (current, episode) => current.Monitored && (episode is null || filled.Contains(episode.Id) && Wanted(episode) && Aired(episode)), cancellationToken,
                     async token =>
                     {
-                        // What is missing now, after the search and the torrent's download.
-                        var still = (await database.Episodes.AsNoTracking().Where(value => filled.Contains(value.Id)).ToListAsync(token).ConfigureAwait(false)).Count(Wanted);
-                        return still < PackMinimumMissing ? "nothing_to_fill"
-                            : await OpenImportsAsync(token).ConfigureAwait(false) + still > limit ? "too_many_open_imports" : null;
+                        // Every one of them must still be wanted after the search and the torrent's download, so what is counted here is what is claimed.
+                        var still = await database.Episodes.AsNoTracking().Where(value => filled.Contains(value.Id)).ToListAsync(token).ConfigureAwait(false);
+                        return still.Count(value => Wanted(value) && Aired(value)) != filled.Count ? "nothing_to_fill"
+                            : await OpenImportsAsync(token).ConfigureAwait(false) + filled.Count > limit ? "too_many_open_imports" : null;
                     }).ConfigureAwait(false);
                 grab = operation;
                 if (created) createdGrab = operation;
