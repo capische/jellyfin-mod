@@ -2206,7 +2206,7 @@ internal static class Phase6
         }
 
         // A part of a season (the user, 2026-12-28): with nothing but runs of episodes out there, automation takes the one that fills the most, also while the
-        // season is still airing, and the episode it does not hold is searched by itself, in the same run or the next.
+        // season is still airing, and the episode it does not hold is searched by itself in the next run.
         await using (var database = new ModDbContext(dbPath))
         {
             foreach (var row in await database.AutomationTargets.ToListAsync()) row.NextSearchAt = packNow.AddDays(30);
@@ -2221,8 +2221,9 @@ internal static class Phase6
             for (var number = 1; number <= 5; number++)
                 database.Episodes.Add(new Episode
                 {
-                    EntryId = entry.Id, TmdbId = 5120 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "partAuto" + number,
-                    AirDate = number == 5 ? packNow.AddDays(9) : packNow.AddDays(-20 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
+                    // The first is the first one asked for, so it is the one the part does not hold.
+                    Id = new Guid(0, 0, 0, 0, 0, 0, 0, 0, 5, 12, (byte)number), EntryId = entry.Id, TmdbId = 5120 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "partAuto" + number,
+                    AirDate = number == 5 ? packNow.AddDays(9) : number == 4 ? packNow.AddMinutes(-30) : packNow.AddDays(-20 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
                 });
             await database.SaveChangesAsync();
         }
@@ -2230,18 +2231,19 @@ internal static class Phase6
         release(torznab, "partAutoE3E4", "Part.Auto.Show.S01E03-E04.1080p.WEB-DL-GRP", null, "712");
         release(torznab, "partAutoE2E4", "Part.Auto.Show.S01E02-E04.1080p.WEB-DL-GRP", null, "712");
         release(torznab, "partAutoE1", "Part.Auto.Show.S01E01.1080p.WEB-DL-GRP", null, "712");
+        release(torznab, "partAutoE1E5", "Part.Auto.Show.S01E01-E05.1080p.WEB-DL-GRP", null, "712");
         release(torznab, "partAutoWhole", "Part.Auto.Show.S01.1080p.WEB-DL-GRP", null, "712");
         await Run();
         await using (var database = new ModDbContext(dbPath))
         {
             var partGrabs = await database.GrabOperations.AsNoTracking().Where(grab => grab.EntryId == ids["partAuto"]).ToListAsync();
             var single = partGrabs.RemoveAll(grab => grab.Scope != "season");
-            Assert(single <= 1 && partGrabs.Count == 1 && partGrabs[0].RawTitle == "Part.Auto.Show.S01E02-E04.1080p.WEB-DL-GRP" && partGrabs[0].Scope == "season",
+            Assert(single == 0 && partGrabs.Count == 1 && partGrabs[0].RawTitle == "Part.Auto.Show.S01E02-E04.1080p.WEB-DL-GRP" && partGrabs[0].Scope == "season",
                 "Automation takes the part that fills the most, never a whole season that is still airing: " + string.Join(" | ", partGrabs.Select(grab => $"{grab.Scope} {grab.RawTitle}")));
             var grabId = partGrabs[0].Id;
             var claimed = await database.GrabClaims.AsNoTracking().Where(claim => claim.GrabId == grabId).Join(database.Episodes, claim => claim.EpisodeId, episode => episode.Id,
                 (_, episode) => episode.EpisodeNumber).OrderBy(number => number).ToListAsync();
-            Assert(claimed.SequenceEqual([2, 3, 4]), "It holds its own episodes only: " + string.Join(',', claimed));
+            Assert(claimed.SequenceEqual([2, 3]), "It holds its own episodes only, not the one that aired within the delay: " + string.Join(',', claimed));
         }
 
         await Run();
@@ -2255,6 +2257,39 @@ internal static class Phase6
             part.Monitored = false;
             foreach (var row in await database.AutomationTargets.Where(value => value.EntryId == ids["partAuto"]).ToListAsync())
                 row.NextSearchAt = packNow.AddDays(365);
+            await database.SaveChangesAsync();
+        }
+
+        // A part that brings more than may ever run at once (20 here) is not waited for: the episode is searched by itself.
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var entry = new Entry
+            {
+                MediaType = "series", TmdbId = 513, Title = "Big Auto Show", Year = 2022, Monitored = true, MetadataJson = Metadata("series", 513, "Big Auto Show", 2022, null, 713),
+                TargetLibraryId = (await database.Entries.AsNoTracking().SingleAsync(value => value.Id == ids["series"])).TargetLibraryId
+            };
+            database.Entries.Add(entry);
+            ids["bigAuto"] = entry.Id;
+            for (var number = 1; number <= 22; number++)
+                database.Episodes.Add(new Episode
+                {
+                    Id = new Guid(0, 0, 0, 0, 0, 0, 0, 0, 5, 13, (byte)number), EntryId = entry.Id, TmdbId = 51300 + number, SeasonNumber = 1, EpisodeNumber = number,
+                    Title = "bigAuto" + number, AirDate = packNow.AddDays(-40 + number), RuntimeMinutes = 45, Monitored = true, State = FileState.None
+                });
+            await database.SaveChangesAsync();
+        }
+
+        release(torznab, "bigAutoPart", "Big.Auto.Show.S01E01-E22.1080p.WEB-DL-GRP", null, "713");
+        release(torznab, "bigAutoE1", "Big.Auto.Show.S01E01.1080p.WEB-DL-GRP", null, "713");
+        await Run();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var grabs = await database.GrabOperations.AsNoTracking().Where(grab => grab.EntryId == ids["bigAuto"]).ToListAsync();
+            Assert(grabs.Count == 1 && grabs[0].RawTitle == "Big.Auto.Show.S01E01.1080p.WEB-DL-GRP", "One too large for the limit is left for the episode alone: " +
+                string.Join(" | ", grabs.Select(grab => grab.RawTitle)) + " / " + string.Join(" | ",
+                (await database.AutomationTargets.AsNoTracking().Where(value => value.EntryId == ids["bigAuto"]).ToListAsync()).Select(row => $"{row.LastOutcome}")));
+            (await database.Entries.SingleAsync(value => value.Id == ids["bigAuto"])).Monitored = false;
+            foreach (var row in await database.AutomationTargets.Where(value => value.EntryId == ids["bigAuto"]).ToListAsync()) row.NextSearchAt = packNow.AddDays(365);
             await database.SaveChangesAsync();
         }
 

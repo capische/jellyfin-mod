@@ -580,9 +580,15 @@ public sealed class AutomationRunner(
             (!phone || PhoneCopies.Fits(candidate.Parsed.Resolution))).ToArray();
         HashSet<Guid> Fills(ReleaseCandidate candidate) =>
             ReleaseTargets.Holds(packTarget, candidate.Parsed).Select(episode => episode.Id).Where(missing.Contains).ToHashSet();
-        var best = !over ? null : eligible.FirstOrDefault(candidate => candidate.Parsed.SeasonPack &&
+        // One that brings more than may ever run at once would be put off for good: a smaller one, or the episodes one at a time, are taken instead.
+        var limit = Math.Max(0, settings.MaxConcurrentImports);
+        bool Suits(ReleaseCandidate candidate) => Fills(candidate).Count is var count && count >= PackMinimumMissing && count <= limit;
+        // One that numbers every episode is the whole season, which is not out while it airs.
+        bool Whole(ReleaseCandidate candidate) => (candidate.Parsed.PackEpisodes ?? candidate.Parsed.EpisodeNumbers) is { } numbers &&
+            seasonEpisodes.All(value => numbers.Contains(value.EpisodeNumber));
+        var best = !over ? null : eligible.FirstOrDefault(candidate => candidate.Parsed.SeasonPack && Suits(candidate) &&
             (candidate.Parsed.PackEpisodes is not { Count: > 0 } || ReleaseTargets.Holds(packTarget, candidate.Parsed).Count == packTarget.Covered.Count));
-        best ??= eligible.Where(candidate => (!candidate.Parsed.SeasonPack || candidate.Parsed.PackEpisodes is { Count: > 0 }) && Fills(candidate).Count >= PackMinimumMissing)
+        best ??= eligible.Where(candidate => (!candidate.Parsed.SeasonPack || candidate.Parsed.PackEpisodes is { Count: > 0 }) && Suits(candidate) && (over || !Whole(candidate)))
             .OrderByDescending(candidate => Fills(candidate).Count).FirstOrDefault();
         if (best is null)
         {
@@ -593,7 +599,6 @@ public sealed class AutomationRunner(
         }
 
         var filled = Fills(best);
-        var wantedCount = filled.Count;
         GrabOperation grab;
         using (var scope = scopes.CreateScope())
         {
@@ -603,9 +608,14 @@ public sealed class AutomationRunner(
                     GrabService.AutomationUserId,
                     new GrabRequest(snapshot.SearchId, best.ReleaseId, $"auto-{run.Id:N}-pack-{entry.Id:N}-{season}{(phone ? "-phones" : "")}", true,
                         null, phone ? GrabModes.Add : GrabModes.Fill),
-                    (current, episode) => current.Monitored && (episode is null || Wanted(episode)), cancellationToken,
-                    async token => await OpenImportsAsync(token).ConfigureAwait(false) + wantedCount > Math.Max(0, settings.MaxConcurrentImports)
-                        ? "too_many_open_imports" : null).ConfigureAwait(false);
+                    (current, episode) => current.Monitored && (episode is null || filled.Contains(episode.Id) && Wanted(episode) && Aired(episode)), cancellationToken,
+                    async token =>
+                    {
+                        // What is missing now, after the search and the torrent's download.
+                        var still = (await database.Episodes.AsNoTracking().Where(value => filled.Contains(value.Id)).ToListAsync(token).ConfigureAwait(false)).Count(Wanted);
+                        return still < PackMinimumMissing ? "nothing_to_fill"
+                            : await OpenImportsAsync(token).ConfigureAwait(false) + still > limit ? "too_many_open_imports" : null;
+                    }).ConfigureAwait(false);
                 grab = operation;
                 if (created) createdGrab = operation;
             }
