@@ -16,6 +16,19 @@ public sealed record DiskSpaceDto(
     [property: JsonPropertyName("libraries")] IReadOnlyList<string> Libraries,
     [property: JsonPropertyName("downloads")] bool Downloads);
 
+/// <summary>One disk that holds movie or TV libraries, for the profile menu's gauge.</summary>
+/// <param name="Mount">Where it is mounted, as Jellyfin sees it.</param>
+/// <param name="TotalBytes">The disk's size.</param>
+/// <param name="FreeBytes">What Jellyfin's user may still write.</param>
+/// <param name="Low">Whether less is free than automation keeps.</param>
+/// <param name="Libraries">The names of the movie and TV libraries with a folder on it.</param>
+public sealed record LibraryDiskDto(
+    [property: JsonPropertyName("mount")] string Mount,
+    [property: JsonPropertyName("totalBytes")] long TotalBytes,
+    [property: JsonPropertyName("freeBytes")] long FreeBytes,
+    [property: JsonPropertyName("low")] bool Low,
+    [property: JsonPropertyName("libraries")] IReadOnlyList<string> Libraries);
+
 /// <summary>One library file of a row of the Free Up Space page.</summary>
 /// <param name="BindingId">The version's binding.</param>
 /// <param name="Confirm">Names what the page shows of it, for <c>POST /Entries/{id}/Versions/Delete</c>: this very file, whether it is the last

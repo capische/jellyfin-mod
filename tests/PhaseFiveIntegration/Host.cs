@@ -750,6 +750,7 @@ internal sealed class PluginHost : IAsyncDisposable
             provider.GetRequiredService<ILogger<TransmissionSeedClient>>(), provider.GetRequiredService<AcquisitionSecretStore>()));
         builder.Services.AddTransient<RetentionPreviewService>();
         builder.Services.AddTransient<DiskSpaceReader>();
+        builder.Services.AddTransient<DiskSpaceTitles>();
         builder.Services.AddTransient<RetentionLiveCheck>();
         builder.Services.AddTransient<RetentionExecutor>();
         builder.Services.AddTransient<JellyfinMod.Services.Placeholders.PlaceholderService>();

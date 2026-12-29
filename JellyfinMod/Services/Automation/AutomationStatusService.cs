@@ -83,6 +83,10 @@ public sealed class AutomationStatusService(
         return reasons;
     }
 
+    /// <summary>The free space automation keeps on a disk of this size.</summary>
+    internal static ulong FloorOf(AcquisitionSettings settings, ulong total) => Math.Max((ulong)Math.Max(0, settings.FreeSpaceFloorBytes),
+        (ulong)(total * (Math.Clamp(settings.FreeSpaceFloorPercent, 0, 100) / 100.0)));
+
     /// <summary>The library mount with the least room above its floor.</summary>
     private (ulong? Free, ulong? Floor) TightestFreeSpace(AcquisitionSettings settings)
     {
@@ -95,8 +99,7 @@ public sealed class AutomationStatusService(
                 foreach (var location in folder.Locations ?? [])
                 {
                     if (!files.TryGetFreeSpace(location, out var free, out var total)) continue;
-                    var floor = Math.Max((ulong)Math.Max(0, settings.FreeSpaceFloorBytes),
-                        (ulong)(total * (Math.Clamp(settings.FreeSpaceFloorPercent, 0, 100) / 100.0)));
+                    var floor = FloorOf(settings, total);
                     if (tightest.Free is null || (long)free - (long)floor < (long)tightest.Free.Value - (long)tightest.Floor!.Value)
                         tightest = (free, floor);
                 }

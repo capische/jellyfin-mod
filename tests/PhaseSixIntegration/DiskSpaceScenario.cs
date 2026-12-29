@@ -29,6 +29,12 @@ internal sealed class DiskSpaceScenario(World world, PluginHost host, HttpClient
         await HiddenEpisodeAsync();
         await HiddenCopyAsync();
         await WatchedOnlyAsync();
+        // The profile menu's gauges: each library disk once, for administrators only.
+        var disks = JsonDocument.Parse(await admin.GetStringAsync("/JellyfinMod/DiskSpace")).RootElement.EnumerateArray().ToArray();
+        Check(disks.Length > 0 && disks.All(disk => disk.GetProperty("totalBytes").GetInt64() >= disk.GetProperty("freeBytes").GetInt64() &&
+                world.Movies.Location.StartsWith(disk.GetProperty("mount").GetString()!, StringComparison.Ordinal) && disk.GetProperty("libraries").GetArrayLength() > 0),
+            "Each library disk is listed with its mount: " + string.Join(' ', disks));
+        using (var refused = await host.Client(world.Ordinary, false).GetAsync("/JellyfinMod/DiskSpace")) Check((int)refused.StatusCode == 403, $"Not for others: {(int)refused.StatusCode}");
         await FiguresAsync();
         Console.WriteLine("PASS: disk space: a replaced file, late playback, a writable quarantine, a failed native cleanup and a hidden episode keep their files; " +
             "Remove Watched Episodes takes only what its user has watched and nobody is in the middle of, asked again right before each file goes; " +

@@ -49,6 +49,30 @@ public sealed class DiskSpaceReader(ModDbContext database, ILibraryManager libra
                 .ToArray(), known >= 0));
     }
 
+    /// <summary>Every disk that holds a movie or TV library, once each, in the libraries' order.</summary>
+    public async Task<IReadOnlyList<LibraryDiskDto>> DisksAsync(CancellationToken cancellationToken)
+    {
+        var settings = await AcquisitionConfiguration.GetSettingsAsync(database, cancellationToken).ConfigureAwait(false);
+        var folders = new List<(string Library, string Location, string Device, ulong Free, ulong Total)>();
+        foreach (var folder in library.GetVirtualFolders() ?? [])
+        {
+            if (folder.CollectionType is not (CollectionTypeOptions.movies or CollectionTypeOptions.tvshows)) continue;
+            foreach (var location in folder.Locations ?? [])
+                if (files.TryGetDirectoryDevice(location, out _, out var device) && files.TryGetFreeSpace(location, out var free, out var total))
+                    folders.Add((folder.Name, location, device, free, total));
+        }
+
+        return folders.GroupBy(folder => folder.Device).Select(disk =>
+        {
+            var one = disk.First();
+            // The highest folder still on the same disk is where it is mounted.
+            var mount = Path.GetFullPath(one.Location);
+            while (Path.GetDirectoryName(mount) is { } parent && files.TryGetDirectoryDevice(parent, out _, out var above) && above == one.Device) mount = parent;
+            return new LibraryDiskDto(mount, (long)one.Total, (long)one.Free, one.Free < Automation.AutomationStatusService.FloorOf(settings, one.Total),
+                disk.Select(folder => folder.Library).Distinct(StringComparer.Ordinal).ToArray());
+        }).ToArray();
+    }
+
     /// <summary>
     /// What the queue still has to fetch, each grab once: the rest of its torrent by the latest client read (none is made here), or its
     /// size less what its import last saw while no read says how large the torrent is (a grab just accepted, a magnet without its
