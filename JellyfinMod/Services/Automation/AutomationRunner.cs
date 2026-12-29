@@ -343,8 +343,8 @@ public sealed class AutomationRunner(
                 kind: allBroken ? AutomationDecisionKinds.Skipped : AutomationDecisionKinds.BudgetExhausted);
         }
 
-        // Automation prefers packs: a missing episode of a fully aired season with at least two monitored episodes missing
-        // searches that season's pack first, once per run; with no eligible pack, the episode is searched alone as before.
+        // Automation prefers packs: a missing episode of a season with at least two monitored episodes missing searches that season's packs
+        // first, once per run; with none eligible, the episode is searched alone as before.
         if (!target.IsUpgrade && target.Episode is { } wanted && packsTried.Add((target.Entry.Id, wanted.SeasonNumber)) &&
             await TryPackAsync(run, target, row, settings, wanted.SeasonNumber, queries, cancellationToken).ConfigureAwait(false) is { } packOutcome)
             return packOutcome;
@@ -492,14 +492,14 @@ public sealed class AutomationRunner(
     }
 
     /// <summary>
-    /// The minimum number of monitored missing episodes for which a fully aired season is searched as a pack first (season and
-    /// series packs, 2026-10-08, proposed default).
+    /// The minimum number of monitored missing episodes for which a season is searched as a pack first, and which a part of it must fill (season
+    /// and series packs, 2026-10-08, proposed default; partial packs, the user, 2026-12-28).
     /// </summary>
     public const int PackMinimumMissing = 2;
 
     /// <summary>
-    /// Searches and grabs a season pack in <c>fill</c> mode for a season that qualifies: every episode of it has aired and at
-    /// least <see cref="PackMinimumMissing"/> monitored episodes are missing. Returns the outcome when the pack was grabbed or
+    /// Searches and grabs a season pack in <c>fill</c> mode for a season with at least <see cref="PackMinimumMissing"/> aired monitored episodes
+    /// missing: a whole one once every episode has aired, else the part that fills the most of them, and the rest is searched one at a time. Returns the outcome when the pack was grabbed or
     /// the grab refused, or null to search the episode alone. The same profile, identity, score and seeder rules apply; one
     /// pack counts as one grab against the daily budget and as its claimed episodes against the open-import limit.
     /// </summary>
@@ -536,10 +536,10 @@ public sealed class AutomationRunner(
                 ? phoneWanted.Contains(value.Id) && value.State == FileState.OnDisk
                 : value.Monitored && value.State != FileState.OnDisk && (value.State != FileState.Reclaimed || settings.ReacquireReclaimed)) &&
             !taken.Contains(GrabService.TargetKey(entry.Id, value.Id) + suffix);
-        if (season <= 0 || seasonEpisodes.Length == 0 ||
-            seasonEpisodes.Any(value => value.AirDate is not { } aired || aired.AddMinutes(Math.Max(0, settings.NewEpisodeDelayMinutes)) > now) ||
-            seasonEpisodes.Count(Wanted) < PackMinimumMissing)
-            return null;
+        bool Aired(Episode value) => value.AirDate is { } aired && aired.AddMinutes(Math.Max(0, settings.NewEpisodeDelayMinutes)) <= now;
+        var missing = seasonEpisodes.Where(value => Wanted(value) && Aired(value)).Select(value => value.Id).ToHashSet();
+        if (season <= 0 || missing.Count < PackMinimumMissing) return null;
+        var over = seasonEpisodes.All(Aired);
         if (await database.GrabOperations.AnyAsync(grab => grab.ActiveTarget == GrabService.PackKey(entry.Id, season), cancellationToken)
                 .ConfigureAwait(false))
             return null;
@@ -570,16 +570,20 @@ public sealed class AutomationRunner(
         var titleMatchIndexers = await database.AcquisitionIndexers.AsNoTracking()
             .Where(indexer => indexer.AutomateTitleMatches).Select(indexer => indexer.Id)
             .ToArrayAsync(cancellationToken).ConfigureAwait(false);
-        // Automation takes a whole-season pack only: a run of episodes that a season search lists as a partial pack is picked by
-        // hand (Get a Release, 2026-12-13); taking one automatically is the default-off "Prefer season packs" switch's question.
-        // A tracker's season title that numbers fewer episodes than the season has aired is a partial pack too (Astra review, finding 12).
-        var best = snapshot.Candidates.FirstOrDefault(candidate => candidate.Evaluation.Eligible && candidate.Parsed.SeasonPack &&
-            (candidate.Parsed.PackEpisodes is not { Count: > 0 } || ReleaseTargets.Holds(packTarget, candidate.Parsed).Count == packTarget.Covered.Count) &&
+        // The whole season first. Else a part of it, which names its episodes: a run such as S01E01-E05, or a tracker's season title that numbers fewer
+        // than have aired (Astra review, finding 12); the one that fills the most, the better ranked of two alike (the user, 2026-12-28: "partial packs too").
+        var eligible = snapshot.Candidates.Where(candidate => candidate.Evaluation.Eligible &&
             (candidate.Evaluation.Identity == "verified" ||
              candidate.Evaluation.Identity == "title" && titleMatchIndexers.Contains(candidate.IndexerId)) &&
             (target.Profile.MinimumAutoScore is not { } score || candidate.Evaluation.Score >= score) &&
             (target.Profile.MinimumSeeders is not { } seeders || (candidate.Seeders ?? 0) >= seeders) &&
-            (!phone || PhoneCopies.Fits(candidate.Parsed.Resolution)));
+            (!phone || PhoneCopies.Fits(candidate.Parsed.Resolution))).ToArray();
+        HashSet<Guid> Fills(ReleaseCandidate candidate) =>
+            ReleaseTargets.Holds(packTarget, candidate.Parsed).Select(episode => episode.Id).Where(missing.Contains).ToHashSet();
+        var best = !over ? null : eligible.FirstOrDefault(candidate => candidate.Parsed.SeasonPack &&
+            (candidate.Parsed.PackEpisodes is not { Count: > 0 } || ReleaseTargets.Holds(packTarget, candidate.Parsed).Count == packTarget.Covered.Count));
+        best ??= eligible.Where(candidate => (!candidate.Parsed.SeasonPack || candidate.Parsed.PackEpisodes is { Count: > 0 }) && Fills(candidate).Count >= PackMinimumMissing)
+            .OrderByDescending(candidate => Fills(candidate).Count).FirstOrDefault();
         if (best is null)
         {
             // The episode's own search follows and records the step's one decision.
@@ -588,7 +592,8 @@ public sealed class AutomationRunner(
             return null;
         }
 
-        var wantedCount = seasonEpisodes.Count(Wanted);
+        var filled = Fills(best);
+        var wantedCount = filled.Count;
         GrabOperation grab;
         using (var scope = scopes.CreateScope())
         {
@@ -615,11 +620,16 @@ public sealed class AutomationRunner(
             }
         }
 
-        row.LastGrabId = grab.Id;
-        row.LastAutoGrabAt = now;
         row.LastSearchedAt = now;
         row.ConsecutiveEmpty = 0;
-        row.NextSearchAt = now + FirstBackoff;
+        if (target.Episode is { } own && filled.Contains(own.Id))
+        {
+            row.LastGrabId = grab.Id;
+            row.LastAutoGrabAt = now;
+            row.NextSearchAt = now + FirstBackoff;
+        }
+        // The part does not hold this one: the next run searches it.
+        else row.NextSearchAt = now;
         run.Grabbed++;
         row.LastOutcome = AutomationReasons.Grabbed;
         Record(run, target, AutomationDecisionKinds.Grabbed, AutomationReasons.Grabbed,
