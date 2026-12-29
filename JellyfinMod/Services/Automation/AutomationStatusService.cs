@@ -66,7 +66,7 @@ public sealed class AutomationStatusService(
     public async Task<QueueAutomationDto> BannerAsync(CancellationToken cancellationToken)
     {
         var status = await StatusAsync(cancellationToken).ConfigureAwait(false);
-        return new QueueAutomationDto(status.Enabled, status.PausedReasons);
+        return new QueueAutomationDto(status.Enabled, status.PausedReasons, status.Budgets.FreeFloorBytes);
     }
 
     private static List<string> PausedReasons(AcquisitionSettings settings, int grabsToday, int openImports, ulong? free, ulong? floor,

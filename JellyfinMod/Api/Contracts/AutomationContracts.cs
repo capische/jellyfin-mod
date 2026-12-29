@@ -49,7 +49,8 @@ public sealed record AutomationStatusDto(
 /// <summary>A compact automation state for the queue banner; readable by whoever may read the queue.</summary>
 public sealed record QueueAutomationDto(
     [property: JsonPropertyName("enabled")] bool Enabled,
-    [property: JsonPropertyName("pausedReasons")] IReadOnlyList<string> PausedReasons);
+    [property: JsonPropertyName("pausedReasons")] IReadOnlyList<string> PausedReasons,
+    [property: JsonPropertyName("freeFloorBytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? FreeFloorBytes);
 
 /// <summary>One automation decision.</summary>
 public sealed record AutomationDecisionDto(
