@@ -70,7 +70,13 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         // Whether an episode is watched is asked of every copy of it, on any disk and hidden ones too; only yes or no of it is ever said.
         var episodesHere = held.Where(file => file.Bound.Season is not null).Select(file => file.Bound.Target).ToHashSet();
         var everyCopy = bound.Where(file => episodesHere.Contains(file.Target)).ToLookup(file => file.Target);
-        var asked = ids.Concat(everyCopy.SelectMany(copy => copy).Select(file => file.ItemId)).Distinct().ToArray();
+        // With the item the episode itself names and the season's files of several episodes, as the removal's own rule counts them.
+        var several = bound.Where(file => file.Season is not null && liveCheck.HoldsSeveralEpisodes(file.ItemId, file.Path)).ToLookup(file => (file.EntryId, file.Season));
+        var asked = ids.Concat(everyCopy.SelectMany(copy => copy).SelectMany(file => new[] { file.ItemId, file.EpisodeItemId ?? file.ItemId }))
+            .Concat(several.SelectMany(file => file).Select(file => file.ItemId)).Distinct().ToArray();
+        var standsFor = (await database.Episodes.AsNoTracking().Where(episode => episode.JellyfinItemId != null && ids.Contains(episode.JellyfinItemId.Value))
+            .Select(episode => new { episode.Id, ItemId = episode.JellyfinItemId!.Value }).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .ToLookup(episode => episode.ItemId, episode => episode.Id);
         var disputed = (await database.EpisodeConflicts.AsNoTracking().Where(conflict => conflict.State == EpisodeConflictStates.Open)
             .Select(conflict => conflict.JellyfinItemId).ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
         await using var native = await jellyfin.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -99,26 +105,30 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
         {
             var row = await RowAsync(group.Key, group.ToArray(), false).ConfigureAwait(false);
             // What to remove to go on watching a season (ip.48): a part of it, judged as the removal of that part alone.
-            rows.Add(await WatchedAsync(group.ToArray()).ConfigureAwait(false) is { Length: > 0 } seen
+            rows.Add(Watched(group.ToArray()) is { Length: > 0 } seen
                 ? row with { Watched = await RowAsync(group.Key, seen, true).ConfigureAwait(false) } : row);
         }
 
-        // The files of the episodes this user has watched and nobody is in the middle of, by the very rule their removal is held to
-        // (RetentionLiveCheck.IsWatchedAsync), which is asked only for what the one read above does not rule out. None for a movie, nor when it is
-        // all that Remove takes.
-        async Task<Held[]> WatchedAsync(Held[] group)
+        // The files of the episodes this user has watched and nobody is in the middle of or plays now: the rule their removal is held to
+        // (RetentionLiveCheck.IsWatchedAsync, asked again right before each goes), answered here from what was read above, since that one reads every
+        // stored item anew (37 ms a file on the Pi). None for a movie, nor when it is all that Remove takes.
+        Held[] Watched(Held[] group)
         {
             if (group[0].Bound.Season is null) return [];
             bool Known(Bound file) => !file.Unverified && !disputed.Contains(file.ItemId);
-            var done = group.Select(file => file.Bound.Target).Distinct().Where(episode =>
-                everyCopy[episode].Where(Known).Any(copy => plays[copy.ItemId].Any(play => play.UserId == user.Id && play.Played)) &&
-                !everyCopy[episode].Any(copy => plays[copy.ItemId].Any(play => play.PlaybackPositionTicks > 0))).ToHashSet();
+            bool Seen(IGrouping<Guid, Held> episode)
+            {
+                var all = everyCopy[episode.Key].ToArray();
+                var used = all.SelectMany(copy => new[] { copy.ItemId, copy.EpisodeItemId ?? copy.ItemId })
+                    .Concat(several[(all[0].EntryId, all[0].Season)].Where(file => liveCheck.MayHold(file.ItemId, file.Path, all[0].Episode)).Select(file => file.ItemId)).ToHashSet();
+                return all.Where(Known).Any(copy => plays[copy.ItemId].Any(play => play.UserId == user.Id && play.Played)) &&
+                    !used.Any(item => plays[item].Any(play => play.PlaybackPositionTicks > 0)) && liveCheck.IsPlaying(used) == false;
+            }
+
+            var done = group.GroupBy(file => file.Bound.Target).Where(Seen).Select(episode => episode.Key).ToHashSet();
             var seen = group.Where(file => !file.Kept && done.Contains(file.Bound.Target) && Known(file.Bound) &&
-                !liveCheck.HoldsSeveralEpisodes(file.Bound.ItemId, file.Bound.Path)).ToArray();
-            var may = new List<Held>();
-            foreach (var file in seen)
-                if (await liveCheck.IsWatchedAsync(user, file.Bound.BindingId, cancellationToken).ConfigureAwait(false)) may.Add(file);
-            return may.Count == group.Count(file => !file.Kept) ? [] : [.. may];
+                standsFor[file.Bound.ItemId].All(episode => episode == file.Bound.Target) && !several[(file.Bound.EntryId, file.Bound.Season)].Contains(file.Bound)).ToArray();
+            return seen.Length == group.Count(file => !file.Kept) ? [] : seen;
         }
 
         async Task<DiskSpaceTitleDto> RowAsync((Guid EntryId, int? Season) key, Held[] group, bool watched)

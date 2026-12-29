@@ -255,7 +255,7 @@ public sealed class RetentionLiveCheck(
     }
 
     /// <summary>Returns whether any session plays one of the items, or null when sessions cannot be read.</summary>
-    private bool? IsPlaying(IReadOnlyCollection<Guid> itemIds)
+    internal bool? IsPlaying(IReadOnlyCollection<Guid> itemIds)
     {
         try
         {
@@ -292,20 +292,20 @@ public sealed class RetentionLiveCheck(
         bool Known(EpisodeBinding copy) => !copy.IdentityUnverified && !disputed.Contains(copy.JellyfinItemId);
         if (!Known(file) || HoldsSeveralEpisodes(library, file.JellyfinItemId, file.MediaPath)) return false;
         // The episode's own item can be one that no binding of it names: another episode's file that holds this one too.
-        var own = await database.Episodes.AsNoTracking().Where(episode => episode.Id == file.EpisodeId).Select(episode => episode.JellyfinItemId)
-            .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        var own = await database.Episodes.AsNoTracking().Where(episode => episode.Id == file.EpisodeId).Select(episode => new { episode.JellyfinItemId, episode.EpisodeNumber })
+            .SingleAsync(cancellationToken).ConfigureAwait(false);
         // And this file's item can stand for another episode, which then has no other file.
         if (await database.Episodes.AsNoTracking().AnyAsync(episode => episode.JellyfinItemId == file.JellyfinItemId && episode.Id != file.EpisodeId,
                 cancellationToken).ConfigureAwait(false))
             return false;
-        if (own is { } item) ids.Add(item);
+        if (own.JellyfinItemId is { } item) ids.Add(item);
         // A file of the season that holds several episodes can hold this one as well: somebody's place in it is a place in this episode too.
         foreach (var other in await database.EpisodeBindings.AsNoTracking()
                      .Where(value => database.Episodes.Any(episode => episode.Id == value.EpisodeId && database.Episodes.Any(this_ => this_.Id == file.EpisodeId &&
                          this_.EntryId == episode.EntryId && this_.SeasonNumber == episode.SeasonNumber)))
                      .Select(value => new { value.JellyfinItemId, value.MediaPath }).ToListAsync(cancellationToken).ConfigureAwait(false))
             if (!ids.Contains(other.JellyfinItemId) && HoldsSeveralEpisodes(library, other.JellyfinItemId, other.MediaPath) &&
-                await MayHoldAsync(other.JellyfinItemId, other.MediaPath, file.EpisodeId, cancellationToken).ConfigureAwait(false))
+                MayHold(other.JellyfinItemId, other.MediaPath, own.EpisodeNumber))
                 ids.Add(other.JellyfinItemId);
         if (IsPlaying(ids) != false) return false;
 
@@ -339,10 +339,8 @@ public sealed class RetentionLiveCheck(
     /// <summary>The last episode a file holds when it holds several; null when it holds one or nothing says.</summary>
     internal int? LastEpisode(Guid itemId, string? path) => EpisodesIn(itemId, path) is { } numbers ? numbers.Max() : null;
 
-    // Whether this file of several episodes holds that one; when nothing says which it holds, it may.
-    private async Task<bool> MayHoldAsync(Guid itemId, string? path, Guid episodeId, CancellationToken cancellationToken) =>
-        EpisodesIn(itemId, path) is not { } numbers || numbers.Contains(await database.Episodes.AsNoTracking().Where(episode => episode.Id == episodeId)
-            .Select(episode => episode.EpisodeNumber).SingleAsync(cancellationToken).ConfigureAwait(false));
+    /// <summary>Whether this file of several episodes holds that one; when nothing says which it holds, it may.</summary>
+    internal bool MayHold(Guid itemId, string? path, int episode) => EpisodesIn(itemId, path) is not { } numbers || numbers.Contains(episode);
 
     // The episodes a file of several holds, by Jellyfin's numbers and by its name, which can say it where Jellyfin does not (S01E01- S01E02 (2)).
     private HashSet<int>? EpisodesIn(Guid itemId, string? path)
