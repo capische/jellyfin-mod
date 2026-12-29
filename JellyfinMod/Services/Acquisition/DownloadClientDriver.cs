@@ -60,7 +60,8 @@ public sealed record ClientTorrentStatus(
     int BandwidthPriority = 0,
     int? QueuePosition = null,
     string? IncompleteDirectory = null,
-    bool RenamePartialFiles = false)
+    bool RenamePartialFiles = false,
+    long? PieceSize = null)
 {
     /// <summary>
     /// Every client path a file's data can have now: the download directory or the client's incomplete directory, under its own
@@ -151,6 +152,12 @@ public interface IDownloadClientDriver
     /// <param name="cancellationToken">The cancellation token.</param>
     Task SetDownloadOrderAsync(DownloadClientConnection connection, string infoHash, IReadOnlyCollection<int> highFiles,
         IReadOnlyCollection<int> normalFiles, int? bandwidthPriority, bool moveTop, CancellationToken cancellationToken);
+
+    /// <summary>Has the client no longer want these files of a torrent (indexes in its order; never an empty list). Callers prove ownership first.</summary>
+    Task LeaveOutAsync(DownloadClientConnection connection, string infoHash, IReadOnlyCollection<int> fileIndexes, CancellationToken cancellationToken);
+
+    /// <summary>Has the client check a torrent's data, so that it offers nobody what is not there any more.</summary>
+    Task RecheckAsync(DownloadClientConnection connection, string infoHash, CancellationToken cancellationToken);
 
     /// <summary>Removes one torrent, with its data when asked. Callers prove ownership first.</summary>
     Task RemoveAsync(DownloadClientConnection connection, string infoHash, bool deleteData, CancellationToken cancellationToken);

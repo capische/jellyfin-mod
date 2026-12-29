@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using JellyfinMod.Data;
 using JellyfinMod.Services;
+using JellyfinMod.Services.Import;
 using Microsoft.EntityFrameworkCore;
 
 /// <summary>
@@ -306,7 +307,7 @@ internal static partial class Phase5
         world.Native.Undeletable.Add(held.Binding.JellyfinItemId);
         (status, body) = await DeleteMovieAsync(held, true);
         world.Native.Undeletable.Remove(held.Binding.JellyfinItemId);
-        Assert(status == 409 && Reason(body) == "reclaimed_native_cleanup_failed" && Reason(body, "seedingReason") == "library_file_waits" &&
+        Assert(status == 409 && Reason(body) == "reclaimed_native_cleanup_failed" && Reason(body, "seedingReason") == "library_readwaits" &&
             transmission.Torrents.ContainsKey(held.Hash) && File.Exists(held.Import.SourceLocalPath), $"A file that waits in the quarantine keeps its torrent: {status} {body}");
 
         // ---------------- A season whose episodes each came from their own torrent stops at one that plays: the ones before it ended.
@@ -359,20 +360,21 @@ internal static partial class Phase5
             transmission.Torrents.ContainsKey(singles[2].Hash) && File.Exists(singles[2].Import.SourceLocalPath) && File.Exists(singles[2].Binding.MediaPath),
             $"Each finished episode's torrent goes, and the one that plays seeds on: {status} {body}");
 
-        // Remove Watched Episodes takes the library file alone, even when the torrent holds nothing else and its end was asked for (Astra reviews of
-        // ip.48 and ip.50: what else a torrent holds, nobody was asked about).
+        // Remove Watched Episodes ends a torrent that holds nothing else (user, 2026-12-28), as confirmed.
         await using (var database = new ModDbContext(dbPath))
             await database.EpisodeBindings.Where(value => value.Id == singles[2].Binding.Id).ExecuteUpdateAsync(set => set.SetProperty(value => value.IdentityUnverified, false));
         var seenKey = (world.Admin.Id, singles[2].Binding.JellyfinItemId);
         world.Native.UserData[seenKey] = new MediaBrowser.Controller.Entities.UserItemData { Key = singles[2].Binding.JellyfinItemId.ToString("N"), Played = true };
         watchedOnly = true;
-        (status, body) = await DeleteAsync(ids["seedSingles"], true, true, (singles[2].Binding.Id, singles[2].Binding.MediaPath, singles[2].Binding.FileFingerprint, null));
+        (status, body) = await DeleteAsync(ids["seedSingles"], true, true, (singles[2].Binding.Id, singles[2].Binding.MediaPath, singles[2].Binding.FileFingerprint,
+            Torrent("before", singles[2].Import.SourceLocalPath)));
         watchedOnly = false;
         world.Native.UserData.TryRemove(seenKey, out _);
-        Assert(status == 200 && !File.Exists(singles[2].Binding.MediaPath) && transmission.Torrents.ContainsKey(singles[2].Hash) && File.Exists(singles[2].Import.SourceLocalPath) &&
-            body.GetProperty("seedingBytesReleased").GetInt64() == 0, $"The watched part leaves its torrent seeding: {status} {body}");
+        Assert(status == 200 && !File.Exists(singles[2].Binding.MediaPath) && !transmission.Torrents.ContainsKey(singles[2].Hash) && !File.Exists(singles[2].Import.SourceLocalPath) &&
+            body.GetProperty("seedingBytesReleased").GetInt64() == Size, $"The watched episode's own torrent goes with it: {status} {body}");
 
         await ConfirmedRemovalAsync();
+        await WatchedPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, inspector, host);
         await SeedingPackAsync(tick, admin, world, dbPath, ids, torznab, transmission, DeleteAsync, data => Torrent("before", data), QueueRemoveAsync, QueueRowAsync);
         SeedingRemovalPassed();
         return;
@@ -641,6 +643,180 @@ internal static partial class Phase5
     {
         Console.WriteLine("PASS: seeding does not keep an administrator from removing: the torrent and its copy go with the library files, only when confirmed, " +
             "ours, reachable, linked nowhere else and used by nothing that stays; the Queue deletes a seeding row the library has nothing of (ds.t31)");
+    }
+
+    /// <summary>Remove Watched Episodes of a pack that seeds on (user, 2026-12-28): their copies are left out of the torrent and emptied, never the others'.</summary>
+    private static async Task WatchedPackAsync(Func<Task> tick, HttpClient admin, World world, string dbPath, Dictionary<string, Guid> ids, TorznabBoundary torznab,
+        TransmissionBoundary transmission, UnixFileInspector inspector, PluginHost host)
+    {
+        const string Release = "Watched.Show.S01.1080p.WEB-DL-GRP";
+        await using (var database = new ModDbContext(dbPath))
+        {
+            AddEntry(database, ids, "watchedShow", "series", 254, "Watched Show", 2023, null, 354, world.Tv.Id);
+            for (var number = 1; number <= 4; number++)
+                database.Episodes.Add(new Episode { EntryId = ids["watchedShow"], TmdbId = 25400 + number, SeasonNumber = 1, EpisodeNumber = number, Title = "Episode " + number,
+                    RuntimeMinutes = 45, AirDate = new DateTime(2023, 1, number, 0, 0, 0, DateTimeKind.Utc) });
+            await database.SaveChangesAsync();
+        }
+
+        var pack = TorrentFixture.Multi(Release, [.. Enumerable.Range(1, 4).Select(number => ($"Watched.Show.S01E0{number}.1080p.WEB-DL-GRP.mkv", Size))]);
+        torznab.Torrents["watchedShow"] = pack.Bytes;
+        transmission.Register(pack);
+        lock (torznab.TvItems)
+            torznab.TvItems.Add(new(Release, "guid-watchedShow", torznab.Download("watchedShow"), pack.Files.Sum(file => file.Length), 25, new() { ["tvdbid"] = "354", ["season"] = "1" }));
+        var search = Json.Parse(await admin.GetStringAsync($"/JellyfinMod/Releases?entryId={ids["watchedShow"]}&scope=season&seasonNumber=1"));
+        var candidate = search.GetProperty("candidates").EnumerateArray().Single(value => value.GetProperty("rawTitle").GetString() == Release);
+        var grabId = (await ReadAsync(await admin.PostAsJsonAsync("/JellyfinMod/Releases/Grab", new
+        {
+            searchId = search.GetProperty("searchId").AsGuid(), releaseId = candidate.GetProperty("releaseId").GetString(), idempotencyKey = "p5-" + Guid.NewGuid().ToString("N"), mode = "fill"
+        }), 202, "Administrator grabs the season")).GetProperty("id").AsGuid();
+        await WaitAsync(async () => transmission.Torrents.ContainsKey(pack.InfoHash) ? true : await Task.FromResult((bool?)null), "The client has the season");
+        transmission.Progress(pack.InfoHash, 1.0);
+        var imports = await WaitAsync(async () =>
+        {
+            await tick();
+            await using var database = new ModDbContext(dbPath);
+            var children = await database.ImportOperations.AsNoTracking().Where(value => value.GrabId == grabId).ToListAsync();
+            return children.Count == 4 && children.All(child => child.State == ImportStates.Completed) ? children : null;
+        }, "The season is imported");
+        EpisodeBinding[] files;
+        var bindingIds = imports.Select(import => import.BindingId!.Value).ToArray();
+        await using (var database = new ModDbContext(dbPath))
+        {
+            await database.EpisodeBindings.Where(value => bindingIds.Contains(value.Id)).ExecuteUpdateAsync(set => set.SetProperty(value => value.IdentityUnverified, false));
+            files = await database.EpisodeBindings.AsNoTracking().Where(value => bindingIds.Contains(value.Id)).OrderBy(value => value.MediaPath).ToArrayAsync();
+        }
+
+        var copies = files.Select(file => imports.Single(import => import.BindingId == file.Id).SourceLocalPath!).ToArray();
+        var before = copies.Select(File.ReadAllBytes).ToArray();
+        foreach (var file in files) world.Native.UserData[(world.Admin.Id, file.JellyfinItemId)] = new MediaBrowser.Controller.Entities.UserItemData { Key = file.Id.ToString("N"), Played = true };
+        static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        string Trim(string path) => inspector.TryInspect(path, out var copy) ? Hash("trim\n" + copy.CanonicalPath + "\0" + copy.PhysicalIdentity + "\0" + copy.ContentStamp) : "none";
+        async Task<(int Status, JsonElement Body)> RemoveAsync(bool trims, params int[] which)
+        {
+            using var response = await admin.PostAsJsonAsync($"/JellyfinMod/Entries/{ids["watchedShow"]}/Versions/Delete", new
+            {
+                watchedOnly = true,
+                files = which.Select(index => new
+                {
+                    bindingId = files[index].Id, trims,
+                    confirm = Hash(files[index].MediaPath + "\0" + files[index].FileFingerprint + "\0" + files[index].EpisodeId.ToString("N")) + ".more." + (trims ? Trim(copies[index]) : "")
+                })
+            });
+            return ((int)response.StatusCode, Json.Parse(await response.Content.ReadAsStringAsync()));
+        }
+
+        string? Why(JsonElement body, string name = "reason") => body.GetProperty(name).GetString();
+        bool Same(int index) => File.ReadAllBytes(copies[index]).SequenceEqual(before[index]);
+
+        // The file itself: what it has under another name stays, and one that was written since is not replaced.
+        var (one, two) = (Path.Combine(world.Folder, "thin-one.bin"), Path.Combine(world.Folder, "thin-two.bin"));
+        File.WriteAllBytes(one, before[0]);
+        using (var link = Process.Start("ln", [one, two])!) await link.WaitForExitAsync();
+        Assert(inspector.TryInspect(one, out var seen) && inspector.Thin(seen, 100, 50) is { Freed: 0 } thinned && File.ReadAllBytes(two).SequenceEqual(before[0]) &&
+            inspector.TryInspect(one, out var replaced) && replaced.PhysicalIdentity == thinned.Identity && File.ReadAllBytes(one) is var thin && thin.Length == before[0].Length &&
+            thin.Take(100).SequenceEqual(before[0].Take(100)) && thin.TakeLast(50).SequenceEqual(before[0].TakeLast(50)) && thin.Skip(100).SkipLast(50).All(value => value == 0),
+            "A file is emptied under this name only");
+        Assert(inspector.Thin(seen, 100, 50) is null && File.ReadAllBytes(two).SequenceEqual(before[0]) && Directory.GetFiles(world.Folder, ".jellyfinmod-*").Length == 0, "Another file in its place is left alone, and nothing is left over");
+        File.Delete(one);
+        File.Delete(two);
+
+        // The first two copies changed names outside the client: which place in the torrent is whose is not known any more.
+        void Swap()
+        {
+            File.Move(copies[0], copies[0] + ".swap");
+            File.Move(copies[1], copies[0]);
+            File.Move(copies[0] + ".swap", copies[1]);
+        }
+
+        Swap();
+        var (swapped, why) = await RemoveAsync(true, 0);
+        Swap();
+        Assert(swapped == 409 && Why(why) == "seeding_copy_stays" && File.Exists(files[0].MediaPath) && Same(0) && Same(1), $"Files that changed places are not emptied: {swapped} {why}");
+
+        // Another torrent reaches the same file through a folder that is a link, and expects another size of it.
+        var held = transmission.Torrents[pack.InfoHash];
+        var linked = transmission.Local(held.DownloadDir) + "-watched";
+        Directory.CreateSymbolicLink(linked, transmission.Local(held.DownloadDir));
+        var cross = new string('d', 40);
+        transmission.Torrents[cross] = new HeldTorrent { Hash = cross, Name = held.Name, DownloadDir = held.DownloadDir + "-watched", Labels = [],
+            Files = [new HeldFile { Name = held.Files[0].Name, Length = Size + 5, Completed = 10 }] };
+        var (crossed, reason) = await RemoveAsync(true, 0);
+        transmission.Torrents.TryRemove(cross, out _);
+        Directory.Delete(linked);
+        Assert(crossed == 409 && Why(reason) == "seeding_copy_stays" && Same(0), $"A file another torrent downloads into is not emptied: {crossed} {reason}");
+
+        // A torrent with a file nobody asked about, never imported and half there, does not count as the watched episodes' own.
+        var extra = Path.Combine(Path.GetDirectoryName(copies[0])!, "Watched.Show.S01E05.mkv");
+        File.WriteAllText(extra, "half an episode");
+        held.Files.Add(new HeldFile { Name = Path.GetDirectoryName(held.Files[0].Name) + "/Watched.Show.S01E05.mkv", Length = 500, Completed = 15, Wanted = false });
+        var snapshots = files.Select(file => inspector.TryInspect(file.MediaPath!, out var read) ? read : throw new InvalidOperationException("No library file")).ToArray();
+        async Task<SeedingTorrent> JudgeAsync() => (await host.Service<DownloadRemoval>().JudgeAsync(world.Admin, snapshots, TimeSpan.Zero, true, CancellationToken.None)).Single();
+        var partly = await JudgeAsync();
+        held.Files.RemoveAt(held.Files.Count - 1);
+        File.Delete(extra);
+        var wholly = await JudgeAsync();
+        Assert(partly is { Verdict: SeedingTorrent.Ends, Whole: false } && wholly is { Verdict: SeedingTorrent.Ends, Whole: true }, $"Only what is all of it is whole: {partly.Verdict} {partly.Whole} {wholly.Verdict} {wholly.Whole}");
+
+        // Another name of the copy, made before the press or while the library file goes: that copy is not touched.
+        var third = Path.Combine(world.Folder, "watched-third-name.mkv");
+        async Task LinkAsync()
+        {
+            using var link = Process.Start("ln", [copies[0], third])!;
+            await link.WaitForExitAsync();
+        }
+
+        await LinkAsync();
+        var (status, body) = await RemoveAsync(true, 0);
+        Assert(status == 409 && Why(body) == "seeding_copy_stays" && File.Exists(files[0].MediaPath) && Same(0), $"A copy with another name is not emptied, and nothing goes: {status} {body}");
+        File.Delete(third);
+        transmission.AfterGet = _ => File.Exists(files[0].MediaPath) || File.Exists(third) ? Task.CompletedTask : LinkAsync();
+        (status, body) = await RemoveAsync(true, 0);
+        transmission.AfterGet = null;
+        Assert(status == 200 && !File.Exists(files[0].MediaPath) && Same(0) && Why(body, "seedingReason") == "copy_not_emptied" && body.GetProperty("seedingBytesReleased").GetInt64() == 0,
+            $"One linked while the library file went keeps its bytes under both names: {status} {body}");
+        File.Delete(third);
+
+        // The client refuses to leave the file out: it would download it again, so it is not emptied.
+        transmission.RefuseUnwanted = true;
+        (status, body) = await RemoveAsync(true, 1);
+        transmission.RefuseUnwanted = false;
+        Assert(status == 200 && Same(1) && Why(body, "seedingReason") == "client_unreachable" && transmission.Torrents[pack.InfoHash].Files.All(file => file.Wanted), $"Not left out, not emptied: {status} {body}");
+
+        // The client is not there to check the torrent once the third is emptied: that is owed, and the next tick has it done.
+        transmission.RefuseVerify = true;
+        // The third episode: left out, emptied but for what it shares with its neighbours' pieces, then checked; its release ends and the rest seeds on.
+        (status, body) = await RemoveAsync(true, 2);
+        const long Piece = TransmissionBoundary.PieceSize;
+        var (offset, now) = (held.Files.Take(held.Files.FindIndex(file => file.Name.Contains("S01E03", StringComparison.Ordinal))).Sum(file => file.Length), File.ReadAllBytes(copies[2]));
+        var (head, tail) = ((int)((Piece - offset % Piece) % Piece), (int)((offset + Size) % Piece));
+        Assert(status == 200 && Why(body, "seedingReason") == "recheck_failed" && body.GetProperty("seedingBytesReleased").GetInt64() is > 0 and var freed && freed < Size,
+            $"What the disk got back is said: {status} {body}");
+        Assert(now.Length == Size && now.Take(head).SequenceEqual(before[2].Take(head)) && now.TakeLast(tail).SequenceEqual(before[2].TakeLast(tail)) &&
+            now.Skip(head).Take((int)Size - head - tail).All(value => value == 0) && Same(0) && Same(1) && Same(3) && File.Exists(files[3].MediaPath),
+            $"Only its own bytes are gone, {head} and {tail} shared ones stay, and no other file changed");
+        Assert(held.Files.Where(file => !file.Wanted).Select(file => file.Name).Single().Contains("S01E03", StringComparison.Ordinal) &&
+            transmission.Writes.Where(write => write.Arguments["ids"]!.AsArray().Any(id => id!.GetValue<string>() == pack.InfoHash)).TakeLast(2).Select(write => write.Method).SequenceEqual(["torrent-set", "torrent-verify"]),
+            "It alone is left out, before the client is asked to check the torrent");
+        await using (var database = new ModDbContext(dbPath))
+            Assert(await database.SeedReleaseOperations.CountAsync(seed => seed.GrabId == grabId && seed.Reason == SeedReleaseReasons.Emptying && SeedReleaseStates.Open.Contains(seed.State)) == 1,
+                "The check is owed");
+        transmission.RefuseVerify = false;
+        await tick();
+        Assert(held.Files.Single(file => !file.Wanted).Completed == 1, "The next tick has the client check it");
+        await using (var database = new ModDbContext(dbPath))
+        {
+            var seeds = await database.SeedReleaseOperations.AsNoTracking().Where(seed => seed.GrabId == grabId).ToListAsync();
+            Assert(seeds.Where(seed => seed.Reason == SeedReleaseReasons.Emptied).Select(seed => seed.EpisodeId).SequenceEqual([files[2].EpisodeId]) &&
+                seeds.Count(seed => SeedReleaseStates.Open.Contains(seed.State)) == 3, "Its release ended, the others' did not");
+        }
+
+        // Without the word a page from before this sends nothing of it, and the copy stays.
+        (status, body) = await RemoveAsync(false, 3);
+        Assert(status == 200 && Same(3) && held.Files.Count(file => !file.Wanted) == 1, $"Not confirmed, its copy seeds on: {status} {body}");
+        foreach (var file in files) world.Native.UserData.TryRemove((world.Admin.Id, file.JellyfinItemId), out _);
+        using var row = await admin.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/JellyfinMod/Queue/{imports[0].Id}") { Content = JsonContent.Create(new { removeFromClient = true, deleteFiles = true }) });
+        Assert(row.IsSuccessStatusCode && !copies.Any(File.Exists), "The Queue deletes what is left of it, the emptied file too: " + await row.Content.ReadAsStringAsync());
     }
 
     /// <summary>A season pack: whole, with a file that stays, with one still to import, and shared with another title.</summary>

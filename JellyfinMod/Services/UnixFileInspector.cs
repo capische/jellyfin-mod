@@ -55,6 +55,142 @@ public sealed partial class UnixFileInspector
         }
     }
 
+    private const string ThinPrefix = ".jellyfinmod-";
+    private const int RenameExchange = 2;
+
+    // O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC.
+    private static int CreateFlags => MarkedFileFlags | 0x40 | 0x80 | 0x2;
+
+    /// <summary>
+    /// Puts a file of the same name and size in a file's place that holds only its first <paramref name="head"/> and last <paramref name="tail"/> bytes and
+    /// reads as zeros between them, taking no space there, and removes the file itself. Like any delete here it takes one name away: the bytes
+    /// stay under every other the file has, or gets meanwhile. The two change places in one step, and only while the file is the very one expected; another that
+    /// took its name is put back.
+    /// </summary>
+    /// <returns>The bytes the disk got back and the identity of the file there now, or null when nothing was changed.</returns>
+    public (long Freed, string Identity)? Thin(UnixFileSnapshot expected, long head, long tail)
+    {
+        var size = checked((long)expected.LogicalBytes);
+        if (!OperatingSystem.IsLinux() || head < 0 || tail < 0 || head + tail >= size || Path.GetDirectoryName(expected.CanonicalPath) is not { } folder) return null;
+        var name = Path.GetFileName(expected.CanonicalPath);
+        var made = ThinPrefix + Guid.NewGuid().ToString("N");
+        var directory = NativeMethods.Open(folder, DirectoryFlags, 0);
+        if (directory < 0) return null;
+        var buffer = Marshal.AllocHGlobal(256);
+        var discard = false;
+        try
+        {
+            bool Read(int from, string path) => NativeMethods.Statx(from, path, path.Length == 0 ? AtEmptyPath : AtSymlinkNoFollow, StatxBasicStats | StatxBirthTime, buffer) == 0 &&
+                (unchecked((uint)Marshal.ReadInt32(buffer, 0)) & StatxBasicStats) == StatxBasicStats;
+            bool Expected() => (unchecked((ushort)Marshal.ReadInt16(buffer, 28)) & 0xF000) == 0x8000 && Marshal.ReadInt64(buffer, 40) == size &&
+                string.Equals(Identity(buffer), expected.PhysicalIdentity, StringComparison.Ordinal) &&
+                string.Equals(ContentStamp(buffer), expected.ContentStamp, StringComparison.Ordinal);
+            var descriptor = NativeMethods.OpenAt(directory, name, MarkedFileFlags, 0);
+            if (descriptor < 0) return null;
+            using var source = new Microsoft.Win32.SafeHandles.SafeFileHandle(descriptor, true);
+            if (!Read(descriptor, string.Empty) || !Expected()) return null;
+            var created = NativeMethods.OpenAt(directory, made, CreateFlags, unchecked((uint)Marshal.ReadInt16(buffer, 28)) & 0x1FF);
+            if (created < 0) return null;
+            discard = true;
+            long kept;
+            string identity;
+            using (var thin = new Microsoft.Win32.SafeHandles.SafeFileHandle(created, true))
+            {
+                RandomAccess.SetLength(thin, size);
+                if (!CopyRange(source, thin, 0, head) || !CopyRange(source, thin, size - tail, tail)) return null;
+                RandomAccess.FlushToDisk(thin);
+                if (!Read(created, string.Empty)) return null;
+                (kept, identity) = (Marshal.ReadInt64(buffer, 48) * 512, Identity(buffer));
+            }
+
+            if (NativeMethods.RenameAt2(directory, made, directory, name, RenameExchange) != 0) return null;
+            // The file is under the made name now. Anything else took its name at the last moment, or was written: that goes back.
+            discard = false;
+            if (!Read(directory, made) || !Expected())
+            {
+                discard = NativeMethods.RenameAt2(directory, made, directory, name, RenameExchange) == 0;
+                return null;
+            }
+
+            var (blocks, names) = (Marshal.ReadInt64(buffer, 48) * 512, unchecked((uint)Marshal.ReadInt32(buffer, 16)));
+            return NativeMethods.UnlinkAt(directory, made, 0) == 0 && names == 1 ? (Math.Max(0, blocks - kept), identity) : (0, identity);
+        }
+        catch (IOException)
+        {
+            // The disk is full, or cannot be read: the new file goes again.
+            return null;
+        }
+        finally
+        {
+            if (discard) _ = NativeMethods.UnlinkAt(directory, made, 0);
+            Marshal.FreeHGlobal(buffer);
+            _ = NativeMethods.Close(directory);
+        }
+    }
+
+    private static bool CopyRange(Microsoft.Win32.SafeHandles.SafeFileHandle from, Microsoft.Win32.SafeHandles.SafeFileHandle to, long offset, long length)
+    {
+        var chunk = new byte[1 << 20];
+        for (var end = offset + length; offset < end;)
+        {
+            var read = RandomAccess.Read(from, chunk.AsSpan(0, (int)Math.Min(chunk.Length, end - offset)), offset);
+            if (read == 0) return false;
+            RandomAccess.Write(to, chunk.AsSpan(0, read), offset);
+            offset += read;
+        }
+
+        return true;
+    }
+
+    /// <summary>Whether <see cref="Thin"/> would work for this file: tried on a file of its own beside it, which is removed again.</summary>
+    public bool CanThin(string file)
+    {
+        if (!OperatingSystem.IsLinux() || NativeMethods.Access(file, 4) != 0 || Path.GetDirectoryName(file) is not { } folder) return false;
+        var path = Path.Combine(folder, ThinPrefix + Guid.NewGuid().ToString("N"));
+        try
+        {
+            File.WriteAllBytes(path, Enumerable.Repeat((byte)1, 1 << 20).ToArray());
+            return TryInspect(path, out var probe) && Thin(probe, 1, 1) is not null && AllocatedBytes(path) < 1 << 20;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            RemoveThinLeftovers(folder);
+        }
+    }
+
+    /// <summary>The space a file takes on the disk, less than its size when a part of it is empty; null when it cannot be read.</summary>
+    public long? AllocatedBytes(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return null;
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            return NativeMethods.Statx(AtFileDescriptorCurrentWorkingDirectory, path, AtSymlinkNoFollow, StatxBasicStats, buffer) == 0 ? Marshal.ReadInt64(buffer, 48) * 512 : null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    /// <summary>Removes what an interrupted <see cref="Thin"/> left in a folder: the new file, or the one it replaced. Called while none runs.</summary>
+    public void RemoveThinLeftovers(string folder)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(folder, ThinPrefix + "*"))
+                if (Guid.TryParseExact(Path.GetFileName(file)[ThinPrefix.Length..], "N", out _)) File.Delete(file);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Asked again with the next one.
+        }
+    }
+
     /// <summary>
     /// Reads the canonical path and filesystem device of an existing directory with <c>statx</c>, so acquisition can
     /// prove that downloads and the library share one filesystem before any import relies on hardlinks

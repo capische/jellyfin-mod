@@ -39,8 +39,10 @@ public sealed record LibraryDiskDto(
 /// <param name="Kept">Whether an administrator's Keep refuses its removal.</param>
 /// <param name="Seeding">What removing the row does to the torrent that still seeds this file: <c>ends</c> (it is deleted with its copy),
 /// <c>kept</c> (a kept file of the row uses it, so the whole torrent stays), <c>used</c> (the library uses another file of it, or waits for
-/// one), <c>stays</c> (it may not be deleted); null when no torrent seeds it.</param>
+/// one), <c>stays</c> (it may not be deleted), <c>trims</c> (of a watched episode: its copy is emptied and the torrent seeds the rest on); null when no
+/// torrent seeds it.</param>
 /// <param name="LastEpisode">The number of the last episode in a file that holds several; null for one.</param>
+/// <param name="SharedBytes">With <c>trims</c>, what its copy keeps: the bytes in its neighbours' pieces.</param>
 public sealed record DiskSpaceFileDto(
     [property: JsonPropertyName("bindingId")] Guid BindingId,
     [property: JsonPropertyName("confirm")] string Confirm,
@@ -49,7 +51,8 @@ public sealed record DiskSpaceFileDto(
     [property: JsonPropertyName("linked")] bool Linked,
     [property: JsonPropertyName("kept")] bool Kept,
     [property: JsonPropertyName("seeding"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Seeding,
-    [property: JsonPropertyName("lastEpisode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? LastEpisode = null)
+    [property: JsonPropertyName("lastEpisode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? LastEpisode = null,
+    [property: JsonPropertyName("sharedBytes")] long SharedBytes = 0)
 {
     /// <summary>The <c>seeding</c> of a file whose torrent a kept file of the row holds.</summary>
     public const string SeedingKept = "kept";

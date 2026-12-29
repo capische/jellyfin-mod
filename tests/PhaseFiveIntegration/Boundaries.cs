@@ -248,6 +248,11 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
     /// <summary>Whether each torrent-remove asked the client to delete the torrent's data.</summary>
     public ConcurrentQueue<bool> RemoveDeletedData { get; } = new();
     public bool Offline { get; set; }
+    /// <summary>Whether leaving files out of a torrent is refused.</summary>
+    public bool RefuseUnwanted { get; set; }
+    /// <summary>Whether checking a torrent's data is refused.</summary>
+    public bool RefuseVerify { get; set; }
+    public const int PieceSize = 65536;
     public Uri Endpoint { get; private set; } = null!;
     /// <summary>Every torrent-set and queue-move-top as sent: the method and its arguments, for the download order.</summary>
     public ConcurrentQueue<(string Method, JsonObject Arguments)> Writes { get; } = new();
@@ -447,9 +452,18 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
                 break;
             case "torrent-set":
                 Writes.Enqueue((method, (JsonObject)arguments.DeepClone()));
+                if (arguments["files-unwanted"] is not null && RefuseUnwanted)
+                {
+                    await context.Response.WriteAsJsonAsync(new { result = "refused by the test", arguments = new { } });
+                    return;
+                }
+
                 foreach (var id in arguments["ids"]!.AsArray().Select(value => value!.GetValue<string>()))
                     if (Torrents.TryGetValue(id.ToLowerInvariant(), out var torrent))
                     {
+                        if (arguments["files-unwanted"] is JsonArray unwanted)
+                            foreach (var fileIndex in unwanted.Count == 0 ? Enumerable.Range(0, torrent.Files.Count) : unwanted.Select(value => value!.GetValue<int>()))
+                                torrent.Files[fileIndex].Wanted = false;
                         if (arguments["seedRatioMode"] is { } ratio) torrent.SeedRatioMode = ratio.GetValue<int>();
                         if (arguments["seedIdleMode"] is { } idle) torrent.SeedIdleMode = idle.GetValue<int>();
                         if (arguments["bandwidthPriority"] is { } bandwidth) torrent.BandwidthPriority = bandwidth.GetValue<int>();
@@ -461,6 +475,20 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
                                     torrent.Files[fileIndex].Priority = priority;
                     }
 
+                result = [];
+                break;
+            case "torrent-verify":
+                Writes.Enqueue((method, (JsonObject)arguments.DeepClone()));
+                if (RefuseVerify)
+                {
+                    await context.Response.WriteAsJsonAsync(new { result = "refused by the test", arguments = new { } });
+                    return;
+                }
+
+                // What the client finds of a file that was emptied: the pieces it shares alone.
+                foreach (var id in arguments["ids"]!.AsArray().Select(value => value!.GetValue<string>()))
+                    if (Torrents.TryGetValue(id.ToLowerInvariant(), out var checkedTorrent))
+                        foreach (var file in checkedTorrent.Files.Where(file => !file.Wanted)) file.Completed = 1;
                 result = [];
                 break;
             case "queue-move-top":
@@ -532,6 +560,8 @@ internal sealed class TransmissionBoundary : IAsyncDisposable
         var complete = !metadataPending && left == 0;
         return new JsonObject
         {
+            ["pieceSize"] = TransmissionBoundary.PieceSize, ["totalSize"] = torrent.Files.Sum(file => file.Length),
+            ["pieceCount"] = (torrent.Files.Sum(file => file.Length) + TransmissionBoundary.PieceSize - 1) / TransmissionBoundary.PieceSize,
             ["id"] = id, ["hashString"] = torrent.Hash, ["name"] = torrent.Name, ["downloadDir"] = torrent.DownloadDir,
             ["labels"] = new JsonArray(torrent.Labels.Select(label => (JsonNode)label).ToArray()),
             ["percentDone"] = size == 0 ? 0 : (double)(size - left) / size, ["sizeWhenDone"] = size, ["leftUntilDone"] = left,

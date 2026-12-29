@@ -27,8 +27,9 @@ public sealed record RemovalResult(ImportOperation? Operation, RemovalRefusal? R
 /// <param name="BeforeGoal">Whether its seeding goal is not met yet; null when the client did not answer.</param>
 /// <param name="Reachable">Whether the client could be asked.</param>
 /// <param name="Data">The torrent's checked files, which go with it.</param>
+/// <param name="Whole">Whether the files about to go are all it holds: every one the client wants or has whole.</param>
 public sealed record SeedingTorrent(Guid ImportId, string InfoHash, IReadOnlySet<string> Identities, string Verdict, bool? BeforeGoal, bool Reachable,
-    IReadOnlyList<VerifiedTorrentFile> Data)
+    IReadOnlyList<VerifiedTorrentFile> Data, bool Whole = false)
 {
     /// <summary>Nothing else uses it: it is deleted with its copy.</summary>
     public const string Ends = "ends";
@@ -38,7 +39,23 @@ public sealed record SeedingTorrent(Guid ImportId, string InfoHash, IReadOnlySet
 
     /// <summary>It is not JellyfinMod's to delete, or one of the checks refuses.</summary>
     public const string Stays = "stays";
+
+    /// <summary>Of a watched episode: its copy is emptied and left out of the torrent, which seeds its other files on (<see cref="SeedingTrim"/>).</summary>
+    public const string Trims = "trims";
 }
+
+/// <summary>
+/// One downloaded file whose library file goes while the library keeps others of its torrent (user, 2026-12-28): the client leaves it out, so it is
+/// not downloaded again, and its space is given back except for what it shares with its neighbours in the torrent's pieces.
+/// </summary>
+/// <param name="SeedId">Its seed release.</param>
+/// <param name="ClientId">The client.</param>
+/// <param name="InfoHash">The torrent.</param>
+/// <param name="Index">The file's place in the torrent.</param>
+/// <param name="File">The file as checked.</param>
+/// <param name="Head">The bytes at its start that lie in a piece of the file before it.</param>
+/// <param name="Tail">The bytes at its end that lie in a piece of the file after it.</param>
+public sealed record SeedingTrim(Guid SeedId, Guid ClientId, string InfoHash, int Index, VerifiedTorrentFile File, long Head, long Tail);
 
 /// <summary>
 /// Removes a download from the queue and, when asked, from the client with its data: the one place that decides whether a client may
@@ -69,12 +86,24 @@ public sealed class DownloadRemoval(
     /// <summary>The client no longer had the torrent, so nothing was deleted there.</summary>
     public const string TorrentGone = "torrent_gone";
 
+    /// <summary>The library file went and its copy in the download folder could not be emptied.</summary>
+    public const string CopyNotEmptied = "copy_not_emptied";
+
+    /// <summary>The copy was emptied and the client could not be asked to check the torrent; it is asked again until it answers.</summary>
+    public const string RecheckFailed = "recheck_failed";
+
     // Another client may have been pointed at the same files, whatever its records say of where they were, so while it has the torrent too
     // the files are not deleted (Codex review 2026-12-23, fifth round, P1 1).
     private const string OnAnotherClient = "Another download client has this torrent too, so its files cannot be deleted; remove it without deleting them.";
 
     // The clients' torrents as read for a list of titles, which asks for one title after another (this service lives for one request).
     private readonly Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?> listed = [];
+
+    // Where those torrents' files lie, for the same list.
+    private readonly Dictionary<string, (string Path, string Identity)?> places = new(StringComparer.Ordinal);
+
+    // And as read for one press of what is to be emptied.
+    private readonly Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?> pressed = [];
 
     // How long a client that confirmed a delete may still be deleting.
     private static readonly TimeSpan DeleteWait = TimeSpan.FromSeconds(10);
@@ -353,14 +382,19 @@ public sealed class DownloadRemoval(
                 if (!lists.TryGetValue(client.Id, out var all)) lists[client.Id] = all = await clientReader.ListAsync(client, cancellationToken).ConfigureAwait(false);
                 var mappings = await database.DownloadClientPathMappings.AsNoTracking().Where(mapping => mapping.DownloadClientId == client.Id)
                     .ToListAsync(cancellationToken).ConfigureAwait(false);
-                if (SharedWithAnother(torrent, client, mappings, data, all))
+                if (SharedWithAnother(torrent, client, mappings, data, all, freshness > TimeSpan.Zero ? places : null))
                 {
                     result.Add(Verdict(SeedingTorrent.Stays));
                     continue;
                 }
             }
 
-            result.Add(refusal is not null ? Verdict(SeedingTorrent.Stays) : Verdict(SeedingTorrent.Ends, BeforeGoal(torrent, held, settings), data: data));
+            // Every file of it that is on the disk is one of these, or one emptied before: anything else, an episode that was never imported or is half
+            // downloaded for one, would go with it. The removal compares the same files again (RemovalConfirmation.TorrentOf).
+            var emptied = await EmptiedAsync(seed.InfoHash).ConfigureAwait(false);
+            var whole = data.Count > 0 && data.All(file => going.Contains(file.PhysicalIdentity) || emptied.Contains(file.PhysicalIdentity));
+            result.Add(refusal is not null ? Verdict(SeedingTorrent.Stays)
+                : Verdict(SeedingTorrent.Ends, BeforeGoal(torrent, held, settings), data: data) with { Whole = whole });
         }
 
         // One walk of the library for all of them; which one it reaches is asked only when it reaches any.
@@ -383,8 +417,219 @@ public sealed class DownloadRemoval(
         if (result.Refusal is { } refusal) return (0, refusal.Code);
         if (result.Operation is null) return (0, DeleteNotAllowed);
         if (result.Deleted is not { } deleted) return (0, TorrentGone);
-        return (deleted.Where(file => files.Probe(file.Path) == PathPresence.Absent).DistinctBy(file => file.PhysicalIdentity).Sum(file => file.Size ?? 0),
+        // A copy that was emptied before gave its space back then.
+        var emptied = await EmptiedAsync(torrent.InfoHash).ConfigureAwait(false);
+        return (deleted.Where(file => files.Probe(file.Path) == PathPresence.Absent && !emptied.Contains(file.PhysicalIdentity)).DistinctBy(file => file.PhysicalIdentity).Sum(file => file.Size ?? 0),
             result.Left ? CopyLeft : null);
+    }
+
+    // The files of a torrent whose release ended because they were emptied, as they are now.
+    private async Task<HashSet<string>> EmptiedAsync(string infoHash) => (await database.SeedReleaseOperations.AsNoTracking()
+        .Where(seed => seed.InfoHash == infoHash && seed.Reason == SeedReleaseReasons.Emptied).Select(seed => seed.SeedingPhysicalIdentity)
+        .ToListAsync(CancellationToken.None).ConfigureAwait(false)).ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Which of these library files' copies in the download folder can be emptied while their torrents seed on, each checked by itself as a deleted
+    /// download is as a whole: a finished torrent of this plugin with no import open, one place for the file, outside every library, the very file that was
+    /// imported, still at its own place in the torrent, with no name but the library's, and no other torrent on it. With <paramref name="gone"/> the library files have been deleted, so not even
+    /// theirs. <paramref name="items"/> as for <see cref="JudgeAsync"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<SeedingTrim>> TrimsAsync(User user, IReadOnlyCollection<UnixFileSnapshot> leaving, TimeSpan freshness, bool items, bool gone,
+        CancellationToken cancellationToken)
+    {
+        var identities = leaving.Select(file => file.PhysicalIdentity).Distinct().ToArray();
+        var seeds = await database.SeedReleaseOperations.AsNoTracking()
+            .Where(seed => SeedReleaseStates.Open.Contains(seed.State) && identities.Contains(seed.SeedingPhysicalIdentity)).ToListAsync(cancellationToken).ConfigureAwait(false);
+        var result = new List<SeedingTrim>();
+        foreach (var group in seeds.GroupBy(seed => (seed.DownloadClientId, seed.InfoHash)))
+        {
+            var operation = await database.ImportOperations.AsNoTracking().SingleAsync(value => value.Id == group.First().ImportOperationId, cancellationToken).ConfigureAwait(false);
+            var grab = await database.GrabOperations.AsNoTracking().SingleOrDefaultAsync(value => value.Id == operation.GrabId, cancellationToken).ConfigureAwait(false);
+            var client = await database.AcquisitionDownloadClients.AsNoTracking().SingleOrDefaultAsync(value => value.Id == group.Key.DownloadClientId, cancellationToken)
+                .ConfigureAwait(false);
+            if (client is null || grab is null || !await VisibleAsync(user, operation, grab, cancellationToken).ConfigureAwait(false) ||
+                await ImportOpenAsync(operation, cancellationToken).ConfigureAwait(false) ||
+                (await OpenSeedsAsync(operation, cancellationToken).ConfigureAwait(false)).Any(seed => seed.DownloadClientId != client.Id || seed.State == SeedReleaseStates.Removing))
+                continue;
+            var snapshot = freshness > TimeSpan.Zero ? await imports.SnapshotAsync(client.Id, freshness, cancellationToken, operation.InfoHash).ConfigureAwait(false)
+                : await clientReader.ReadAsync(client, client.Id, [operation.InfoHash], cancellationToken).ConfigureAwait(false);
+            if (!snapshot.Reachable || snapshot.Find(operation.InfoHash) is not { Complete: true, PieceSize: { } piece } torrent ||
+                !torrent.Labels.Contains(GrabService.OwnerLabel(grab.Id), StringComparer.Ordinal))
+                continue;
+            var mappings = await database.DownloadClientPathMappings.AsNoTracking().Where(mapping => mapping.DownloadClientId == client.Id).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var places = new List<(int Index, long Offset, VerifiedTorrentFile File)>();
+            var (offset, known) = (0L, true);
+            for (var index = 0; index < torrent.Files.Count; offset += torrent.Files[index++].Length)
+            {
+                var paths = ImportPaths.ResolveTorrentData(torrent with { Files = [torrent.Files[index]] }, mappings, client, files, deleting: true);
+                if (paths is null || TorrentDataRemoval.Inspect(paths, files) is not { } found) known = false;
+                else places.AddRange(found.Select(file => (index, offset, file)));
+            }
+
+            // A file of it that cannot be looked at may be one of these under another name.
+            if (!known) continue;
+            if (!lists(freshness).TryGetValue(client.Id, out var all)) lists(freshness)[client.Id] = all = await clientReader.ListAsync(client, cancellationToken).ConfigureAwait(false);
+            var importIds = group.Select(seed => seed.ImportOperationId).ToArray();
+            var sources = await database.ImportOperations.AsNoTracking().Where(value => importIds.Contains(value.Id)).ToDictionaryAsync(value => value.Id, value => value.SourceClientPath, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var seed in group)
+            {
+                var names = leaving.Where(file => file.PhysicalIdentity == seed.SeedingPhysicalIdentity).Select(file => file.CanonicalPath).ToHashSet(StringComparer.Ordinal);
+                if (places.Where(place => place.File.PhysicalIdentity == seed.SeedingPhysicalIdentity).ToArray() is not [var place] ||
+                    seed.SourceLogicalBytes <= 0 || place.File.Size != seed.SourceLogicalBytes || torrent.Files[place.Index].Length != seed.SourceLogicalBytes ||
+                    // The place it was imported from, not one its file was moved to since (Astra review of ip.53, P1 3).
+                    sources[seed.ImportOperationId]?.EndsWith("/" + torrent.Files[place.Index].Name, StringComparison.Ordinal) != true || InsideLibrary(place.File.Path) ||
+                    group.Count(other => other.SeedingPhysicalIdentity == seed.SeedingPhysicalIdentity) != 1 ||
+                    !files.TryInspect(place.File.Path, out var current) || current.HardlinkCount > 1 + (gone ? 0 : names.Count) ||
+                    gone && files.Probe(seed.LibraryPath) != PathPresence.Absent ||
+                    items && LibraryExposure.ItemReaches(library, files, [place.File], names) ||
+                    SharedWithAnother(torrent with { Files = [torrent.Files[place.Index]] }, client, mappings, [place.File], all, freshness > TimeSpan.Zero ? this.places : null))
+                    continue;
+                var trim = new SeedingTrim(seed.Id, client.Id, seed.InfoHash, place.Index, place.File, (piece - place.Offset % piece) % piece,
+                    (place.Offset + seed.SourceLogicalBytes) % piece);
+                // One that lies within its neighbours' pieces has nothing of its own to give back.
+                if (trim.Head + trim.Tail < seed.SourceLogicalBytes) result.Add(trim);
+            }
+        }
+
+        return result;
+
+        Dictionary<Guid, IReadOnlyList<ClientTorrentStatus>?> lists(TimeSpan age) => age > TimeSpan.Zero ? listed : pressed;
+    }
+
+    /// <summary>
+    /// Empties the confirmed copies of library files that have just been deleted, one torrent after another: each checked again, left out of its torrent and
+    /// then emptied; at the end the client checks the torrent, so that it offers nobody what is gone. The release of an emptied file ends while the
+    /// torrent has others; the last ones stay in the Queue, which removes the torrent.
+    /// </summary>
+    /// <returns>The bytes the disk got back, and why something was not done or null.</returns>
+    public async Task<(long Released, string? Reason)> TrimAsync(User user, IReadOnlyCollection<UnixFileSnapshot> left, IReadOnlyCollection<SeedingTrim> confirmed)
+    {
+        // The library files are gone for good, so this is finished whether the caller waits or not.
+        await using var lease = await gate.AcquireAsync(CancellationToken.None).ConfigureAwait(false);
+        database.ChangeTracker.Clear();
+        pressed.Clear();
+        var now = await TrimsAsync(user, left, TimeSpan.Zero, true, true, CancellationToken.None).ConfigureAwait(false);
+        // One replaced, written or moved since it was shown stays.
+        var trims = now.Where(trim => confirmed.Any(shown => shown.SeedId == trim.SeedId && shown.Index == trim.Index &&
+            RemovalConfirmation.TrimOf(shown.File) == RemovalConfirmation.TrimOf(trim.File))).ToArray();
+        var (released, reason) = (0L, trims.Length == confirmed.Count ? null : CopyNotEmptied);
+        foreach (var group in trims.GroupBy(trim => (trim.ClientId, trim.InfoHash)))
+        {
+            var client = await database.AcquisitionDownloadClients.AsNoTracking().SingleAsync(value => value.Id == group.Key.ClientId, CancellationToken.None).ConfigureAwait(false);
+            var ids = group.Select(trim => trim.SeedId).ToArray();
+            var seeds = await database.SeedReleaseOperations.Where(seed => ids.Contains(seed.Id)).ToListAsync(CancellationToken.None).ConfigureAwait(false);
+            // Recorded before the first change, so a stop from here on is finished by the next tick (ResumeTrimsAsync).
+            foreach (var seed in seeds) seed.Reason = SeedReleaseReasons.Emptying;
+            await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+            var emptied = new List<SeedReleaseOperation>();
+            try
+            {
+                var driver = drivers.Get(client.Kind)!;
+                var connection = await configuration.ConnectAsync(client, CancellationToken.None).ConfigureAwait(false);
+                await driver.LeaveOutAsync(connection, group.Key.InfoHash, group.Select(trim => trim.Index).ToArray(), CancellationToken.None).ConfigureAwait(false);
+                foreach (var trim in group)
+                {
+                    if (!files.TryInspect(trim.File.Path, out var file) || file.PhysicalIdentity != trim.File.PhysicalIdentity || file.ContentStamp != trim.File.ContentStamp ||
+                        files.Thin(file, trim.Head, trim.Tail) is not { } thinned)
+                    {
+                        reason = CopyNotEmptied;
+                        continue;
+                    }
+
+                    released += thinned.Freed;
+                    var seed = seeds.Single(seed => seed.Id == trim.SeedId);
+                    // Another file now, which what is removed later must still know as this download's.
+                    seed.SeedingPhysicalIdentity = thinned.Identity;
+                    emptied.Add(seed);
+                    await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                if (emptied.Count > 0) await driver.RecheckAsync(connection, group.Key.InfoHash, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is DownloadClientRejectedException or DownloadClientUnavailableException or HttpRequestException or TaskCanceledException)
+            {
+                // Before anything was emptied nothing is owed; after it, the check is asked for again with every tick until the client answers.
+                reason = emptied.Count == 0 ? ImportReasons.ClientUnreachable : RecheckFailed;
+                if (emptied.Count > 0) continue;
+            }
+
+            await EndTrimmedAsync(group.Key.ClientId, group.Key.InfoHash, seeds, emptied).ConfigureAwait(false);
+        }
+
+        return (released, reason);
+    }
+
+    /// <summary>
+    /// Finishes what a stop, or a client that did not answer, left of <see cref="TrimAsync"/>: has the client check the torrent, and ends the releases of the
+    /// files that were emptied. Called under the import gate, before the releases are looked at.
+    /// </summary>
+    public async Task ResumeTrimsAsync(CancellationToken cancellationToken)
+    {
+        var owed = await database.SeedReleaseOperations.Where(seed => SeedReleaseStates.Open.Contains(seed.State) && seed.Reason == SeedReleaseReasons.Emptying)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var group in owed.GroupBy(seed => (seed.DownloadClientId, seed.InfoHash)))
+        {
+            var client = await database.AcquisitionDownloadClients.AsNoTracking().SingleOrDefaultAsync(value => value.Id == group.Key.DownloadClientId, cancellationToken).ConfigureAwait(false);
+            if (client is not null)
+            {
+                var snapshot = await clientReader.ReadAsync(client, client.Id, [group.Key.InfoHash], cancellationToken).ConfigureAwait(false);
+                if (!snapshot.Reachable) continue;
+                try
+                {
+                    if (snapshot.Find(group.Key.InfoHash) is not null)
+                        await drivers.Get(client.Kind)!.RecheckAsync(await configuration.ConnectAsync(client, cancellationToken).ConfigureAwait(false), group.Key.InfoHash, cancellationToken)
+                            .ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is DownloadClientRejectedException or DownloadClientUnavailableException or HttpRequestException or TaskCanceledException &&
+                    !cancellationToken.IsCancellationRequested)
+                {
+                    continue;
+                }
+            }
+
+            var emptied = new List<SeedReleaseOperation>();
+            foreach (var seed in group)
+            {
+                if (Path.GetDirectoryName(seed.SeedingPath) is { } folder) files.RemoveThinLeftovers(folder);
+                // The client may have given the unfinished file its partial name since. One that takes less than its size was emptied.
+                foreach (var path in new[] { seed.SeedingPath, seed.SeedingPath + ".part" })
+                    if (files.TryInspect(path, out var file) && (long)file.LogicalBytes == seed.SourceLogicalBytes && files.AllocatedBytes(path) < seed.SourceLogicalBytes)
+                    {
+                        seed.SeedingPhysicalIdentity = file.PhysicalIdentity;
+                        emptied.Add(seed);
+                        break;
+                    }
+            }
+
+            await EndTrimmedAsync(group.Key.DownloadClientId, group.Key.InfoHash, group.ToArray(), emptied).ConfigureAwait(false);
+        }
+    }
+
+    // Ends the releases of the emptied files and gives the others of these back to the seed release's own evaluation.
+    private async Task EndTrimmedAsync(Guid clientId, string infoHash, IReadOnlyCollection<SeedReleaseOperation> trimmed, IReadOnlyCollection<SeedReleaseOperation> emptied)
+    {
+        var now = time.GetUtcNow().UtcDateTime;
+        foreach (var seed in trimmed) seed.Reason = null;
+        var ids = emptied.Select(seed => seed.Id).ToArray();
+        // With no other file of it in the library the row stays, so that the Queue can remove what is left of the torrent.
+        if (emptied.Count > 0 && await database.SeedReleaseOperations.AnyAsync(seed => seed.InfoHash == infoHash && seed.DownloadClientId == clientId &&
+                SeedReleaseStates.Open.Contains(seed.State) && !ids.Contains(seed.Id), CancellationToken.None).ConfigureAwait(false))
+            foreach (var seed in emptied)
+            {
+                seed.State = SeedReleaseStates.Cancelled;
+                seed.Reason = SeedReleaseReasons.Emptied;
+                seed.CompletedAt = seed.UpdatedAt = now;
+            }
+
+        if (emptied.FirstOrDefault()?.EntryId is { } entryId && await database.Entries.AnyAsync(entry => entry.Id == entryId, CancellationToken.None).ConfigureAwait(false))
+            database.History.Add(new HistoryRecord
+            {
+                EntryId = entryId, EventType = "seeding_released", CreatedAt = now,
+                Summary = ImportService.Bound($"Emptied the downloaded copy of {emptied.Count} watched episode{(emptied.Count == 1 ? "" : "s")}; the rest of the torrent keeps seeding"),
+                Data = JsonSerializer.Serialize(new { infoHash, seedReleaseIds = ids, episodeIds = emptied.Select(seed => seed.EpisodeId).OfType<Guid>() })
+            });
+        await database.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -472,9 +717,10 @@ public sealed class DownloadRemoval(
     // Whether another of the client's torrents (`all`, null when they cannot be read) may keep its data in one of these files, under any name:
     // what cannot be told counts, but a place where nothing lies does not.
     private bool SharedWithAnother(ClientTorrentStatus torrent, AcquisitionDownloadClient client, IReadOnlyCollection<DownloadClientPathMapping> mappings,
-        IReadOnlyList<VerifiedTorrentFile> data, IReadOnlyList<ClientTorrentStatus>? all)
+        IReadOnlyList<VerifiedTorrentFile> data, IReadOnlyList<ClientTorrentStatus>? all, Dictionary<string, (string Path, string Identity)?>? seen = null)
     {
         if (all is null) return true;
+        var looked = seen ?? new Dictionary<string, (string Path, string Identity)?>(StringComparer.Ordinal);
         string? Local(string location) => ImportPaths.Normalize(location) is { } place ? ImportPaths.Map(place, mappings, client) : null;
         // The files as they are, and as the client names them where one lies: two torrents of one name can expect different sizes of it.
         var paths = data.Select(file => file.Path).Concat(torrent.Files.SelectMany(torrent.DataLocations).Select(Local).OfType<string>()
@@ -487,9 +733,6 @@ public sealed class DownloadRemoval(
                 foreach (var location in other.DataLocations(file))
                 {
                     var local = Local(location);
-                    if (local is not null && paths.Contains(local)) return true;
-                    // Only a file of the same size can be one of these under another name, so nothing else is looked at.
-                    if (!lengths.Contains(file.Length)) continue;
                     // At a place this server cannot see, one as large as the torrent's own main file may be that file; the small ones that many
                     // torrents share say nothing.
                     if (local is null)
@@ -498,10 +741,14 @@ public sealed class DownloadRemoval(
                         continue;
                     }
 
-                    if (files.Probe(local) == PathPresence.Absent && new FileInfo(local).LinkTarget is null) continue;
-                    if (!files.TryResolveForDeletion(local, out var resolved) || paths.Contains(resolved) ||
-                        !files.TryInspect(resolved, out var found) || identities.Contains(found.PhysicalIdentity))
-                        return true;
+                    if (paths.Contains(local)) return true;
+                    // What lies there now is asked whatever size the other expects of it: two names of one file can be meant to become different ones
+                    // (Astra review of ip.53, P1 4). Looked at once for a whole list of titles.
+                    if (!looked.TryGetValue(local, out var there))
+                        looked[local] = there = files.TryInspect(local, out var found) ? (found.CanonicalPath, found.PhysicalIdentity)
+                            : files.TryResolveForDeletion(local, out var resolved) && files.TryInspect(resolved, out found) ? (found.CanonicalPath, found.PhysicalIdentity)
+                            : files.Probe(local) == PathPresence.Absent && new FileInfo(local).LinkTarget is null ? (string.Empty, string.Empty) : null;
+                    if (there is { } place ? paths.Contains(place.Path) || identities.Contains(place.Identity) : lengths.Contains(file.Length)) return true;
                 }
 
         return false;

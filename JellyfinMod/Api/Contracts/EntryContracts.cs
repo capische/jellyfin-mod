@@ -300,7 +300,7 @@ public sealed record VersionRemoveResult([property: JsonPropertyName("bindingId"
 /// <summary>The files of one title to delete for good, as the Free Up Space page showed them.</summary>
 /// <param name="Files">The files, deleted in this order.</param>
 /// <param name="WatchedOnly">Remove Watched Episodes: each file goes only while its episode is one the caller has watched and nobody is in the
-/// middle of, and no torrent goes with it (ip.50). It must be said: a page from before this rule asks without it, and is refused.</param>
+/// middle of, and a torrent only when it holds nothing else (ip.53). It must be said: a page from before this rule asks without it, and is refused.</param>
 public sealed record VersionsDeleteRequest([property: JsonPropertyName("files")] IReadOnlyList<VersionToDelete>? Files,
     [property: JsonPropertyName("watchedOnly")] bool? WatchedOnly);
 
@@ -310,8 +310,11 @@ public sealed record VersionsDeleteRequest([property: JsonPropertyName("files")]
 /// another download than was shown is refused.</param>
 /// <param name="EndsSeeding">Whether the torrent that seeds it was confirmed to go with it (<c>seeding: "ends"</c>); without it the torrent
 /// and its copy are left alone.</param>
+/// <param name="Trims">Whether its copy in the download folder was confirmed to be emptied, its torrent seeding the rest on (<c>seeding: "trims"</c>);
+/// only with <c>watchedOnly</c>.</param>
 public sealed record VersionToDelete([property: JsonPropertyName("bindingId")] Guid BindingId,
-    [property: JsonPropertyName("confirm")] string? Confirmed, [property: JsonPropertyName("endsSeeding")] bool EndsSeeding = false);
+    [property: JsonPropertyName("confirm")] string? Confirmed, [property: JsonPropertyName("endsSeeding")] bool EndsSeeding = false,
+    [property: JsonPropertyName("trims")] bool Trims = false);
 
 /// <summary>What deleting a title's files did.</summary>
 /// <param name="Files">The files removed, in order; one with <c>deleted: false</c> waits in the quarantine.</param>

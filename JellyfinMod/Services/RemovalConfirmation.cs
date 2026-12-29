@@ -25,6 +25,9 @@ internal sealed record RemovalConfirmation(string File, bool LastCopy, string? T
     public static string TorrentOf(SeedingTorrent torrent) => Hash((torrent.BeforeGoal switch { true => "before", false => "met", null => "unknown" }) +
         string.Concat(torrent.Data.Select(file => "\n" + file.Path + "\0" + file.PhysicalIdentity + "\0" + file.ContentStamp).Order(StringComparer.Ordinal)));
 
+    /// <summary>The one downloaded file that is emptied while its torrent seeds on: where, which and with what content.</summary>
+    public static string TrimOf(VerifiedTorrentFile file) => Hash("trim\n" + file.Path + "\0" + file.PhysicalIdentity + "\0" + file.ContentStamp);
+
     /// <summary>What a request sent back, or null when it is none of these.</summary>
     public static RemovalConfirmation? Parse(string? value) => value?.Split('.') is [{ Length: > 0 } file, Last or More, var torrent] parts
         ? new(file, parts[1] == Last, torrent.Length == 0 ? null : torrent) : null;

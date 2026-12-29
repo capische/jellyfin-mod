@@ -401,6 +401,15 @@ public static class SeedReleaseReasons
     /// <summary>The download client could not be reached.</summary>
     public const string ClientUnreachable = "client_unreachable";
 
+    /// <summary>
+    /// Of an open release: its copy is being emptied, or was and the client has not checked the torrent since. Recorded before the first change, so that a stop in
+    /// between is finished by the next tick (Astra review of ip.53, P2 5).
+    /// </summary>
+    public const string Emptying = "seeding_copy_emptying";
+
+    /// <summary>An administrator removed the watched episode: its copy was emptied and left out of the torrent, which seeds the rest on.</summary>
+    public const string Emptied = "seeding_copy_emptied";
+
     /// <summary>The client removed the torrent but the seeding file is still on disk.</summary>
     public const string SeedingSurvived = "seeding_copy_survived";
 

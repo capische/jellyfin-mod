@@ -122,11 +122,28 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
         }
     }
 
+    /// <inheritdoc />
+    public async Task LeaveOutAsync(DownloadClientConnection connection, string infoHash, IReadOnlyCollection<int> fileIndexes, CancellationToken cancellationToken)
+    {
+        // Transmission reads an empty list as every file.
+        ArgumentOutOfRangeException.ThrowIfZero(fileIndexes.Count);
+        using var _ = await CallAsync(connection, "torrent-set",
+            new Dictionary<string, object> { ["ids"] = new[] { infoHash }, ["files-unwanted"] = fileIndexes.Order().ToArray() }, cancellationToken, definite: false).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task RecheckAsync(DownloadClientConnection connection, string infoHash, CancellationToken cancellationToken)
+    {
+        using var _ = await CallAsync(connection, "torrent-verify", new Dictionary<string, object> { ["ids"] = new[] { infoHash } }, cancellationToken,
+            definite: false).ConfigureAwait(false);
+    }
+
     private static readonly string[] StatusFields =
     [
         "hashString", "name", "downloadDir", "labels", "percentDone", "sizeWhenDone", "leftUntilDone", "rateDownload", "eta",
         "status", "isFinished", "uploadRatio", "secondsSeeding", "seedRatioMode", "seedRatioLimit", "seedIdleMode",
-        "seedIdleLimit", "error", "files", "fileStats", "bandwidthPriority", "queuePosition"
+        "seedIdleLimit", "error", "files", "fileStats", "bandwidthPriority", "queuePosition",
+        "pieceSize", "pieceCount", "totalSize"
     ];
 
     /// <inheritdoc />
@@ -222,7 +239,10 @@ public sealed class TransmissionDriver(IHttpClientFactory clients, ILogger<Trans
             session.IdleGoalMinutes(idleMode, ReadLong(torrent, "seedIdleLimit")) is { } idle ? idle * 60 : null,
             ReadLong(torrent, "error") is > 0, parsedFiles, (int)Math.Clamp(ReadLong(torrent, "bandwidthPriority") ?? 0, -1, 1),
             ReadLong(torrent, "queuePosition") is { } position ? (int)Math.Clamp(position, 0, int.MaxValue) : null,
-            session.IncompleteDirectory, session.RenamePartialFiles);
+            session.IncompleteDirectory, session.RenamePartialFiles,
+            // Files share the piece they meet in. Only a size that accounts for the listed files, end to end, says where the pieces begin.
+            ReadLong(torrent, "pieceSize") is > 0 and var piece && ReadLong(torrent, "totalSize") is > 0 and var total && parsedFiles.Sum(file => file.Length) == total &&
+                ReadLong(torrent, "pieceCount") == (total + piece - 1) / piece ? piece : null);
     }
 
     private static string StatusName(long? status) => status switch

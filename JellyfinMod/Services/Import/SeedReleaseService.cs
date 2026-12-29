@@ -96,7 +96,7 @@ public sealed class SeedReleaseService(
     {
         database.ChangeTracker.Clear();
         var seed = await database.SeedReleaseOperations.SingleAsync(value => value.Id == seedId, cancellationToken).ConfigureAwait(false);
-        if (!SeedReleaseStates.Open.Contains(seed.State) || !snapshot.Reachable) return;
+        if (!SeedReleaseStates.Open.Contains(seed.State) || !snapshot.Reachable || seed.Reason == SeedReleaseReasons.Emptying) return;
         var torrent = snapshot.Find(seed.InfoHash);
         if (seed.State == SeedReleaseStates.Removing)
         {
@@ -205,6 +205,8 @@ public sealed class SeedReleaseService(
         var siblings = await database.SeedReleaseOperations.Where(value => value.GrabId == seed.GrabId && value.Pack &&
                 SeedReleaseStates.Open.Contains(value.State))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
+        // One of them is being emptied (DownloadRemoval.TrimAsync): the torrent stays until that is finished.
+        if (siblings.Any(value => value.Reason == SeedReleaseReasons.Emptying)) return;
         var leader = siblings.OrderBy(value => value.PreparedAt).ThenBy(value => value.Id).First();
         if (leader.Id != seed.Id)
         {

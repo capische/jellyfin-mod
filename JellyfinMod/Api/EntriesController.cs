@@ -701,7 +701,8 @@ public sealed class EntriesController(
         if (!readiness.IsReady) return StatusCode(503);
         var user = access.GetUser(User);
         if (user is null) return Unauthorized();
-        if (request.WatchedOnly is not { } watchedOnly || request.Files is not { Count: > 0 } files || files.Any(file => string.IsNullOrEmpty(file?.Confirmed))) return BadRequest();
+        if (request.WatchedOnly is not { } watchedOnly || request.Files is not { Count: > 0 } files ||
+            files.Any(file => string.IsNullOrEmpty(file?.Confirmed) || file.Trims && (!watchedOnly || file.EndsSeeding))) return BadRequest();
         var entry = await database.Entries.AsNoTracking().SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken)
             .ConfigureAwait(false);
         if (entry is null || !access.CanManage(user, entry) || !access.CanRead(user, entry)) return NotFound();
@@ -716,9 +717,10 @@ public sealed class EntriesController(
             foreach (var file in files)
                 if (!await liveCheck.IsWatchedAsync(user, file.BindingId, cancellationToken).ConfigureAwait(false))
                     return Conflict(new VersionsDeleteResult([], RetentionExecutionReasons.ConfirmationChanged, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
-        // Watched episodes leave every torrent alone: what else is in it, nobody was asked about (Astra reviews of ip.48 and ip.50).
-        var (torrents, refusal) = watchedOnly ? ([], null)
-            : await TorrentsToEndAsync(user, entry, files, downloads, inspector, cancellationToken).ConfigureAwait(false);
+        var (torrents, refusal) = await TorrentsToEndAsync(user, entry, files, watchedOnly, downloads, inspector, cancellationToken).ConfigureAwait(false);
+        var trims = new Dictionary<Guid, (UnixFileSnapshot Library, SeedingTrim Trim)>();
+        if (refusal is null && files.Any(file => file.Trims))
+            (trims, refusal) = await CopiesToEmptyAsync(user, files.Where(file => file.Trims).ToArray(), downloads, inspector, cancellationToken).ConfigureAwait(false);
         if (refusal is not null)
             return Conflict(new VersionsDeleteResult([], refusal, 0, null, await ReadDiskAsync(disk).ConfigureAwait(false)));
         var results = await executor.DeleteVersionsAsync(id, files.Select(file => (file.BindingId, file.Confirmed!)).ToArray(), cancellationToken,
@@ -744,6 +746,15 @@ public sealed class EntriesController(
             seedingReason ??= ended.Reason;
         }
 
+        // One that waits in the quarantine is another name of its copy.
+        if (trims.Keys.Any(waiting.Contains)) seedingReason ??= DownloadRemoval.LibraryFileWaits;
+        if (trims.Where(trim => gone.Contains(trim.Key) && !waiting.Contains(trim.Key)).Select(trim => trim.Value).ToArray() is { Length: > 0 } emptying)
+        {
+            var emptied = await downloads.TrimAsync(user, emptying.Select(trim => trim.Library).ToArray(), emptying.Select(trim => trim.Trim).ToArray()).ConfigureAwait(false);
+            released += emptied.Released;
+            seedingReason ??= emptied.Reason;
+        }
+
         var answer = new VersionsDeleteResult(removed, results[^1].Reason is var reason && reason != RetentionExecutionReasons.Reclaimed ? reason : null,
             released, seedingReason, await ReadDiskAsync(disk).ConfigureAwait(false));
         return answer.Reason is null ? answer : Conflict(answer);
@@ -754,7 +765,7 @@ public sealed class EntriesController(
     /// removed. A torrent that was not confirmed is left alone.
     /// </summary>
     private async Task<(IReadOnlyList<(SeedingTorrent Torrent, IReadOnlyList<Guid> Bindings)> Torrents, string? Refusal)> TorrentsToEndAsync(
-        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, DownloadRemoval downloads,
+        Jellyfin.Database.Implementations.Entities.User user, Entry entry, IReadOnlyList<VersionToDelete> requested, bool watchedOnly, DownloadRemoval downloads,
         UnixFileInspector inspector, CancellationToken cancellationToken)
     {
         if (!requested.Any(file => file.EndsSeeding)) return ([], null);
@@ -775,7 +786,8 @@ public sealed class EntriesController(
             // It stopped seeding since it was shown: with its copy gone too there is nothing left to end.
             if (torrent is null && leaving[file.BindingId].HardlinkCount == 1) continue;
             if (torrent is { Reachable: false }) return ([], ImportReasons.ClientUnreachable);
-            if (torrent?.Verdict != SeedingTorrent.Ends) return ([], "seeding_copy_stays");
+            // Watched episodes end a torrent only when it holds nothing else (Astra reviews of ip.48 and ip.50).
+            if (torrent?.Verdict != SeedingTorrent.Ends || watchedOnly && !torrent.Whole) return ([], "seeding_copy_stays");
             // What goes with it, and whether that is before its goal, is what was shown (Codex review 2026-12-23, P1 1 and P2 5).
             if (RemovalConfirmation.Parse(file.Confirmed)?.Torrent != RemovalConfirmation.TorrentOf(torrent)) return ([], RetentionExecutionReasons.ConfirmationChanged);
             if (ending.All(value => value.Item1 != torrent))
@@ -783,6 +795,33 @@ public sealed class EntriesController(
         }
 
         return (ending, null);
+    }
+
+    /// <summary>
+    /// The copies in the download folder to empty once these library files are deleted, or why one that was confirmed may not be: then nothing is removed.
+    /// </summary>
+    private async Task<(Dictionary<Guid, (UnixFileSnapshot Library, SeedingTrim Trim)> Trims, string? Refusal)> CopiesToEmptyAsync(
+        Jellyfin.Database.Implementations.Entities.User user, IReadOnlyList<VersionToDelete> requested, DownloadRemoval downloads, UnixFileInspector inspector,
+        CancellationToken cancellationToken)
+    {
+        var ids = requested.Select(file => file.BindingId).ToArray();
+        var paths = await database.EpisodeBindings.AsNoTracking().Where(binding => ids.Contains(binding.Id))
+            .ToDictionaryAsync(binding => binding.Id, binding => binding.MediaPath, cancellationToken).ConfigureAwait(false);
+        var library = new Dictionary<Guid, UnixFileSnapshot>();
+        foreach (var id in ids)
+            if (paths.GetValueOrDefault(id) is { } path && inspector.TryInspect(path, out var found)) library[id] = found;
+        var able = await downloads.TrimsAsync(user, library.Values, TimeSpan.Zero, true, false, cancellationToken).ConfigureAwait(false);
+        var result = new Dictionary<Guid, (UnixFileSnapshot, SeedingTrim)>();
+        foreach (var file in requested)
+        {
+            if (!library.TryGetValue(file.BindingId, out var held) || able.FirstOrDefault(trim => trim.File.PhysicalIdentity == held.PhysicalIdentity) is not { } trim)
+                return ([], "seeding_copy_stays");
+            if (RemovalConfirmation.Parse(file.Confirmed)?.Torrent != RemovalConfirmation.TrimOf(trim.File)) return ([], RetentionExecutionReasons.ConfirmationChanged);
+            result[file.BindingId] = (held, trim);
+        }
+
+        // Asked before anything goes, or the episode would be lost and nothing freed.
+        return result.Values.All(value => inspector.CanThin(value.Item2.File.Path)) ? (result, null) : ([], "seeding_copy_stays");
     }
 
     private async Task<VersionRemoveResult> RemovedAsync(Guid id, RetentionExecutionResult result, CancellationToken cancellationToken)

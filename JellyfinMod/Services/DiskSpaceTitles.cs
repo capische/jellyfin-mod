@@ -137,17 +137,26 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
             var ending = group.Any(file => !file.Kept && seeding.Contains(file.File.PhysicalIdentity))
                 ? await downloads.JudgeAsync(user, group.Where(file => !file.Kept).Select(file => file.File).ToArray(), QueuePush.Freshness, false,
                     cancellationToken).ConfigureAwait(false) : [];
-            // The watched part leaves its torrents alone, whatever could go with it.
-            if (watched) ending = ending.Select(torrent => torrent.Verdict == SeedingTorrent.Ends ? torrent with { Verdict = SeedingTorrent.Stays } : torrent).ToArray();
+            // The watched part ends a torrent only when that holds nothing else: what else is in one, nobody was asked about. Any other seeds its rest on, without
+            // the copies of these (user, 2026-12-28).
+            if (watched) ending = ending.Select(torrent => torrent is { Verdict: SeedingTorrent.Ends, Whole: false } ? torrent with { Verdict = SeedingTorrent.Stays } : torrent).ToArray();
+            var trims = watched && ending.Any(torrent => torrent.Verdict != SeedingTorrent.Ends)
+                ? (await downloads.TrimsAsync(user, group.Select(file => file.File).ToArray(), QueuePush.Freshness, false, false, cancellationToken).ConfigureAwait(false))
+                    .ToDictionary(trim => trim.File.PhysicalIdentity) : [];
             string? Seeding(Held file)
             {
                 if (file.Kept || ending.FirstOrDefault(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity)) is not { } torrent) return null;
+                if (torrent.Verdict != SeedingTorrent.Ends && trims.ContainsKey(file.File.PhysicalIdentity)) return SeedingTorrent.Trims;
                 return torrent.Verdict == SeedingTorrent.Used && group.Any(other => other.Kept && seeding[other.File.PhysicalIdentity].Contains(torrent.InfoHash))
                     ? DiskSpaceFileDto.SeedingKept : torrent.Verdict;
             }
 
-            string? Torrent(Held file) => Seeding(file) == SeedingTorrent.Ends
-                ? RemovalConfirmation.TorrentOf(ending.First(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity))) : null;
+            string? Torrent(Held file) => Seeding(file) switch
+            {
+                SeedingTorrent.Ends => RemovalConfirmation.TorrentOf(ending.First(torrent => torrent.Identities.Contains(file.File.PhysicalIdentity))),
+                SeedingTorrent.Trims => RemovalConfirmation.TrimOf(trims[file.File.PhysicalIdentity].File),
+                _ => null
+            };
 
             var ends = ending.Where(torrent => torrent.Verdict == SeedingTorrent.Ends).ToArray();
             // As the removal counts it (RetentionExecutor.OtherCopyAsync): every binding, whatever disk or user it is hidden from.
@@ -172,7 +181,8 @@ public sealed class DiskSpaceTitles(ModDbContext database, DiskSpaceReader reade
                     .Select(file => new DiskSpaceFileDto(file.Bound.BindingId,
                         new RemovalConfirmation(RemovalConfirmation.FileOf(file.Bound.Path, file.Bound.Fingerprint, key.Season is null ? null : file.Bound.Target), lastCopy, Torrent(file)).ToString(),
                         key.Season is { } number ? string.Create(CultureInfo.InvariantCulture, $"S{number:00}E{file.Bound.Episode:00}") : null,
-                        (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept, Seeding(file), key.Season is null ? null : liveCheck.LastEpisode(file.Bound.ItemId, file.Bound.Path))).ToArray());
+                        (long)file.File.LogicalBytes, file.File.HardlinkCount > 1, file.Kept, Seeding(file), key.Season is null ? null : liveCheck.LastEpisode(file.Bound.ItemId, file.Bound.Path),
+                        Seeding(file) == SeedingTorrent.Trims && trims[file.File.PhysicalIdentity] is var kept ? kept.Head + kept.Tail : 0)).ToArray());
         }
 
         return new DiskSpaceTitlesDto(disk.Space, UnixFileInspector.QuarantineDays.Days, rows.OrderBy(row => row.WatchedAt is null).ThenBy(row => row.WatchedAt ?? row.AddedAt)

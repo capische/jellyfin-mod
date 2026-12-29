@@ -76,6 +76,8 @@ public sealed class ImportMonitor(
     {
         await using var lease = await gate.AcquireAsync(cancellationToken).ConfigureAwait(false);
         using var scope = scopes.CreateScope();
+        // What a stop left between emptying a watched episode's copy and the client's check of it (ip.53), before its release is looked at.
+        if (scope.ServiceProvider.GetService<DownloadRemoval>() is { } removal) await removal.ResumeTrimsAsync(cancellationToken).ConfigureAwait(false);
         var result = await scope.ServiceProvider.GetRequiredService<ImportService>().TickAsync(cancellationToken).ConfigureAwait(false);
         // The first missing and each viewer's next episode download first, re-read every tick (next-up priority, P4.FU3).
         if (scope.ServiceProvider.GetService<DownloadOrderService>() is { } order)
