@@ -6,6 +6,7 @@ using JellyfinMod.Data;
 using JellyfinMod.Services;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Entities;
@@ -155,8 +156,10 @@ public sealed class BrowseController(ModDbContext database, DatabaseInitializer 
             cancellationToken);
         var cardRatings = await CardRatingsAsync(request.RatingSource, pageRows, cancellationToken).ConfigureAwait(false);
         // Built together: Jellyfin reads the page's user data and counts once, not once per title. All were read for this user above.
-        var natives = dto.GetBaseItemDtos(pageRows.Where(row => row.Native is not null).Select(row => row.Native!).ToList(), options, user, skipVisibilityCheck: true)
-            .ToDictionary(item => item.Id);
+        // A collection is built on its own: counted together, Jellyfin leaves out what a collection inside it holds.
+        var shown = pageRows.Where(row => row.Native is not null).Select(row => row.Native!).ToLookup(item => item is BoxSet);
+        var natives = dto.GetBaseItemDtos(shown[false].ToList(), options, user, skipVisibilityCheck: true)
+            .Concat(shown[true].Select(item => dto.GetBaseItemDto(item, options, user))).ToDictionary(item => item.Id);
         var rows = page.Select(row => new BrowseRow(row.Native is null ? "entry" : "native",
             row.Native is null ? null : natives[row.Native.Id], row.Entry is null ? null : new EntryDto(row.Entry, projections.GetValueOrDefault(row.Entry.Id), card: true)
             {
