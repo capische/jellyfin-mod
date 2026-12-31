@@ -219,10 +219,39 @@ internal static partial class Suite
             await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With the switch off, the rows stay");
             await PatchAsync(jellyfin, new JsonObject { ["enabled"] = true });
 
+            // I2. Nothing for a title: asked again after a day, or after 14 when a user has watched it (idb.r4, the user 2026-12-31).
+            // The day passes in the stopped server's database.
+            var watched = $"UserPlayedItems/{items.Episode2}?userId={jellyfin.UserId}";
+            await jellyfin.SendAsync(HttpMethod.Post, watched);
+            try
+            {
+                Jellyfin.Docker("stop", name);
+                try
+                {
+                    SqliteExec(Path.Combine(workspace, "envs", "pool", name, "config", "data", "jellyfinmod", "jellyfinmod.db"),
+                        "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours') WHERE Outcome = 'not_found';");
+                }
+                finally
+                {
+                    Jellyfin.Docker("start", name);
+                    await jellyfin.WaitUpAsync();
+                }
+
+                calls = await ScanAsync(jellyfin, fake);
+                Assert(calls.All(call => call.Target != Scripts.Episode2), "A watched episode TheIntroDB has nothing for is not asked after a day", Targets(calls));
+            }
+            finally
+            {
+                await jellyfin.SendAsync(HttpMethod.Delete, watched);
+            }
+
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode2) == 1, "Not watched, it is asked again after a day", Targets(calls));
+
             // J. Look Again Now forgets the not-found answers; a missing recap start is the beginning.
             fake.Answers[Scripts.Episode2] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":2,"recap":[{"start_ms":null,"end_ms":30000}]}""");
             calls = await ScanAsync(jellyfin, fake);
-            Assert(calls.All(call => call.Target != Scripts.Episode2), "A not-found episode waits for its 14 days", Targets(calls));
+            Assert(calls.All(call => call.Target != Scripts.Episode2), "A not-found episode waits for its day", Targets(calls));
             var forgotten = await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
             Assert((int?)forgotten!["forgotten"] == 1, "Look Again Now forgets the one not-found answer", forgotten);
             calls = await ScanAsync(jellyfin, fake);

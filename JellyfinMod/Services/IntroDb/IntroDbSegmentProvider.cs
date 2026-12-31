@@ -37,8 +37,8 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     public const string ProviderName = "TheIntroDB";
 
     /// <summary>
-    /// How long an item TheIntroDB has nothing for, or whose numbers it refused (a season TVDB does not list yet), waits before it
-    /// is asked again.
+    /// How long an item whose numbers TheIntroDB refused (a season TVDB does not list yet), or a watched one it has nothing for,
+    /// waits before it is asked again. One it has nothing for and nobody has watched is asked daily (idb.r4, the user 2026-12-31).
     /// </summary>
     public static readonly TimeSpan NotFoundWait = TimeSpan.FromDays(14);
 
@@ -97,7 +97,7 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
             return seeded;
         }
 
-        if (record is not null && !Due(record, item, existing.Count, now))
+        if (record is not null && !Due(record, item, existing.Count, now, Watched))
         {
             // A recap dropped because Recap is off leaves one row fewer; the record follows, so the next scan does not ask again.
             var kept = RecapFirstOfTwoIntros(existing, settings);
@@ -140,7 +140,7 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
             }
 
             case IntroDbAnswers.NotFound:
-                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + Wait(item, now, NotFoundWait), 0, cancellationToken).ConfigureAwait(false);
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + (Watched(item) ? NotFoundWait : DailyWait), 0, cancellationToken).ConfigureAwait(false);
                 LogAnswer(item, "nothing for it", [], record);
                 return [];
             case IntroDbAnswers.Refused:
@@ -172,17 +172,24 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     /// <summary>
     /// Whether a recorded item is asked now. A found item waits for its due time, unless its rows are no longer the ones it
-    /// wrote (Jellyfin's segment editor, a replace-all refresh removed them): then it is asked at once. A not-found or refused
-    /// item waits for its due time. An episode that aired within the last week is due a day after it was last asked, whatever its
+    /// wrote (Jellyfin's segment editor, a replace-all refresh removed them): then it is asked at once. A not-found item
+    /// waits a day, or 14 once a user has watched it; a refused one its due time. An episode that aired within the last week is due a day after it was last asked, whatever its
     /// stored due time (Astra review, finding 10): a lookup recorded before its air date was known, or seeded from the stock plugin's
     /// rows, kept the long wait.
     /// </summary>
-    private static bool Due(IntroDbLookup record, BaseItem item, int existingCount, DateTime now) => record.Outcome switch
+    private static bool Due(IntroDbLookup record, BaseItem item, int existingCount, DateTime now, Func<BaseItem, bool> watched) => record.Outcome switch
     {
         IntroDbOutcomes.Found => existingCount != record.Segments || record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
-        IntroDbOutcomes.NotFound or IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
+        // Counted from when it was asked: one watched since, or not, changes the wait.
+        IntroDbOutcomes.NotFound => record.AskedAt + DailyWait <= now && (record.AskedAt + NotFoundWait <= now || !watched(item)),
+        IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
         _ => true
     };
+
+    /// <summary>Whether any user has watched it, as Jellyfin has it stored; unknown counts as not watched.</summary>
+    private bool Watched(BaseItem item) =>
+        StoredUserData.TryItem(library, item.Id, out var stored, out _) == StoredRead.Found && services.GetRequiredService<IUserManager>().GetUsers()
+            .Any(user => services.GetRequiredService<IUserDataManager>().GetUserData(user, stored!)?.Played == true);
 
     private static bool DailyDue(IntroDbLookup record, BaseItem item, DateTime now) =>
         Recent(item, now) && record.AskedAt + DailyWait <= now;
