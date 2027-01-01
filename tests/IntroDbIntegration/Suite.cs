@@ -219,17 +219,18 @@ internal static partial class Suite
             await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}", "With the switch off, the rows stay");
             await PatchAsync(jellyfin, new JsonObject { ["enabled"] = true });
 
-            // I2. Nothing for a title: asked again after a day, or after 14 when a user has watched it (idb.r4, the user 2026-12-31).
-            // The day passes in the stopped server's database.
-            var watched = $"UserPlayedItems/{items.Episode2}?userId={jellyfin.UserId}";
-            await jellyfin.SendAsync(HttpMethod.Post, watched);
+            // I2. Until a user has watched it, a title is asked about again after a day, with times already or with nothing for it; watched,
+            // it waits for its usual time (idb.r4-5, the user 2026-12-31). The day passes in the stopped server's database.
+            await SetRefreshSecondsAsync(jellyfin, 0);
+            string[] watched = [$"UserPlayedItems/{items.Episode1}?userId={jellyfin.UserId}", $"UserPlayedItems/{items.Episode2}?userId={jellyfin.UserId}"];
+            foreach (var mark in watched) await jellyfin.SendAsync(HttpMethod.Post, mark);
             try
             {
                 Jellyfin.Docker("stop", name);
                 try
                 {
                     SqliteExec(Path.Combine(workspace, "envs", "pool", name, "config", "data", "jellyfinmod", "jellyfinmod.db"),
-                        "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours') WHERE Outcome = 'not_found';");
+                        "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours') WHERE Outcome IN ('found', 'not_found');");
                 }
                 finally
                 {
@@ -239,14 +240,19 @@ internal static partial class Suite
 
                 calls = await ScanAsync(jellyfin, fake);
                 Assert(calls.All(call => call.Target != Scripts.Episode2), "A watched episode TheIntroDB has nothing for is not asked after a day", Targets(calls));
+                Assert(calls.All(call => call.Target != Scripts.Episode1), "A watched episode with times is not asked after a day", Targets(calls));
             }
             finally
             {
-                await jellyfin.SendAsync(HttpMethod.Delete, watched);
+                foreach (var mark in watched) await jellyfin.SendAsync(HttpMethod.Delete, mark);
             }
 
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.Count(call => call.Target == Scripts.Episode2) == 1, "Not watched, it is asked again after a day", Targets(calls));
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "Not watched, one with times is asked again after a day too", Targets(calls));
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "Asked today, it waits for its day", Targets(calls));
+            await SetRefreshSecondsAsync(jellyfin, 1);
 
             // J. Look Again Now forgets the not-found answers; a missing recap start is the beginning.
             fake.Answers[Scripts.Episode2] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":2,"recap":[{"start_ms":null,"end_ms":30000}]}""");
@@ -372,9 +378,11 @@ internal static partial class Suite
                 }
             }
 
-            // T. An episode that aired within the last week is asked again daily, found or not (idb.r3); any other keeps the usual
-            // wait. Jellyfin's log says when, with what came and what was saved (idb.r2).
+            // T. A watched episode that aired within the last week is asked again daily, found or not (idb.r3); any other watched one keeps
+            // the usual wait. Jellyfin's log says when, with what came and what was saved (idb.r2).
             var aired = (string?)(await jellyfin.GetItemAsync(items.Episode1))["PremiereDate"];
+            var seen = $"UserPlayedItems/{items.Episode1}?userId={jellyfin.UserId}";
+            await jellyfin.SendAsync(HttpMethod.Post, seen);
             try
             {
                 foreach (var (premiere, answer, said, least, most) in new[]
@@ -399,6 +407,7 @@ internal static partial class Suite
             finally
             {
                 await jellyfin.UpdateItemAsync(items.Episode1, item => item["PremiereDate"] = aired);
+                await jellyfin.SendAsync(HttpMethod.Delete, seen);
             }
 
             // L. The stock plugin: while it is loaded JellyfinMod stands aside; once off, it takes the rows over without a request.

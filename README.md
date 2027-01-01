@@ -277,7 +277,8 @@ from an unchanged default. Personal display preferences are owned by the web and
 Skip times from TheIntroDB (IDB1): JellyfinMod's own media segment provider, named "TheIntroDB" like the stock plugin's, so
 Jellyfin's rows of that name (Intro, Recap, Outro, Preview) stay and keep playing. It asks `GET /v4/media` during Jellyfin's
 own Media Segment Scan and when a movie or episode arrives, once Jellyfin has read the file's length (idb.r2), never on playback; each answer writes one
-`Skip times for …` line to Jellyfin's log with what came, what was saved and when it is asked again. An episode that aired within the last week is asked daily (idb.r3). What TheIntroDB answered is kept per item in
+`Skip times for …` line to Jellyfin's log with what came, what was saved and when it is asked again. An item nobody has watched is asked daily, whatever the last
+answer (idb.r5), and so is an episode that aired within the last week (idb.r3); a watched one waits for the refresh days, or 14 days without times. What TheIntroDB answered is kept per item in
 SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
 item's rows; every other non-answer keeps them. When TheIntroDB sends two or more intros, no recap, and the first intro starts
 within the opening minute, that first one is a "Previously on" typed as an intro and is saved as a Recap (idb.r1); rows saved
