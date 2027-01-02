@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Net;
 using System.Text.Json;
 using JellyfinMod.Data;
 using Microsoft.Extensions.DependencyInjection;
@@ -64,8 +63,8 @@ public sealed class TmdbTitleCache(string folder, IServiceScopeFactory scopes, T
         }
         catch (Exception error)
         {
-            // A title TMDB no longer has goes; after any other failure the kept one stays and the next opening tries again.
-            if (error is TmdbException { StatusCode: HttpStatusCode.NotFound }) Delete(path);
+            // The kept one stays and the next opening tries again. Also after "not found": Jellyfin's own connection says that of any
+            // failure, and a title TMDB really dropped goes with Jellyfin's clean-up.
             logger.LogDebug(error, "The kept TMDB title {Name} could not be read again", name);
         }
         finally
@@ -104,19 +103,7 @@ public sealed class TmdbTitleCache(string folder, IServiceScopeFactory scopes, T
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             logger.LogDebug(error, "A TMDB title could not be kept");
-            Delete(part);
-        }
-    }
-
-    private void Delete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            logger.LogDebug(error, "A kept TMDB title could not be removed");
+            // What is left of it is Jellyfin's clean-up's to remove.
         }
     }
 }

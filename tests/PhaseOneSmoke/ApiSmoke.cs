@@ -1849,6 +1849,16 @@ internal static class ApiSmoke
         for (var wait = 0; wait < 100 && http.Requests.IsEmpty; wait++) await Task.Delay(50);
         await Task.Delay(200);
         Assert(http.Requests.Count == 1 && await OpenAsync("type=movie&tmdbId=88500") == shown, "It is read again behind the answer; a failing TMDB leaves the kept one");
+        http.Response = _ => new HttpResponseMessage(HttpStatusCode.NotFound);
+        http.Requests.Clear();
+        for (var wait = 0; wait < 100 && http.Requests.IsEmpty; wait++)
+        {
+            await OpenAsync("type=movie&tmdbId=88500");
+            await Task.Delay(50);
+        }
+
+        await Task.Delay(200);
+        Assert(File.Exists(keptMovie) && await OpenAsync("type=movie&tmdbId=88500") == shown, "An answer of not found, which may be a failure, does not remove the kept one");
         http.Response = uri => uri.AbsolutePath == "/3/movie/88500" ? Json(Movie.Replace("Browse Movie", "Renamed Movie", StringComparison.Ordinal)) : known!(uri);
         for (var wait = 0; wait < 100 && !File.ReadAllText(keptMovie).Contains("Renamed Movie", StringComparison.Ordinal); wait++)
         {
