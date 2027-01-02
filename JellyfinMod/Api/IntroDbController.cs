@@ -30,7 +30,6 @@ public sealed class IntroDbController(
     IntroDbStockPlugin stock,
     ILibraryManager library,
     ITaskManager tasks,
-    TimeProvider clock,
     IDbContextFactory<JellyfinDbContext>? jellyfin = null) : ControllerBase
 {
     /// <summary>The key of Jellyfin's own Media Segment Scan task.</summary>
@@ -64,9 +63,8 @@ public sealed class IntroDbController(
         var nextKinds = (request.Intro ?? kinds.Item1, request.Recap ?? kinds.Item2, request.Credits ?? kinds.Item3, request.Preview ?? kinds.Item4);
         if (kinds != nextKinds)
         {
-            var now = clock.GetUtcNow().UtcDateTime;
             await database.IntroDbLookups.Where(row => row.Outcome == IntroDbOutcomes.Found)
-                .ExecuteUpdateAsync(set => set.SetProperty(row => row.DueAt, now), cancellationToken);
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.DueAt, (DateTime?)null), cancellationToken);
         }
 
         Guid.TryParse(User.FindFirst("Jellyfin-UserId")?.Value, out var userId);
@@ -124,9 +122,8 @@ public sealed class IntroDbController(
     public async Task<ActionResult<IntroDbLookAgainDto>> LookAgain(CancellationToken cancellationToken)
     {
         if (!readiness.IsReady) return StatusCode(503);
-        var now = clock.GetUtcNow().UtcDateTime;
         var due = await database.IntroDbLookups.Where(row => row.Outcome == IntroDbOutcomes.Refused && row.Segments > 0)
-            .ExecuteUpdateAsync(set => set.SetProperty(row => row.DueAt, now), cancellationToken);
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.DueAt, (DateTime?)null), cancellationToken);
         var forgotten = await database.IntroDbLookups
             .Where(row => (row.Outcome == IntroDbOutcomes.NotFound || row.Outcome == IntroDbOutcomes.Refused) && row.Segments == 0)
             .ExecuteDeleteAsync(cancellationToken);

@@ -230,7 +230,7 @@ internal static partial class Suite
                 try
                 {
                     SqliteExec(Path.Combine(workspace, "envs", "pool", name, "config", "data", "jellyfinmod", "jellyfinmod.db"),
-                        "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours') WHERE Outcome IN ('found', 'not_found');");
+                        "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours'), DueAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-1 hours') WHERE Outcome IN ('found', 'not_found');");
                 }
                 finally
                 {
@@ -252,6 +252,56 @@ internal static partial class Suite
             Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "Not watched, one with times is asked again after a day too", Targets(calls));
             calls = await ScanAsync(jellyfin, fake);
             Assert(calls.All(call => call.Target != Scripts.Episode1), "Asked today, it waits for its day", Targets(calls));
+
+            // I3. Asking again never uses more than a tenth of TheIntroDB's daily limit (idb.r6): with 500 titles asked today, one that is
+            // due waits, and one never asked is asked all the same. A daily answer without a kind, or with nothing, keeps its times.
+            async Task StoppedSqlAsync(string sql)
+            {
+                Jellyfin.Docker("stop", name);
+                try
+                {
+                    SqliteExec(Path.Combine(workspace, "envs", "pool", name, "config", "data", "jellyfinmod", "jellyfinmod.db"), sql);
+                }
+                finally
+                {
+                    Jellyfin.Docker("start", name);
+                    await jellyfin.WaitUpAsync();
+                }
+            }
+
+            const string DayPassed = "UPDATE IntroDbLookups SET AskedAt = strftime('%Y-%m-%d %H:%M:%S', 'now', '-21 hours') WHERE Outcome = 'found';";
+            var rows = $"Intro 11000-41000, Outro 1400000-{items.Episode1Runtime / 10000}";
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, rows, "Before the daily answers, both rows are there");
+            await StoppedSqlAsync(DayPassed.Replace("-21 hours", "-45 hours", StringComparison.Ordinal) + "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO IntroDbLookups " +
+                "(ItemId, AskedAt, Outcome, DueAt, Segments) SELECT printf('FFFFFFFF-0000-4000-8000-%012X', i), strftime('%Y-%m-%d %H:%M:%S', 'now'), 'refused', " +
+                "strftime('%Y-%m-%d %H:%M:%S', 'now', '+14 days'), 1 FROM n;");
+            await jellyfin.SendAsync(HttpMethod.Post, "JellyfinMod/IntroDb/LookAgain");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.All(call => call.Target != Scripts.Episode1), "With a tenth of the daily limit used, a due episode is not asked again", Targets(calls));
+            Assert(calls.Count(call => call.Target == Scripts.Episode2) == 1, "One an administrator asked for is asked all the same", Targets(calls));
+            fake.Answers[Scripts.Episode1] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"intro":[{"start_ms":11000,"end_ms":41000}]}""");
+            await StoppedSqlAsync(DayPassed + "DELETE FROM IntroDbLookups WHERE ItemId LIKE 'FFFFFFFF-0000-4000-8000-%';");
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "With the limit free again, it is asked", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, rows, "A daily answer that leaves the credits out keeps them");
+            fake.Answers[Scripts.Episode1] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"recap":[{"start_ms":1000,"end_ms":12000}]}""");
+            await StoppedSqlAsync(DayPassed);
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, rows + ", Recap 1000-12000", "A recap that only touches the saved intro leaves it");
+            fake.Answers[Scripts.Episode1] = FakeAnswer.Times("""{"tvdb_id":71656,"type":"tv","season":1,"episode":1,"recap":[{"start_ms":11000,"end_ms":41000}]}""");
+            await StoppedSqlAsync(DayPassed);
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Outro 1400000-{items.Episode1Runtime / 10000}, Recap 11000-41000", "An intro corrected to a recap is a recap only");
+            fake.Answers[Scripts.Episode1] = FakeAnswer.NoSubmissions;
+            await StoppedSqlAsync(DayPassed);
+            calls = await ScanAsync(jellyfin, fake);
+            Assert(calls.Count(call => call.Target == Scripts.Episode1) == 1, "It is asked again after a day", Targets(calls));
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, $"Outro 1400000-{items.Episode1Runtime / 10000}, Recap 11000-41000", "A daily \"nothing here\" keeps the times found before");
+            fake.Answers[Scripts.Episode1] = Times(11000, 41000, 1400000);
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = false });
+            await PatchAsync(jellyfin, new JsonObject { ["preview"] = true });
+            await ScanAsync(jellyfin, fake);
+            await ExpectSegmentsAsync(jellyfin, items.Episode1, rows, "Asked for by an administrator, the answer is taken as it is");
             await SetRefreshSecondsAsync(jellyfin, 1);
 
             // J. Look Again Now forgets the not-found answers; a missing recap start is the beginning.

@@ -16,7 +16,7 @@ public sealed class IntroDbLookup
     /// <summary>Gets or sets <see cref="IntroDbOutcomes.Found"/>, <see cref="IntroDbOutcomes.NotFound"/> or <see cref="IntroDbOutcomes.Refused"/>.</summary>
     public string Outcome { get; set; } = IntroDbOutcomes.Found;
 
-    /// <summary>Gets or sets when the item may be asked again, in UTC.</summary>
+    /// <summary>Gets or sets when the item is asked again once watched, in UTC; null when an administrator asked for it at the next scan.</summary>
     public DateTime? DueAt { get; set; }
 
     /// <summary>Gets or sets how many segments the last answer wrote (after the segment-type switches); fewer rows mean they went.</summary>

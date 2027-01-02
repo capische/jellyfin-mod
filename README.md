@@ -278,9 +278,11 @@ Skip times from TheIntroDB (IDB1): JellyfinMod's own media segment provider, nam
 Jellyfin's rows of that name (Intro, Recap, Outro, Preview) stay and keep playing. It asks `GET /v4/media` during Jellyfin's
 own Media Segment Scan and when a movie or episode arrives, once Jellyfin has read the file's length (idb.r2), never on playback; each answer writes one
 `Skip times for …` line to Jellyfin's log with what came, what was saved and when it is asked again. An item nobody has watched is asked daily, whatever the last
-answer (idb.r5), and so is an episode that aired within the last week (idb.r3); a watched one waits for the refresh days, or 14 days without times. What TheIntroDB answered is kept per item in
-SQLite (`IntroDbLookups`), so a restart asks nothing again. Only TheIntroDB's own "nothing here" (404 with its code) clears an
-item's rows; every other non-answer keeps them. When TheIntroDB sends two or more intros, no recap, and the first intro starts
+answer (idb.r5), and so is an episode that aired within the last week (idb.r3); a watched one waits for the refresh days, or 14 days without times.
+Asking again never uses more than a tenth of TheIntroDB's daily limit (idb.r6), counted in SQLite from midnight UTC; with more unwatched titles than that, each is asked every second day, or third.
+A new file, a change of kinds and Look Again Now are asked all the same. What TheIntroDB answered is kept per item in
+SQLite (`IntroDbLookups`), so a restart asks nothing again. While an item is asked daily, an answer that leaves a kind out, or has nothing, keeps
+the times found before (idb.r6). Otherwise only TheIntroDB's own "nothing here" (404 with its code) clears an item's rows; every other non-answer keeps them. When TheIntroDB sends two or more intros, no recap, and the first intro starts
 within the opening minute, that first one is a "Previously on" typed as an intro and is saved as a Recap (idb.r1); rows saved
 before the rule are retyped the same way at the next scan, without a request. `GET /JellyfinMod/IntroDb/Items/{id}/Recap`
 (any signed-in user, for an item they can see) answers `previouslyOn` when the item's English or untagged text subtitles say

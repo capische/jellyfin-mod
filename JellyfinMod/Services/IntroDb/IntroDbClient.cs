@@ -109,6 +109,15 @@ public sealed class IntroDbClient(IHttpClientFactory clients, Func<PluginConfigu
         }
     }
 
+    /// <summary>Gets how many requests this server has sent since midnight UTC, or since it started.</summary>
+    public int SentToday
+    {
+        get
+        {
+            lock (_lock) return _countDay == clock.GetUtcNow().UtcDateTime.Date ? _countToday : 0;
+        }
+    }
+
     /// <summary>Looks one media up. Every failure is a kind; nothing throws except cancellation of the caller's token.</summary>
     public async Task<IntroDbAnswer> LookupAsync(IntroDbQuery query, string? apiKey, CancellationToken cancellationToken)
     {

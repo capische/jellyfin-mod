@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using JellyfinMod.Data;
 using MediaBrowser.Controller.Entities;
@@ -23,8 +25,8 @@ namespace JellyfinMod.Services.IntroDb;
 /// MD5 of its lower-cased name, so these are the rows the stock plugin wrote, and every skip time it found keeps playing (Q1).
 /// </summary>
 /// <remarks>
-/// <para>Jellyfin deletes a provider's rows when it returns an empty list, so only TheIntroDB's own "nothing here" (404 with its code),
-/// or times only of kinds switched off, return empty. Every other non-answer — the feature off, the stock plugin still loaded, a rate limit, an error, a timeout,
+/// <para>Jellyfin deletes a provider's rows when it returns an empty list, so only TheIntroDB's own "nothing here" (404 with its code)
+/// for an item that is not asked daily, or times only of kinds switched off, return empty. Every other non-answer — the feature off, the stock plugin still loaded, a rate limit, an error, a timeout,
 /// a refused number, an unusable body, no ids — hands back the existing rows unchanged, which Jellyfin leaves as they are.
 /// </para>
 /// <para>Jellyfin builds its segment manager, and so this provider, before any plugin is loaded, while <c>Plugin.Instance</c> is
@@ -44,6 +46,11 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     private static readonly TimeSpan DailyWait = TimeSpan.FromHours(20);
 
+    /// <summary>Of TheIntroDB's daily limit, the part that asking again may use (idb.r6, the user 2027-01-01: "don't use much").</summary>
+    private const int AgainPart = 10;
+
+    private static readonly TimeSpan UsersKept = TimeSpan.FromMinutes(1);
+
     /// <summary>The first of two intros that starts within this many milliseconds is a recap (idb.r1).</summary>
     private const long RecapWithinMs = 60_000;
 
@@ -51,6 +58,11 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     // The key reference a refused key was last logged for, so a scan logs it once, not once per title.
     private string? _refusedKeyLogged;
+
+    // Jellyfin reads every user with its permissions from the database at each call; a scan asks once per item.
+    private (DateTime At, User[] All)? _users;
+
+    private (DateTime At, int Count)? _unwatched;
 
     /// <inheritdoc />
     public string Name => ProviderName;
@@ -85,19 +97,24 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         if (record is null && existing.Count > 0)
         {
             // Rows already here and no record: the stock plugin found them before JellyfinMod took over. Remember them as found,
-            // due at a time spread over the refresh window, so the takeover makes no burst of requests (plan §3.3, seeding). An episode
-            // that aired this week is due the next day all the same (Astra review, finding 10).
+            // due at a time spread over the refresh window, so the takeover makes no burst of requests (plan §3.3, seeding).
             var seeded = RecapFirstOfTwoIntros(existing, settings);
             database.IntroDbLookups.Add(new IntroDbLookup
             {
-                ItemId = item.Id, AskedAt = now, Outcome = IntroDbOutcomes.Found, DueAt = now + Wait(item, now, Spread(settings, seeding: true)),
+                ItemId = item.Id, AskedAt = now, Outcome = IntroDbOutcomes.Found, DueAt = now + Spread(settings, seeding: true),
                 Segments = seeded.Count
             });
             await database.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             return seeded;
         }
 
-        if (record is not null && !Due(record, item, existing.Count, now))
+        var client = services.GetRequiredService<IntroDbClient>();
+        // What asking again may use, and how long a daily item waits: whole days more for each such share the unwatched ones need, so
+        // those asked today are not due again before the rest had their turn.
+        var again = Math.Max(1, client.Usage(!string.IsNullOrEmpty(settings.IntroDbApiKeyRef)).Limit / AgainPart);
+        var daily = DailyWait + TimeSpan.FromDays(Math.Max(0, (await UnwatchedAsync(database, now, cancellationToken).ConfigureAwait(false) - 1) / again));
+        if (record is not null && (!Due(record, item, existing.Count, now, daily, settings) ||
+            record.DueAt is not null && !Recent(item, now) && await AskedAsync(database, client, now, cancellationToken).ConfigureAwait(false) >= again))
         {
             // A recap dropped because Recap is off leaves one row fewer; the record follows, so the next scan does not ask again.
             var kept = RecapFirstOfTwoIntros(existing, settings);
@@ -121,31 +138,42 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         var query = BuildQuery(item);
         if (query is null) return existing;
         var key = await services.GetRequiredService<AcquisitionSecretStore>().GetAsync(settings.IntroDbApiKeyRef, cancellationToken).ConfigureAwait(false);
-        var answer = await services.GetRequiredService<IntroDbClient>().LookupAsync(query, key, cancellationToken).ConfigureAwait(false);
+        // While nobody has watched it, an answer that leaves a kind out, or has nothing, does not take the times found before away (idb.r6).
+        // Once watched, or when an administrator asked for it, the answer is taken as it is.
+        var unwatched = !Watched(item);
+        var often = unwatched || Recent(item, now);
+        var keep = unwatched && record?.DueAt is not null;
+        var answer = await client.LookupAsync(query, key, cancellationToken).ConfigureAwait(false);
         switch (answer.Kind)
         {
             case IntroDbAnswers.Found:
             {
-                var segments = Map(answer.Ranges, item, settings, existing, out var usable);
+                var segments = Map(answer.Ranges, item, settings, existing, keep, out var usable);
                 // An answer without one usable range while a kind is switched on (empty arrays, ranges dropped for want of a runtime)
                 // is not TheIntroDB's "nothing here": keep the rows. Otherwise the mapped segments replace them, which clears the
                 // rows of kinds switched off (all of them when every kind is off).
                 var anyKind = settings.IntroDbIntro || settings.IntroDbRecap || settings.IntroDbCredits || settings.IntroDbPreview;
                 var kept = anyKind && !usable;
-                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Wait(item, now, Spread(settings, seeding: false)),
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false),
                     kept ? existing.Count : segments.Count, cancellationToken).ConfigureAwait(false);
                 LogAnswer(item, string.Join(", ", answer.Ranges.Select(range => $"{range.Kind} {Seconds(range.StartMs) ?? "start"}-{Seconds(range.EndMs) ?? "end"}")),
-                    kept ? existing : segments, record);
+                    kept ? existing : segments, often ? daily : null, record);
                 return kept ? existing : segments;
             }
 
             case IntroDbAnswers.NotFound:
-                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + Wait(item, now, NotFoundWait), 0, cancellationToken).ConfigureAwait(false);
-                LogAnswer(item, "nothing for it", [], record);
-                return [];
+            {
+                var kept = keep ? existing.Where(segment => Enabled(settings, segment.Type)).ToList() : [];
+                record = kept.Count > 0
+                    ? await RecordAsync(database, record, item.Id, IntroDbOutcomes.Found, now + Spread(settings, seeding: false), kept.Count, cancellationToken).ConfigureAwait(false)
+                    : await RecordAsync(database, record, item.Id, IntroDbOutcomes.NotFound, now + NotFoundWait, 0, cancellationToken).ConfigureAwait(false);
+                LogAnswer(item, "nothing for it", kept, often ? daily : null, record);
+                return kept;
+            }
+
             case IntroDbAnswers.Refused:
-                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, now + Wait(item, now, NotFoundWait), existing.Count, cancellationToken).ConfigureAwait(false);
-                LogAnswer(item, "that it does not know this number", existing, record);
+                record = await RecordAsync(database, record, item.Id, IntroDbOutcomes.Refused, now + NotFoundWait, existing.Count, cancellationToken).ConfigureAwait(false);
+                LogAnswer(item, "that it does not know this number", existing, often ? daily : null, record);
                 return existing;
             case IntroDbAnswers.Unauthorized:
                 if (Interlocked.Exchange(ref _refusedKeyLogged, settings.IntroDbApiKeyRef ?? string.Empty) != (settings.IntroDbApiKeyRef ?? string.Empty))
@@ -158,12 +186,12 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     }
 
     /// <summary>One line per answer: what TheIntroDB sent, what is saved from it, and when it is asked again (idb.r2).</summary>
-    private void LogAnswer(BaseItem item, string answer, IReadOnlyList<MediaSegmentDto> saved, IntroDbLookup record) =>
+    private void LogAnswer(BaseItem item, string answer, IReadOnlyList<MediaSegmentDto> saved, TimeSpan? daily, IntroDbLookup record) =>
         logger.LogInformation("Skip times for {Title} ({Length} s): TheIntroDB answered {Answer}; saved {Saved}; asked again after {Due:yyyy-MM-dd HH:mm} UTC",
             Title(item), Seconds(item.RunTimeTicks / TimeSpan.TicksPerMillisecond), answer,
             saved.Count == 0 ? "nothing" : string.Join(", ", saved.Select(segment =>
                 $"{segment.Type} {Seconds(segment.StartTicks / TimeSpan.TicksPerMillisecond)}-{Seconds(segment.EndTicks / TimeSpan.TicksPerMillisecond)}")),
-            record.DueAt);
+            daily is { } wait && record.AskedAt + wait is var next && next < record.DueAt ? next : record.DueAt);
 
     private static string? Seconds(long? milliseconds) => milliseconds is { } value ? (value / 1000d).ToString("0.#", CultureInfo.InvariantCulture) : null;
 
@@ -172,27 +200,66 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
 
     /// <summary>
     /// Whether a recorded item is asked now. Until a user has watched it, a day after it was last asked, whatever the answer and its
-    /// stored due time: times are added and corrected on TheIntroDB long after an item was first found (idb.r5). Watched, a found or refused
+    /// stored due time: times are added and corrected on TheIntroDB long after an item was first found (idb.r5). In a library too large to
+    /// ask daily within a tenth of TheIntroDB's limit, each waits its turn longer (idb.r6). Watched, a found or refused
     /// item waits for its due time and a not-found one 14 days. An episode that aired within the last week is asked daily all the same.
     /// A found item whose rows are no longer the ones it wrote (Jellyfin's segment editor, a replace-all refresh removed them) is asked at once.
     /// </summary>
-    private bool Due(IntroDbLookup record, BaseItem item, int existingCount, DateTime now) => record.Outcome switch
+    private bool Due(IntroDbLookup record, BaseItem item, int existingCount, DateTime now, TimeSpan daily, PluginConfiguration settings) => record.Outcome switch
     {
-        IntroDbOutcomes.Found => existingCount != record.Segments || record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
+        IntroDbOutcomes.Found => existingCount != record.Segments || Usual(record, settings) is not { } due || due <= now || DailyDue(record, item, now, daily),
         // Counted from when it was asked: one watched since, or not, changes the wait.
-        IntroDbOutcomes.NotFound => record.AskedAt + NotFoundWait <= now || DailyDue(record, item, now),
-        IntroDbOutcomes.Refused => record.DueAt is not { } due || due <= now || DailyDue(record, item, now),
+        IntroDbOutcomes.NotFound => record.AskedAt + NotFoundWait <= now || DailyDue(record, item, now, daily),
+        IntroDbOutcomes.Refused => Usual(record, settings) is not { } due || due <= now || DailyDue(record, item, now, daily),
         _ => true
     };
 
+    /// <summary>
+    /// When it is asked again once watched. Before idb.r6 an unwatched one's due time was a day away: watched since, it waits the usual time.
+    /// </summary>
+    private static DateTime? Usual(IntroDbLookup record, PluginConfiguration settings) =>
+        record.DueAt is { } due && settings.IntroDbTestRefreshSeconds <= 0 && due - record.AskedAt <= DailyWait
+            ? record.AskedAt + (record.Outcome == IntroDbOutcomes.Refused ? NotFoundWait : TimeSpan.FromDays(Math.Clamp(settings.IntroDbRefreshDays, 1, 365)))
+            : record.DueAt;
+
     /// <summary>Whether any user has watched it, as Jellyfin has it stored; unknown counts as not watched.</summary>
     private bool Watched(BaseItem item) =>
-        StoredUserData.TryItem(library, item.Id, out var stored, out _) == StoredRead.Found && services.GetRequiredService<IUserManager>().GetUsers()
-            .Any(user => services.GetRequiredService<IUserDataManager>().GetUserData(user, stored!)?.Played == true);
+        StoredUserData.TryItem(library, item.Id, out var stored, out _) == StoredRead.Found &&
+        Users().Any(user => services.GetRequiredService<IUserDataManager>().GetUserData(user, stored!)?.Played == true);
 
-    private bool DailyDue(IntroDbLookup record, BaseItem item, DateTime now) => record.AskedAt + DailyWait <= now && Daily(item, now);
+    private User[] Users()
+    {
+        var now = DateTime.UtcNow;
+        if (_users is not { } read || read.At + UsersKept < now) _users = read = (now, services.GetRequiredService<IUserManager>().GetUsers().ToArray());
+        return read.All;
+    }
 
-    private bool Daily(BaseItem item, DateTime now) => Recent(item, now) || !Watched(item);
+    private bool DailyDue(IntroDbLookup record, BaseItem item, DateTime now, TimeSpan daily) =>
+        record.AskedAt + DailyWait <= now && (Recent(item, now) || record.AskedAt + daily <= now && !Watched(item));
+
+    /// <summary>
+    /// How much was asked today (UTC), new items included: what SQLite holds, so a restart does not start the count again, or this
+    /// server's own count, which has the lookups that failed.
+    /// </summary>
+    private static async Task<int> AskedAsync(ModDbContext database, IntroDbClient client, DateTime now, CancellationToken cancellationToken)
+    {
+        var today = now.Date;
+        return Math.Max(client.SentToday, await database.IntroDbLookups.CountAsync(row => row.AskedAt >= today, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>How many recorded items no user has watched; it only sets the pace, so it is counted once an hour.</summary>
+    private async Task<int> UnwatchedAsync(ModDbContext database, DateTime now, CancellationToken cancellationToken)
+    {
+        if (_unwatched is { } counted && counted.At + TimeSpan.FromHours(1) > now) return counted.Count;
+        var watched = Users().SelectMany(user => library.GetItemIds(new InternalItemsQuery(user)
+        {
+            IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Episode], IsPlayed = true, Recursive = true, GroupByPresentationUniqueKey = false
+        })).ToHashSet();
+        var recorded = await database.IntroDbLookups.Select(row => row.ItemId).ToListAsync(cancellationToken).ConfigureAwait(false);
+        var count = recorded.Count(id => !watched.Contains(id));
+        _unwatched = (now, count);
+        return count;
+    }
 
     private static bool Recent(BaseItem item, DateTime now) => item is Episode && item.PremiereDate is { } aired && aired > now.AddDays(-7);
 
@@ -207,12 +274,6 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
         var factor = seeding ? Random.Shared.NextDouble() : 0.75 + Random.Shared.NextDouble() * 0.5;
         return TimeSpan.FromDays(days * factor);
     }
-
-    /// <summary>
-    /// An item nobody has watched (idb.r5), and an episode that aired within the last week (idb.r3, the user 2026-12-19), is asked again
-    /// daily, whatever the answer. Twenty hours, so the scan every twelve hours asks once a day.
-    /// </summary>
-    private TimeSpan Wait(BaseItem item, DateTime now, TimeSpan usual) => usual > DailyWait && Daily(item, now) ? DailyWait : usual;
 
     private static async Task<IntroDbLookup> RecordAsync(ModDbContext database, IntroDbLookup? record, Guid itemId, string outcome, DateTime? due,
         int segments, CancellationToken cancellationToken)
@@ -234,11 +295,12 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
     /// <summary>
     /// TheIntroDB's ranges as Jellyfin segments: intro → Intro, recap → Recap, credits → Outro, preview → Preview, only the kinds
     /// switched on. A missing start is the beginning, a missing end the runtime; a range that ends where it starts is dropped.
-    /// A kind switched on whose ranges are all dropped keeps its existing rows. <paramref name="usable"/> says whether any range had
+    /// A kind switched on whose ranges are all dropped keeps its existing rows. With <paramref name="keep"/> so does one the answer leaves
+    /// out, unless the answer has another kind over its middle (an intro corrected to a recap). <paramref name="usable"/> says whether any range had
     /// usable times, whatever its kind.
     /// </summary>
     private static List<MediaSegmentDto> Map(IReadOnlyList<IntroDbRange> ranges, BaseItem item, PluginConfiguration settings,
-        IReadOnlyList<MediaSegmentDto> existing, out bool usable)
+        IReadOnlyList<MediaSegmentDto> existing, bool keep, out bool usable)
     {
         var runtime = item.RunTimeTicks;
         var result = new List<MediaSegmentDto>();
@@ -272,10 +334,22 @@ public sealed partial class IntroDbSegmentProvider(IServiceProvider services, IL
             result.Add(new MediaSegmentDto { Id = Guid.NewGuid(), ItemId = item.Id, Type = type.Value, StartTicks = start, EndTicks = stop });
         }
 
-        dropped.ExceptWith(result.Select(segment => segment.Type));
-        result.AddRange(existing.Where(segment => dropped.Contains(segment.Type)));
+        var answered = result.ToArray();
+        result.AddRange(existing.Where(segment => answered.All(other => other.Type != segment.Type) && (dropped.Contains(segment.Type) ||
+            keep && Enabled(settings, segment.Type) && !answered.Any(other => Holds(other, (segment.StartTicks + segment.EndTicks) / 2)))));
         return result;
     }
+
+    private static bool Holds(MediaSegmentDto segment, long at) => segment.StartTicks <= at && at < segment.EndTicks;
+
+    private static bool Enabled(PluginConfiguration settings, MediaSegmentType type) => type switch
+    {
+        MediaSegmentType.Intro => settings.IntroDbIntro,
+        MediaSegmentType.Recap => settings.IntroDbRecap,
+        MediaSegmentType.Outro => settings.IntroDbCredits,
+        MediaSegmentType.Preview => settings.IntroDbPreview,
+        _ => false
+    };
 
     /// <summary>
     /// The same rule for rows already saved (idb.r1): two or more Intro rows, no Recap, the first starting within the opening
