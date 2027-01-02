@@ -103,7 +103,14 @@ public sealed class TmdbTitleCache(string folder, IServiceScopeFactory scopes, T
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             logger.LogDebug(error, "A TMDB title could not be kept");
-            // What is left of it is Jellyfin's clean-up's to remove.
+            try
+            {
+                File.Delete(part);
+            }
+            catch (Exception left) when (left is IOException or UnauthorizedAccessException)
+            {
+                // Jellyfin's clean-up removes it.
+            }
         }
     }
 }
