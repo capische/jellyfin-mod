@@ -136,6 +136,8 @@ internal static class ApiSmoke
             ? streamsByItem.GetValueOrDefault((Guid)args![0]!) ?? [] : null));
         var pluginConfiguration = new PluginConfiguration { TmdbReadAccessToken = "private-test-token" };
         builder.Services.AddTransient(_ => new TmdbClient(http, () => pluginConfiguration, NullLogger<TmdbClient>.Instance));
+        builder.Services.AddSingleton(provider => new TmdbTitleCache(Path.Combine(Path.GetDirectoryName(dbPath)!, "tmdb-cache"),
+            provider.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System, NullLogger<TmdbTitleCache>.Instance));
         await using var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();
@@ -1824,6 +1826,42 @@ internal static class ApiSmoke
             "An adult title is not found, as in the search");
         Assert((int)(await client.GetAsync("/JellyfinMod/Discover/Title?type=movie&tmdbId=88530")).StatusCode >= 500,
             "A failing TMDB answers an error, not an empty page");
+
+        // tm2.r2: what was shown once is answered from the cache folder; older than a day, it is answered at once and read again behind.
+        var cache = Path.Combine(Path.GetDirectoryName(dbPath)!, "tmdb-cache");
+        async Task<string> OpenAsync(string query)
+        {
+            using var answer = await client.GetAsync("/JellyfinMod/Discover/Title?" + query);
+            return (int)answer.StatusCode + " " + await answer.Content.ReadAsStringAsync();
+        }
+
+        var known = http.Response;
+        var shown = await OpenAsync("type=movie&tmdbId=88500");
+        var shownSeason = await OpenAsync("type=series&tmdbId=88510&season=1");
+        http.Requests.Clear();
+        http.Response = _ => new HttpResponseMessage(HttpStatusCode.InternalServerError);
+        Assert(await OpenAsync("type=movie&tmdbId=88500") == shown && await OpenAsync("type=series&tmdbId=88510&season=1") == shownSeason &&
+            http.Requests.IsEmpty && shown.StartsWith("200", StringComparison.Ordinal) && shownSeason.Contains("Ep Director", StringComparison.Ordinal),
+            "A title and a season shown before answer the same again without asking TMDB, also while TMDB is down");
+        var keptMovie = Path.Combine(cache, "movie-88500.json");
+        File.SetLastWriteTimeUtc(keptMovie, DateTime.UtcNow.AddDays(-2));
+        Assert(await OpenAsync("type=movie&tmdbId=88500") == shown, "A title kept for two days still answers at once");
+        for (var wait = 0; wait < 100 && http.Requests.IsEmpty; wait++) await Task.Delay(50);
+        await Task.Delay(200);
+        Assert(http.Requests.Count == 1 && await OpenAsync("type=movie&tmdbId=88500") == shown, "It is read again behind the answer; a failing TMDB leaves the kept one");
+        http.Response = uri => uri.AbsolutePath == "/3/movie/88500" ? Json(Movie.Replace("Browse Movie", "Renamed Movie", StringComparison.Ordinal)) : known!(uri);
+        for (var wait = 0; wait < 100 && !File.ReadAllText(keptMovie).Contains("Renamed Movie", StringComparison.Ordinal); wait++)
+        {
+            await OpenAsync("type=movie&tmdbId=88500");
+            await Task.Delay(50);
+        }
+
+        Assert((await OpenAsync("type=movie&tmdbId=88500")).Contains("Renamed Movie", StringComparison.Ordinal) &&
+            DateTime.UtcNow - File.GetLastWriteTimeUtc(keptMovie) < TimeSpan.FromMinutes(5), "Once TMDB answers, the kept title is the new one");
+        File.WriteAllText(keptMovie, "{\"metadata\":");
+        http.Response = known;
+        Assert(await OpenAsync("type=movie&tmdbId=88500") == shown, "A damaged kept title is read from TMDB instead");
+        Assert(Directory.GetFiles(cache).All(file => file.EndsWith(".json", StringComparison.Ordinal)), "No half-written file is left");
 
         http.Requests.Clear();
         user.SetPreference(PreferenceKind.AllowedTags, ["kids"]);

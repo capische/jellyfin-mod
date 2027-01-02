@@ -69,6 +69,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             () => Plugin.Instance!.Configuration, provider.GetRequiredService<ILogger<TmdbClient>>(),
             provider.GetRequiredService<AcquisitionSecretStore>(), () => provider.GetRequiredService<ModDbContext>(),
             jellyfin: provider.GetRequiredService<JellyfinTmdb>()));
+        services.AddSingleton(provider => new TmdbTitleCache(Path.Combine(Plugin.Instance!.CachePath, "tmdb"),
+            provider.GetRequiredService<IServiceScopeFactory>(), provider.GetRequiredService<TimeProvider>(),
+            provider.GetRequiredService<ILogger<TmdbTitleCache>>()));
         AcquisitionServices.Add(services, () => Plugin.Instance!.DataPath);
         ImportServices.Add(services);
         AutomationServices.Add(services);

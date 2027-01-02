@@ -20,6 +20,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         // BasePlugin.DataFolderPath can gain a _<Version> suffix across upgrades, which would
         // orphan the database on every plugin update. Pin an explicit path instead.
         DataPath = Path.Combine(applicationPaths.DataPath, "jellyfinmod");
+        CachePath = Path.Combine(applicationPaths.CachePath, "jellyfinmod");
         _webPath = (applicationPaths as MediaBrowser.Controller.IServerApplicationPaths)?.WebPath;
         Directory.CreateDirectory(DataPath);
 
@@ -181,6 +182,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     /// <summary>Gets the version-independent folder holding this plugin's database.</summary>
     public string DataPath { get; }
+
+    /// <summary>Gets this plugin's folder in Jellyfin's cache: what can be read again, and Jellyfin clears once it is old.</summary>
+    public string CachePath { get; }
 
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages() =>

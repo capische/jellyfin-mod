@@ -12,7 +12,8 @@ namespace JellyfinMod.Api;
 
 /// <summary>TMDB discovery with server-side library, identity and content filtering.</summary>
 [ApiController, Authorize, Route("JellyfinMod/Discover")]
-public sealed class DiscoverController(ModDbContext database, DatabaseInitializer readiness, LibraryAccess access, TmdbClient tmdb) : ControllerBase
+public sealed class DiscoverController(ModDbContext database, DatabaseInitializer readiness, LibraryAccess access, TmdbClient tmdb,
+    TmdbTitleCache titles) : ControllerBase
 {
     /// <summary>
     /// The documented per-request TMDB budget (P1.P8): one search call plus at most this many detail calls,
@@ -66,7 +67,7 @@ public sealed class DiscoverController(ModDbContext database, DatabaseInitialize
                 detailTimeout.CancelAfter(DetailTimeout);
                 try
                 {
-                    var metadata = await tmdb.GetDetailsAsync(type, candidate.TmdbId, detailTimeout.Token);
+                    var metadata = (await titles.GetTitleAsync(tmdb, type, candidate.TmdbId, detailTimeout.Token)).Metadata;
                     if (!(metadata.TvdbId is { } tvdbId && heldTvdb.Contains(tvdbId)) && access.CanReadMetadata(user, metadata))
                         visible.TryAdd(metadata.TmdbId, metadata);
                 }
@@ -96,7 +97,8 @@ public sealed class DiscoverController(ModDbContext database, DatabaseInitialize
 
     /// <summary>
     /// A TMDB title for its page before it is added (TM2): the movie or series with its cast, crew and creators, and with
-    /// <paramref name="season"/> that season's episodes with their guest stars and crew. Read-only; nothing is stored.
+    /// <paramref name="season"/> that season's episodes with their guest stars and crew. Read-only: nothing is added, and TMDB's answer
+    /// is kept in the cache folder for the next opening (<see cref="TmdbTitleCache"/>).
     /// </summary>
     /// <remarks>
     /// The search's rules apply: someone who may add no title of this kind, or who reads only tagged titles, gets nothing, and a
@@ -116,11 +118,11 @@ public sealed class DiscoverController(ModDbContext database, DatabaseInitialize
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            var title = await tmdb.GetTitleAsync(type, tmdbId, timeout.Token);
+            var title = await titles.GetTitleAsync(tmdb, type, tmdbId, timeout.Token);
             if (!access.CanReadMetadata(user, title.Metadata)) return NotFound();
             if (season is not { } number) return new DiscoverTitleResult(title.Metadata, title.Crew, title.Creators, null);
             if (title.Metadata.Seasons.All(candidate => candidate.Number != number)) return NotFound();
-            var episodes = await tmdb.GetSeasonAsync(tmdbId, number, timeout.Token);
+            var episodes = await titles.GetSeasonAsync(tmdb, tmdbId, number, timeout.Token);
             // The episodes' ratings ride on the series, as on a series in the library (P1.FU14).
             return new DiscoverTitleResult(title.Metadata.WithEpisodeRatings(episodes), title.Crew, title.Creators,
                 episodes.Select(episode => new EpisodeDto(episode)).ToArray());
